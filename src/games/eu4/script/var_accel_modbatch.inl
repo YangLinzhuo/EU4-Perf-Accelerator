@@ -222,24 +222,6 @@ __forceinline bool ProvHasModDef(const uint8_t* prov, void* mod_def) {
     return false;
 }
 
-__forceinline bool ProvHasIdenticalPermMod(const uint8_t* prov, void* mod_def, int32_t dur, uint8_t hidden) {
-    if (dur >= 0) return false;
-    if (reinterpret_cast<const uint8_t*>(mod_def)[0x151] == 0u) return false;
-    auto* beg = *reinterpret_cast<const uint8_t* const* const*>(prov + 0x2F0);
-    auto* end = *reinterpret_cast<const uint8_t* const* const*>(prov + 0x2F8);
-    for (auto* p = beg; p < end; ++p) {
-        const uint8_t* entry = *p;
-        if (entry && *reinterpret_cast<void* const*>(entry + 0x30) == mod_def) {
-            const int32_t exp = *reinterpret_cast<const int32_t*>(entry + 0x44);
-            if (exp <= 8760 && entry[0x4A] == 0u && entry[0x4B] == hidden) {
-                return true;
-            }
-            return false;
-        }
-    }
-    return false;
-}
-
 void SnapshotProvModIfClean(int32_t pid, const uint8_t* prov) {
     if (pid <= 0 || static_cast<uint32_t>(pid) >= kMaxProvinces || !prov) return;
     DirtyProvQueue* q = GetDirtyProvQueue();
@@ -303,7 +285,7 @@ void __fastcall DetourAddProvModEff(void* eff_void, void* scope, uint64_t a3, ui
 
     int32_t dur = *reinterpret_cast<const int32_t*>(eff + 0x38);
     uint8_t hidden = *reinterpret_cast<const uint8_t*>(eff + 0x68);
-    if (ProvHasIdenticalPermMod(prov, mod_def, dur, hidden)) {
+    if (ProvHasModDef(prov, mod_def)) {
         ++g_prov_mod_noop_skips;
         return;
     }
