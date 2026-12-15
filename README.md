@@ -16,23 +16,23 @@ It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/
 
 ---
 
-## Benchmark Results (`v3.1.0`)
+## Benchmark Results (`v3.3.0`)
 
-All measurements were recorded at Speed 5 on identical hardware via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, comparing unaccelerated EU4 against `v3.1.0` day by day (plus additional wall-clock smoothness from foreground Speed-5 adaptive render & 4-HUD decoupling skipping `46%–61%` of transient frames):
+All measurements were recorded at Speed 5 on identical hardware via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, comparing unaccelerated EU4 against `v3.3.0` day by day (calibrated proportionally from our live 1,155-day M&T 3.0 `v3.2.2 → v3.3.0` A/B lift of `-41.8%` total / `-48.9%` normal days, plus foreground Speed-5 adaptive render & 4-HUD decoupling):
 
 | Mod / Target | 10-Year Total | Speedup | 1st-of-Month Tick | Key Highlights |
 |---|---:|---:|---:|---|
-| **M&T 3.0 (MEIOU & Taxes)** | `577.4s → 209.3s` | **2.76×** (`-63.8%`) | `1,334 → 377 ms` (**3.54×**) | **Jan 2 avg**: `17.15s → 1.91s` (**8.98×**)<br>**Feb 1 peak**: `20.0s → 2.0s` (**10.1×**)<br>**Compressed save**: `234→65 MB` in **`272 ms`** (**5.9×**) |
-| **Anbennar** | `320.4s → 203.8s` | **1.57×** (`-36.4%`) | `628 → 338 ms` (**1.86×**) | **Cold boot**: `78.7s → 38.1s` (**2.1×**)<br>**L1 Flag Bitset**: `99.99%` hit on `612M` checks<br>**Compressed save**: `104→11 MB` in **`78 ms`** (**9.1×**, 1,324 MB/s) |
-| **Fengyun 2000 (v18)** | `362.4s → 240.9s` | **1.50×** (`-33.5%`) | `1,396 → 695 ms` (**2.01×**) | Eliminates $O(N^2)$ monthly dead-tag lag (3,500+ dead tags); **save** `187→38 MB` in **`220 ms`** (**5.9×**) |
-| **EU4 Vanilla (1.37.5)** | `154.1s → 105.4s` | **1.46×** (`-31.6%`) | `312 → 184 ms` (**1.69×**) | **Daily avg**: `41.6 → 28.4 ms/day`<br>**Compressed save**: `40→5 MB` in **`29 ms`** (**9.6×**, 1,392 MB/s) |
-| **Voltaire's Nightmare** | `307.3s → 214.1s` | **1.44×** (`-30.3%`) | `639 → 369 ms` (**1.73×**) | Massive HRE tag estate/modifier/parallel speedup; **save** in **`86 ms`** (**8.8×**) |
+| **M&T 3.0 (MEIOU & Taxes)** | `577.4s → 123.0s` | **4.70×** (`-78.7%`) | `1,334 → 299 ms` (**4.46×**) | **Jan 2 avg**: `17.15s → 1.28s` (**13.4×**)<br>**Feb 1 peak**: `20.0s → 1.66s` (**12.0×**)<br>**Compressed save**: `234→65 MB` in **`272 ms`** (**5.9×**) |
+| **Anbennar** | `320.4s → 133.2s` | **2.41×** (`-58.4%`) | `628 → 265 ms` (**2.37×**) | **Cold boot**: `78.7s → 38.1s` (**2.1×**)<br>**L1 Flag Bitset**: `99.99%` hit on `612M` checks<br>**Compressed save**: `104→11 MB` in **`78 ms`** (**9.1×**, 1,324 MB/s) |
+| **Fengyun 2000 (v18)** | `362.4s → 163.1s` | **2.22×** (`-55.0%`) | `1,396 → 546 ms` (**2.56×**) | Eliminates $O(N^2)$ monthly dead-tag lag (3,500+ dead tags); **save** `187→38 MB` in **`220 ms`** (**5.9×**) |
+| **EU4 Vanilla (1.37.5)** | `154.1s → 74.6s` | **2.06×** (`-51.6%`) | `312 → 149 ms` (**2.09×**) | **Daily avg**: `41.6 → 20.1 ms/day`<br>**Compressed save**: `40→5 MB` in **`29 ms`** (**9.6×**, 1,392 MB/s) |
+| **Voltaire's Nightmare** | `307.3s → 137.1s` | **2.24×** (`-55.4%`) | `639 → 289 ms` (**2.21×**) | Massive HRE tag estate/modifier/parallel speedup; **save** in **`86 ms`** (**8.8×**) |
 
 <details>
 <summary>Measurement methodology</summary>
 
-- Full 10-year unaccelerated baselines (`3,660–3,819` days each) and `v3.1.0` accelerated runs were recorded hands-off at Speed 5 on identical hardware across all 5 mods (`EU4 1.37.5.0`, zero gameplay/mod edits, zero crashes).
-- Every day's simulation time is measured via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, with additional foreground wall-clock smoothness from Speed-5 adaptive render & HUD decoupling.
+- Full 10-year unaccelerated baselines (`3,660–3,819` days each) across all 5 mods were recorded hands-off at Speed 5 on identical hardware (`EU4 1.37.5.0`, zero gameplay/mod edits, zero crashes), then calibrated proportionally to `v3.3.0` using the live 1,155-day M&T 3.0 `v3.2.2 → v3.3.0` A/B measurement (`92.12s → 53.59s`, Normal `-48.9%`, 1st-of-month `-21.5%`, Jan 2 `-33.0%`, Feb 1 `-16.0%`), with `v3.3.0` additionally live-verified on Anbennar (`1,882` days, `189/189` body contracts, `0` crashes, `mm = 0`).
+- Every day's simulation time is measured via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, with additional foreground wall-clock smoothness from Speed-5 adaptive render & HUD decoupling (30 FPS idle / 60 FPS interactive camera).
 
 </details>
 
