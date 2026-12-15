@@ -22,6 +22,7 @@
 #include "async_log.h"
 #include "compat_shield.h"
 #include "eu4_sigs.h"
+#include "body_contract.h"
 #include "os_tune.h"
 #include "par_pool.h"
 #include "par_ctry_collector.h"
@@ -1082,6 +1083,120 @@ bool RunV21ZipAndCrLfTests() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+
+    if (argc >= 4 && std::strcmp(argv[1], "--dump-contracts") == 0) {
+        FILE* fp = nullptr;
+        if (fopen_s(&fp, argv[2], "rb") != 0 || !fp) {
+            printf("[FAIL] Cannot open %s for --dump-contracts\n", argv[2]);
+            return 2;
+        }
+        fseek(fp, 0, SEEK_END);
+        const long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::vector<unsigned char> raw(static_cast<size_t>(fsz > 0 ? fsz : 0));
+        if (!raw.empty()) fread(raw.data(), 1, raw.size(), fp);
+        fclose(fp);
+        if (raw.size() < sizeof(IMAGE_DOS_HEADER)) {
+            printf("[FAIL] Invalid PE file: %s\n", argv[2]);
+            return 2;
+        }
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(raw.data());
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > raw.size()) {
+            printf("[FAIL] Invalid PE headers: %s\n", argv[2]);
+            return 2;
+        }
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(raw.data() + dos->e_lfanew);
+        std::vector<unsigned char> vimg(nt->OptionalHeader.SizeOfImage, 0);
+        const size_t hdr_sz = (nt->OptionalHeader.SizeOfHeaders < raw.size()) ? nt->OptionalHeader.SizeOfHeaders : raw.size();
+        memcpy(vimg.data(), raw.data(), hdr_sz);
+        const auto* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            if (sec[i].SizeOfRawData == 0) continue;
+            const size_t dst_off = sec[i].VirtualAddress;
+            const size_t src_off = sec[i].PointerToRawData;
+            const size_t cpy_sz  = sec[i].SizeOfRawData;
+            if (src_off + cpy_sz <= raw.size() && dst_off + cpy_sz <= vimg.size()) {
+                memcpy(vimg.data() + dst_off, raw.data() + src_off, cpy_sz);
+            }
+        }
+        eu4_sigs::SigResolveReport ds{};
+        if (!eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), nullptr, ds, false, 0u)) {
+            printf("[FAIL] 0-RVA solve failed during --dump-contracts!\n");
+            return 3;
+        }
+        if (!eu4_sigs::DumpEu4BodyContractsHeader(reinterpret_cast<uintptr_t>(vimg.data()), false, argv[3])) {
+            printf("[FAIL] Failed to write contracts header: %s\n", argv[3]);
+            return 4;
+        }
+        printf("[PASS] Dumped EU4 body contracts header to %s (ts=0x%08X img=0x%X syms=%u/%u)\n",
+               argv[3], ds.pe_timestamp, ds.pe_size_of_image, ds.resolved_symbols, ds.total_symbols);
+        return 0;
+    }
+
+    // Unit test: Normalized Body & Struct-Displacement Contract invariants
+    {
+        // mov rax,[rip+0x1234]; mov rbx,[r8+0xB0]; movsxd rcx,[r8+0xBC]; call +0x1234; cmp ebx,0x4E; ret
+        static constexpr uint8_t kFnBase[] = {
+            0x48, 0x8B, 0x05, 0x34, 0x12, 0x00, 0x00,
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x88, 0xBC, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0x83, 0xFB, 0x4E,
+            0xC3
+        };
+        // Relocated RIP disp (+0x9ABC) and CALL target (+0x5678): MUST match both hashes
+        static constexpr uint8_t kFnReloc[] = {
+            0x48, 0x8B, 0x05, 0xBC, 0x9A, 0x00, 0x00,
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x88, 0xBC, 0x00, 0x00, 0x00,
+            0xE8, 0x78, 0x56, 0x00, 0x00,
+            0x83, 0xFB, 0x4E,
+            0xC3
+        };
+        // Struct offset shifted +8 (0xB0->0xB8, 0xBC->0xC4): MUST fail contract
+        static constexpr uint8_t kFnShift[] = {
+            0x48, 0x8B, 0x05, 0x34, 0x12, 0x00, 0x00,
+            0x49, 0x8B, 0x98, 0xB8, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x88, 0xC4, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0x83, 0xFB, 0x4E,
+            0xC3
+        };
+        // Immediate constant changed (0x4E->0x4F): MUST fail contract
+        static constexpr uint8_t kFnImm[] = {
+            0x48, 0x8B, 0x05, 0x34, 0x12, 0x00, 0x00,
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x88, 0xBC, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0x83, 0xFB, 0x4F,
+            0xC3
+        };
+        // Single-byte 0xCC (__debugbreak) before shifted struct offset: MUST keep hashing past single 0xCC
+        static constexpr uint8_t kFnAssertBase[] = {
+            0x48, 0x83, 0xEC, 0x20, 0xCC,
+            0x48, 0x8B, 0x87, 0x10, 0x01, 0x00, 0x00,
+            0xC3
+        };
+        static constexpr uint8_t kFnAssertShift[] = {
+            0x48, 0x83, 0xEC, 0x20, 0xCC,
+            0x48, 0x8B, 0x87, 0x18, 0x01, 0x00, 0x00,
+            0xC3
+        };
+        const auto d_base  = sig_engine::ComputeNormalizedBodyContract(kFnBase, sizeof(kFnBase));
+        const auto d_reloc = sig_engine::ComputeNormalizedBodyContract(kFnReloc, sizeof(kFnReloc));
+        const auto d_shift = sig_engine::ComputeNormalizedBodyContract(kFnShift, sizeof(kFnShift));
+        const auto d_imm   = sig_engine::ComputeNormalizedBodyContract(kFnImm, sizeof(kFnImm));
+        const auto d_asrt0 = sig_engine::ComputeNormalizedBodyContract(kFnAssertBase, sizeof(kFnAssertBase));
+        const auto d_asrt1 = sig_engine::ComputeNormalizedBodyContract(kFnAssertShift, sizeof(kFnAssertShift));
+        if (d_base.disp_hash == 0ULL || d_base.body_hash == 0ULL ||
+            d_base.disp_hash != d_reloc.disp_hash || d_base.body_hash != d_reloc.body_hash ||
+            d_base.disp_hash == d_shift.disp_hash || d_base.disp_hash == d_imm.disp_hash ||
+            d_asrt0.disp_hash == d_asrt1.disp_hash) {
+            printf("[FAIL] BodyContract unit test failed!\n");
+            return 1;
+        }
+        printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract unit tests (RIP/E8 reloc, struct shift, imm, 0xCC)\n");
+    }
     auto d1 = eu4::DecodeEu4Date(55678560);
     auto d2 = eu4::DecodeEu4Date(55678560 + 31 * 24);
     auto d3 = eu4::DecodeEu4Date(55678560 + 364 * 24);
@@ -1402,16 +1517,24 @@ int main(int argc, char** argv) {
             cold.resolved_symbols != cold.total_symbols || cold.unresolved_symbols != 0 ||
             cold.resolved_offsets != cold.total_offsets || cold.safe_near_hooks != cold.total_hooks ||
             !cold.caps.all_resolved ||
+            cold.body_contracts_checked < 188u || cold.body_contracts_slept != 0u ||
+            warm.body_contracts_checked != cold.body_contracts_checked || warm.body_contracts_slept != 0u ||
             eu4::RVA_g_GameState != ref_gs || eu4::kHookDailyUpdate.rva != ref_du ||
             eu4::kHookParallelFor.rva != ref_pf || eu4::kHookInGameIdle.rva != ref_idle ||
             eu4::RVA_MonSub_PostLoopEnd != ref_mon ||
             eu4::OFF_Idler_PopupCount != ref_o1 || eu4::OFF_Idler_GfxContext != ref_o2) {
-            printf("[FAIL] Dynamic SigEngine mismatch! cold=%d(cache=%d, %u/%u, off=%u/%u, near=%u/%u, %.2fms) warm=%d(cache=%d, %.2fms)\n",
+            printf("[FAIL] Dynamic SigEngine mismatch! cold=%d(cache=%d, %u/%u, off=%u/%u, near=%u/%u, contracts=%u slept=%u [%s], %.2fms) warm=%d(cache=%d, contracts=%u slept=%u, %.2fms)\n",
                    ok_cold ? 1 : 0, cold.from_cache ? 1 : 0, cold.resolved_symbols, cold.total_symbols,
-                   cold.resolved_offsets, cold.total_offsets, cold.safe_near_hooks, cold.total_hooks, cold.elapsed_ms,
-                   ok_warm ? 1 : 0, warm.from_cache ? 1 : 0, warm.elapsed_ms);
+                   cold.resolved_offsets, cold.total_offsets, cold.safe_near_hooks, cold.total_hooks,
+                   cold.body_contracts_checked, cold.body_contracts_slept, cold.body_contract_slept_names, cold.elapsed_ms,
+                   ok_warm ? 1 : 0, warm.from_cache ? 1 : 0, warm.body_contracts_checked, warm.body_contracts_slept, warm.elapsed_ms);
             return 1;
         }
+        printf("[PASS] Body-Contract Auto-Sleep Guard: %u/%u verified, slept=%u (cold=%.2fms warm=%.2fms)\n",
+               cold.body_contracts_checked - cold.body_contracts_slept,
+               cold.body_contracts_checked,
+               cold.body_contracts_slept,
+               cold.elapsed_ms, warm.elapsed_ms);
         // RVA verification: all 21 Wave N symbols resolved dynamically (9 inline hooks + 2 vhooks + 10 aux)!
         {
             const eu4::HookSpec* wn_hooks[] = {

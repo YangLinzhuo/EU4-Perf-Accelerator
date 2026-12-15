@@ -209,7 +209,9 @@ bool __fastcall Hook_SuperRegionTrig(const void* trig_void, const void* scope_vo
     const void* target_ptr = ResolveGeoTargetByName<0x590u>(g_w2_smod_mirror, trig, db, [&]() -> const void* {
         return g_w2_smod_installed
             ? g_orig_find_stat_mod(db, trig + 0x68u)
-            : reinterpret_cast<FnFindStaticModifier>(g_eu4_base + eu4::kHookFindStaticModifier.rva)(db, trig + 0x68u);
+            : (eu4::RVA_LookupRegion
+                ? reinterpret_cast<FnFindStaticModifier>(g_eu4_base + eu4::RVA_LookupRegion)(db, trig + 0x68u)
+                : nullptr);
     });
     if (!target_ptr) return g_orig_superreg_trig(trig_void, scope_void);
 
@@ -392,7 +394,8 @@ void InitWave2Hooks(uintptr_t eu4_base) {
     if (eu4::kHookFindStaticModifier.rva != 0) {
         g_w2_smod_installed = InstallHookSpec(eu4::kHookFindStaticModifier, &Hook_FindStaticModifier, &g_orig_find_stat_mod);
     }
-    if (eu4::kHookSuperRegionTrig.rva != 0 && eu4::RVA_g_MapDatabase != 0) {
+    if (eu4::kHookSuperRegionTrig.rva != 0 && eu4::RVA_g_MapDatabase != 0 &&
+        (g_w2_smod_installed || eu4::RVA_LookupRegion != 0)) {
         g_w2_sreg_installed = InstallHookSpec(eu4::kHookSuperRegionTrig, &Hook_SuperRegionTrig, &g_orig_superreg_trig);
     }
     if (eu4::kHookIsInSameFederation.rva != 0) {

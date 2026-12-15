@@ -3800,50 +3800,63 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
     }
 
     if (cfg.prov_dev_dbsp_cache && prov_cm_ok) {
-        if (perf_hook::CheckPrologue(eu4_base + eu4::kHookProvGetTax.rva, eu4::kHookProvGetTax.prologue, eu4::kHookProvGetTax.len) &&
+        if (eu4::kHookProvGetTax.rva && eu4::kHookProvGetProd.rva && eu4::kHookProvGetManp.rva &&
+            perf_hook::CheckPrologue(eu4_base + eu4::kHookProvGetTax.rva, eu4::kHookProvGetTax.prologue, eu4::kHookProvGetTax.len) &&
             perf_hook::CheckPrologue(eu4_base + eu4::kHookProvGetProd.rva, eu4::kHookProvGetProd.prologue, eu4::kHookProvGetProd.len) &&
             perf_hook::CheckPrologue(eu4_base + eu4::kHookProvGetManp.rva, eu4::kHookProvGetManp.prologue, eu4::kHookProvGetManp.len)) {
             g_prov_dev_slots = new ProvDevSlot[kMaxCachedProvs]();
-            bool ok = true;
-            ok &= InstallHookSpec(eu4::kHookProvGetTax,  &Hook_ProvGetDev<0>, &g_orig_get_tax);
-            ok &= InstallHookSpec(eu4::kHookProvGetProd, &Hook_ProvGetDev<1>, &g_orig_get_prod);
-            ok &= InstallHookSpec(eu4::kHookProvGetManp, &Hook_ProvGetDev<2>, &g_orig_get_manp);
+            perf_hook::PatchTransaction txn(false);
+            bool ok = InstallHookSpec(eu4::kHookProvGetTax,  &Hook_ProvGetDev<0>, &g_orig_get_tax) &&
+                      InstallHookSpec(eu4::kHookProvGetProd, &Hook_ProvGetDev<1>, &g_orig_get_prod) &&
+                      InstallHookSpec(eu4::kHookProvGetManp, &Hook_ProvGetDev<2>, &g_orig_get_manp);
+            if (ok) txn.Commit();
             g_dev_installed = ok;
-            if (ok && perf_hook::CheckPrologue(eu4_base + eu4::kProbeProvGetDev.rva,
-                                               eu4::kProbeProvGetDev.prologue, eu4::kProbeProvGetDev.len)) {
+            if (ok && eu4::kProbeProvGetDev.rva &&
+                perf_hook::CheckPrologue(eu4_base + eu4::kProbeProvGetDev.rva,
+                                         eu4::kProbeProvGetDev.prologue, eu4::kProbeProvGetDev.len)) {
                 g_prov_totdev_slots = new ProvTotDevSlot[kMaxCachedProvs]();
                 g_totdev_installed = InstallHookSpec(eu4::kProbeProvGetDev, &Hook_ProvGetTotalDev, &g_orig_prov_totdev);
             }
         }
-        if (perf_hook::CheckPrologue(eu4_base + eu4::kProbeProvGetUnrest.rva,
+        if (eu4::kProbeProvGetUnrest.rva &&
+            perf_hook::CheckPrologue(eu4_base + eu4::kProbeProvGetUnrest.rva,
                                      eu4::kProbeProvGetUnrest.prologue, eu4::kProbeProvGetUnrest.len)) {
             g_owner_unrest_slots = new OwnerUnrestSlot[kOwnerUnrestSlots]();
             g_unrest_installed = InstallHookSpec(eu4::kProbeProvGetUnrest, &Hook_ProvGetUnrest, &g_orig_prov_unrest);
         }
     }
 
-    if (cfg.fort_level_cache && prov_cm_ok) {
-        if (InstallHookSpec(eu4::kHookProvSetFortMaint, &Hook_ProvSetFortMaint, &g_orig_set_fort_maint)) {
-            g_prov_fort_slots = new ProvFortSlot[kMaxCachedProvs]();
-            g_fort_installed = InstallHookSpec(eu4::kProbeGetFortLevel, &Hook_GetMaxGarrison, &g_orig_max_garr);
-        }
+    if (cfg.fort_level_cache && prov_cm_ok &&
+        eu4::kHookProvSetFortMaint.rva && eu4::kProbeGetFortLevel.rva) {
+        g_prov_fort_slots = new ProvFortSlot[kMaxCachedProvs]();
+        perf_hook::PatchTransaction txn(false);
+        const bool h1 = InstallHookSpec(eu4::kHookProvSetFortMaint, &Hook_ProvSetFortMaint, &g_orig_set_fort_maint);
+        const bool h2 = h1 && InstallHookSpec(eu4::kProbeGetFortLevel, &Hook_GetMaxGarrison, &g_orig_max_garr);
+        if (h1 && h2) txn.Commit();
+        g_fort_installed = (h1 && h2);
     }
 
     InstallHookSpec(eu4::kHookGSInitSavegame, &Hook_InitSavegame, &g_orig_init_save);
 
     bool mut_ok = false;
     if (cfg.mil_access_cache || cfg.trade_power_cache) {
-        mut_ok = true;
-        mut_ok &= InstallHookSpec(eu4::kHookDiploSetRelEntry,   &Hook_MilMutatorWrap<&g_orig_diplo_set>,      &g_orig_diplo_set);
-        mut_ok &= InstallHookSpec(eu4::kHookDiploClear,         &Hook_MilMutatorWrap<&g_orig_diplo_clear>,    &g_orig_diplo_clear);
-        mut_ok &= InstallHookSpec(eu4::kHookCtryRebuildAtWar,   &Hook_MilMutatorWrap<&g_orig_rebuild_war>,    &g_orig_rebuild_war);
-        mut_ok &= InstallHookSpec(eu4::kHookCtryUpdateWarLists, &Hook_MilMutatorWrap<&g_orig_update_war>,     &g_orig_update_war);
-        mut_ok &= InstallHookSpec(eu4::kHookCtrySetOverlord,    &Hook_MilMutatorWrap<&g_orig_set_overlord>,   &g_orig_set_overlord);
-        mut_ok &= InstallHookSpec(eu4::kHookCtryInit,           &Hook_MilMutatorWrap<&g_orig_ctry_init>,      &g_orig_ctry_init);
-        mut_ok &= InstallHookSpec(eu4::kHookCtryMonthlySerial,  &Hook_CtryMonthlySerialTimed,                 &g_orig_monthly_serial);
+        {
+            perf_hook::PatchTransaction txn(false);
+            mut_ok = InstallHookSpec(eu4::kHookDiploSetRelEntry,   &Hook_MilMutatorWrap<&g_orig_diplo_set>,    &g_orig_diplo_set) &&
+                     InstallHookSpec(eu4::kHookDiploClear,         &Hook_MilMutatorWrap<&g_orig_diplo_clear>,  &g_orig_diplo_clear) &&
+                     InstallHookSpec(eu4::kHookCtryRebuildAtWar,   &Hook_MilMutatorWrap<&g_orig_rebuild_war>,  &g_orig_rebuild_war) &&
+                     InstallHookSpec(eu4::kHookCtryUpdateWarLists, &Hook_MilMutatorWrap<&g_orig_update_war>,   &g_orig_update_war) &&
+                     InstallHookSpec(eu4::kHookCtrySetOverlord,    &Hook_MilMutatorWrap<&g_orig_set_overlord>, &g_orig_set_overlord) &&
+                     InstallHookSpec(eu4::kHookCtryInit,           &Hook_MilMutatorWrap<&g_orig_ctry_init>,    &g_orig_ctry_init) &&
+                     InstallHookSpec(eu4::kHookCtryMonthlySerial,  &Hook_CtryMonthlySerialTimed,               &g_orig_monthly_serial);
+            if (mut_ok) txn.Commit();
+        }
         if (cfg.mil_access_cache && mut_ok) {
             g_mil_table = new std::atomic<uint64_t>[kMilTableSize]();
             g_mil_installed = InstallHookSpec(eu4::kProbeHasMilAccess, &Hook_HasMilAccess, &g_orig_mil_access);
+        }
+        if (!mut_ok) {
+            InstallHookSpec(eu4::kHookCtrySetOverlord, &Hook_MilMutatorWrap<&g_orig_set_overlord>, &g_orig_set_overlord);
         }
     } else {
         InstallHookSpec(eu4::kHookCtrySetOverlord, &Hook_MilMutatorWrap<&g_orig_set_overlord>, &g_orig_set_overlord);
@@ -3864,8 +3877,10 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
         g_prov_prune_slots = new ProvPruneSlot[kMaxCachedProvs]();
         g_prune_installed = InstallHookSpec(eu4::kHookProvPruneMods, &Hook_ProvPruneMods, &g_orig_prune_mods);
         if (g_prune_installed && eu4::kHookProvAddTempMod.rva && eu4::kHookProvReadMember.rva) {
+            perf_hook::PatchTransaction txn(false);
             const bool add_ok  = InstallHookSpec(eu4::kHookProvAddTempMod, &Hook_ProvAddTempMod, &g_orig_prov_add_temp);
-            const bool read_ok = InstallHookSpec(eu4::kHookProvReadMember, &Hook_ProvReadMember, &g_orig_prov_read_mem);
+            const bool read_ok = add_ok && InstallHookSpec(eu4::kHookProvReadMember, &Hook_ProvReadMember, &g_orig_prov_read_mem);
+            if (add_ok && read_ok) txn.Commit();
             g_prune_barriers_ok = (add_ok && read_ok);
         }
     }

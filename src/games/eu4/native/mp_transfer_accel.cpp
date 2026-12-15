@@ -527,6 +527,7 @@ bool InitMpTransferAccel(uintptr_t eu4_base, const char* log_path, const ckit::m
     g_fn_writer_str      = reinterpret_cast<FnWriterWriteString>(eu4_base + eu4::RVA_Fn_WriterWriteString);
 
     auto install_one = [eu4_base](const eu4::HookSpec& hs, void* detour, void** orig) -> bool {
+        if (hs.rva == 0 || hs.near_len < 5u) return false;
         return perf_hook::InstallHookNear5(hs.name, eu4_base + hs.rva, hs.prologue, hs.len, hs.near_len, detour, orig);
     };
 

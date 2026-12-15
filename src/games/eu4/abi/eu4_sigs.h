@@ -46,6 +46,8 @@ struct SigResolveReport {
     uint32_t tier2_count        = 0;
     uint32_t tier3_count        = 0;
     uint32_t lazy_fallback_used = 0;
+    uint32_t body_contracts_checked = 0;
+    uint32_t body_contracts_slept   = 0;
     double   elapsed_ms         = 0.0;
     double   t0_ms              = 0.0;
     double   t1_ctfi_ms         = 0.0;
@@ -53,13 +55,19 @@ struct SigResolveReport {
     double   t3_graph_ms        = 0.0;
     SubsystemCaps caps          = {};
     std::vector<const char*> missing_names;
+    char     body_contract_slept_names[256] = {};
     char     summary[384]       = {};
 };
 
 bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,
-                          bool is_live_relocated = true);
+                          bool is_live_relocated = true,
+                          uint8_t body_contract_mode = 1u);
+
+bool DumpEu4BodyContractsHeader(uintptr_t module_base,
+                                bool is_live_relocated,
+                                const char* out_header_path);
 
 // Fault-injection entry point for offline unit tests: forces specified symbol names to be treated
 // as unresolved AFTER scanning (never touching disk cache) to verify granular SubsystemCaps degradation.

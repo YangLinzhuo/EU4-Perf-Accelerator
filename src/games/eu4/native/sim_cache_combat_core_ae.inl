@@ -552,8 +552,10 @@ void InitCombatCoreAeHooks(uintptr_t eu4_base) {
     // HRE Emperor Access Memo
     if (eu4::kHookHreEmperorAccess.rva && eu4::kHookHreEmperorAccess.near_len >= 5u &&
         eu4::kHookHasMilAccessOverlord.rva && eu4::kHookHasMilAccessOverlord.near_len >= 5u) {
+        perf_hook::PatchTransaction txn(false);
         const bool h1 = InstallHookSpec(eu4::kHookHreEmperorAccess, &Hook_WnHreEmperorAccess, &g_orig_wn_hre_access);
         const bool h2 = h1 && InstallHookSpec(eu4::kHookHasMilAccessOverlord, &Hook_WnHasMilAccessOv, &g_orig_wn_has_mil_acc_ov);
+        if (h1 && h2) txn.Commit();
         g_wn_hre_memo_installed.store(h1 && h2, std::memory_order_release);
     }
 

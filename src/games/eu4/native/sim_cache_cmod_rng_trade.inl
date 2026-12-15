@@ -1008,8 +1008,10 @@ void InitWave1Hooks(uintptr_t eu4_base) {
         g_w1_trust_installed = InstallHookSpec(eu4::kHookUpdateTrust, &Hook_UpdateTrust, &g_orig_update_trust);
     }
     if (eu4::kHookOpinionProvOwn.rva != 0 && eu4::kHookOpinionProvSubj.rva != 0) {
-        bool ok1 = InstallHookSpec(eu4::kHookOpinionProvOwn,  &Hook_OpinionProvScan<false>, &g_orig_opinion_own);
-        bool ok2 = InstallHookSpec(eu4::kHookOpinionProvSubj, &Hook_OpinionProvScan<true>,  &g_orig_opinion_subj);
+        perf_hook::PatchTransaction txn(false);
+        const bool ok1 = InstallHookSpec(eu4::kHookOpinionProvOwn,  &Hook_OpinionProvScan<false>, &g_orig_opinion_own);
+        const bool ok2 = ok1 && InstallHookSpec(eu4::kHookOpinionProvSubj, &Hook_OpinionProvScan<true>,  &g_orig_opinion_subj);
+        if (ok1 && ok2) txn.Commit();
         g_w1_opinion_installed = ok1 && ok2;
     }
 

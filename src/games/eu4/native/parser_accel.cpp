@@ -1776,6 +1776,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookMenuChecksumPoll.rva,
                                              eu4::kHookMenuChecksumPoll.prologue,
                                              eu4::kHookMenuChecksumPoll.len)) {
+                    perf_hook::PatchTransaction txn(false);
                     const bool h1 = perf_hook::InstallHookNear5(
                         eu4::kHookChecksumTaskInvoke.name,
                         eu4_base + eu4::kHookChecksumTaskInvoke.rva,
@@ -1784,7 +1785,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                         eu4::kHookChecksumTaskInvoke.near_len,
                         reinterpret_cast<void*>(&DetourChecksumTaskInvoke),
                         reinterpret_cast<void**>(&g_orig_checksum_invoke));
-                    const bool h2 = perf_hook::InstallHookNear5(
+                    const bool h2 = h1 && perf_hook::InstallHookNear5(
                         eu4::kHookDatabaseLoad.name,
                         eu4_base + eu4::kHookDatabaseLoad.rva,
                         eu4::kHookDatabaseLoad.prologue,
@@ -1792,7 +1793,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                         eu4::kHookDatabaseLoad.near_len,
                         reinterpret_cast<void*>(&DetourDatabaseLoad),
                         reinterpret_cast<void**>(&g_orig_database_load));
-                    const bool h3 = perf_hook::InstallHookNear5(
+                    const bool h3 = h2 && perf_hook::InstallHookNear5(
                         eu4::kHookMenuChecksumPoll.name,
                         eu4_base + eu4::kHookMenuChecksumPoll.rva,
                         eu4::kHookMenuChecksumPoll.prologue,
@@ -1801,7 +1802,9 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                         reinterpret_cast<void*>(&DetourMenuChecksumPoll),
                         reinterpret_cast<void**>(&g_orig_menu_checksum));
                     g_checksum_defer_installed = (h1 && h2 && h3);
-                    if (!g_checksum_defer_installed) {
+                    if (g_checksum_defer_installed) {
+                        txn.Commit();
+                    } else {
                         SetEvent(g_db_load_done_evt);
                     }
                 }
@@ -1814,12 +1817,15 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
 
     if (cfg.fast_metascript) {
         bool mc_ok = false, mp_ok = false;
-        if (perf_hook::CheckPrologue(eu4_base + eu4::kHookMetaCond.rva,
+        if (eu4::kHookMetaCond.rva && eu4::kHookMetaCond.near_len >= 5u &&
+            eu4::kHookMetaParam.rva && eu4::kHookMetaParam.near_len >= 5u &&
+            perf_hook::CheckPrologue(eu4_base + eu4::kHookMetaCond.rva,
                                      eu4::kHookMetaCond.prologue,
                                      eu4::kHookMetaCond.len) &&
             perf_hook::CheckPrologue(eu4_base + eu4::kHookMetaParam.rva,
                                      eu4::kHookMetaParam.prologue,
                                      eu4::kHookMetaParam.len)) {
+            perf_hook::PatchTransaction txn(false);
             mc_ok = perf_hook::InstallHookNear5(
                 eu4::kHookMetaCond.name,
                 eu4_base + eu4::kHookMetaCond.rva,
@@ -1828,7 +1834,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                 eu4::kHookMetaCond.near_len,
                 reinterpret_cast<void*>(&DetourMetaCond),
                 reinterpret_cast<void**>(&g_orig_meta_cond));
-            mp_ok = perf_hook::InstallHookNear5(
+            mp_ok = mc_ok && perf_hook::InstallHookNear5(
                 eu4::kHookMetaParam.name,
                 eu4_base + eu4::kHookMetaParam.rva,
                 eu4::kHookMetaParam.prologue,
@@ -1836,6 +1842,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                 eu4::kHookMetaParam.near_len,
                 reinterpret_cast<void*>(&DetourMetaParam),
                 reinterpret_cast<void**>(&g_orig_meta_param));
+            if (mc_ok && mp_ok) txn.Commit();
         }
         g_meta_installed = (mc_ok && mp_ok);
         ok &= g_meta_installed;

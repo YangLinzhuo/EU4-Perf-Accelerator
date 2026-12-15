@@ -1337,23 +1337,29 @@ bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg) {
                                         reinterpret_cast<void**>(&g_orig_port_table));
     }
 
-    if (cfg.army_search_memo) {
-        const bool h1 = install_hook(eu4::kHookAiArmySearch,
-                                     reinterpret_cast<void*>(&Hook_AiArmySearch),
-                                     reinterpret_cast<void**>(&g_orig_ai_army_search));
-        const bool h2 = install_hook(eu4::kHookUnitPathSearch,
-                                     reinterpret_cast<void*>(&Hook_UnitPathSearch),
-                                     reinterpret_cast<void**>(&g_orig_unit_path_search));
-        const bool h3 = install_hook(eu4::kHookUnitNeighbourMoves,
-                                     reinterpret_cast<void*>(&Hook_UnitNeighbourMoves),
-                                     reinterpret_cast<void**>(&g_orig_unit_nbr_moves));
-        const bool h4 = install_hook(eu4::kHookArmyHasMod,
-                                     reinterpret_cast<void*>(&Hook_ArmyHasMod),
-                                     reinterpret_cast<void**>(&g_orig_army_has_mod));
-        const bool h5 = install_hook(eu4::kHookArmyGetModVal,
-                                     reinterpret_cast<void*>(&Hook_ArmyGetModVal),
-                                     reinterpret_cast<void**>(&g_orig_army_get_mod_val));
-        g_army_installed = (h1 && h2 && h3 && h4 && h5);
+    if (cfg.army_search_memo &&
+        eu4::kHookAiArmySearch.rva && eu4::kHookUnitPathSearch.rva &&
+        eu4::kHookUnitNeighbourMoves.rva && eu4::kHookArmyHasMod.rva &&
+        eu4::kHookArmyGetModVal.rva) {
+        perf_hook::PatchTransaction txn(false);
+        const bool ok5 =
+            install_hook(eu4::kHookAiArmySearch,
+                         reinterpret_cast<void*>(&Hook_AiArmySearch),
+                         reinterpret_cast<void**>(&g_orig_ai_army_search)) &&
+            install_hook(eu4::kHookUnitPathSearch,
+                         reinterpret_cast<void*>(&Hook_UnitPathSearch),
+                         reinterpret_cast<void**>(&g_orig_unit_path_search)) &&
+            install_hook(eu4::kHookUnitNeighbourMoves,
+                         reinterpret_cast<void*>(&Hook_UnitNeighbourMoves),
+                         reinterpret_cast<void**>(&g_orig_unit_nbr_moves)) &&
+            install_hook(eu4::kHookArmyHasMod,
+                         reinterpret_cast<void*>(&Hook_ArmyHasMod),
+                         reinterpret_cast<void**>(&g_orig_army_has_mod)) &&
+            install_hook(eu4::kHookArmyGetModVal,
+                         reinterpret_cast<void*>(&Hook_ArmyGetModVal),
+                         reinterpret_cast<void**>(&g_orig_army_get_mod_val));
+        if (ok5) txn.Commit();
+        g_army_installed = ok5;
         if (!g_army_installed) {
             g_army_disabled.store(true, std::memory_order_release);
         }

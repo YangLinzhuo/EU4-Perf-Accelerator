@@ -6,6 +6,8 @@
 #include "sig_engine.h"
 #include "sig_solver.h"
 #include "ctfi.h"
+#include "body_contract.h"
+#include "eu4_body_contracts.h"
 #include "eu4_sigs_table.inl"
 
 #include <cstdio>
@@ -19,6 +21,122 @@ namespace {
 using namespace eu4_sigs_tbl;
 
 SubsystemCaps g_active_caps = {};
+
+static constexpr size_t kExtraBaseBytes    = 477u;
+static constexpr size_t kContractMaskBytes = 24u;
+static constexpr size_t kContractBlobBytes = 5u + kContractMaskBytes;
+static constexpr size_t kExtraBlobSize     = kExtraBaseBytes + kContractBlobBytes;
+
+uint64_t ComputeContractTableHash() noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    auto mix = [&](uint64_t v) noexcept {
+        h ^= v;
+        h *= 0x100000001B3ULL;
+    };
+#define EU4_MIX_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
+    mix(dh1); mix(dh2); mix(bh1); mix(bh2);
+    EU4_BODY_CONTRACT_SLOTS(EU4_MIX_CONTRACT)
+#undef EU4_MIX_CONTRACT
+    return h;
+}
+
+void AppendSleptName(SigResolveReport& out, size_t& name_pos, const char* name) noexcept {
+    if (!name || name_pos + 2u >= sizeof(out.body_contract_slept_names)) return;
+    if (name_pos > 0u) {
+        out.body_contract_slept_names[name_pos++] = ',';
+    }
+    const size_t nlen  = std::strlen(name);
+    const size_t avail = sizeof(out.body_contract_slept_names) - 1u - name_pos;
+    const size_t cp    = (nlen < avail) ? nlen : avail;
+    std::memcpy(out.body_contract_slept_names + name_pos, name, cp);
+    name_pos += cp;
+    out.body_contract_slept_names[name_pos] = '\0';
+}
+
+void SleepHookSpec(eu4::HookSpec& hs) noexcept {
+    hs.rva      = 0;
+    hs.len      = 0;
+    hs.near_len = 0;
+    std::memset(hs.prologue, 0, sizeof(hs.prologue));
+}
+
+void ApplyBodyContractsCold(const sig_engine::PeView& pe,
+                            SigResolveReport& out,
+                            uint8_t mode_raw,
+                            uint8_t* contract_blob) noexcept {
+    out.body_contracts_checked       = 0u;
+    out.body_contracts_slept         = 0u;
+    out.body_contract_slept_names[0] = '\0';
+    std::memset(contract_blob, 0, kContractBlobBytes);
+    if (mode_raw == 0u) return;
+
+    const auto mode = (mode_raw >= 2u) ? sig_engine::BodyContractMode::kStrictBody
+                                       : sig_engine::BodyContractMode::kStructDispSafe;
+    uint8_t slept_mask[kContractMaskBytes]{};
+    size_t name_pos = 0u;
+    size_t slot_idx = 0u;
+
+    auto check_slot = [&](const char* name, eu4::HookSpec& hs,
+                          uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
+        const size_t idx = slot_idx++;
+        if (hs.rva == 0u || hs.near_len < 5u || (dh1 == 0ULL && bh1 == 0ULL)) return;
+        ++out.body_contracts_checked;
+        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
+        if (!sig_engine::VerifyBodyContract(pe, static_cast<uint32_t>(hs.rva), spec, mode)) {
+            SleepHookSpec(hs);
+            if (idx < kContractMaskBytes * 8u) {
+                slept_mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7u));
+            }
+            ++out.body_contracts_slept;
+            AppendSleptName(out, name_pos, name);
+        }
+    };
+#define EU4_CHECK_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
+    check_slot(nm, eu4::hs, dh1, dh2, bh1, bh2);
+    EU4_BODY_CONTRACT_SLOTS(EU4_CHECK_CONTRACT)
+#undef EU4_CHECK_CONTRACT
+
+    const uint16_t checked16 = static_cast<uint16_t>(out.body_contracts_checked);
+    const uint16_t slept16   = static_cast<uint16_t>(out.body_contracts_slept);
+    contract_blob[0] = mode_raw;
+    std::memcpy(contract_blob + 1, &checked16, 2);
+    std::memcpy(contract_blob + 3, &slept16,   2);
+    std::memcpy(contract_blob + 5, slept_mask, kContractMaskBytes);
+}
+
+void ApplyBodyContractsWarm(const uint8_t* contract_blob,
+                            SigResolveReport& out,
+                            uint8_t mode_raw) noexcept {
+    out.body_contracts_checked       = 0u;
+    out.body_contracts_slept         = 0u;
+    out.body_contract_slept_names[0] = '\0';
+    if (mode_raw == 0u) return;
+
+    uint16_t checked16 = 0u;
+    uint16_t slept16   = 0u;
+    uint8_t slept_mask[kContractMaskBytes]{};
+    std::memcpy(&checked16, contract_blob + 1, 2);
+    std::memcpy(&slept16,   contract_blob + 3, 2);
+    std::memcpy(slept_mask, contract_blob + 5, kContractMaskBytes);
+    out.body_contracts_checked = checked16;
+    out.body_contracts_slept   = slept16;
+    if (slept16 == 0u) return;
+
+    size_t name_pos = 0u;
+    size_t slot_idx = 0u;
+    auto replay_slot = [&](const char* name, eu4::HookSpec& hs) noexcept {
+        const size_t idx = slot_idx++;
+        if (idx < kContractMaskBytes * 8u &&
+            (slept_mask[idx >> 3] & static_cast<uint8_t>(1u << (idx & 7u))) != 0u) {
+            SleepHookSpec(hs);
+            AppendSleptName(out, name_pos, name);
+        }
+    };
+#define EU4_REPLAY_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
+    replay_slot(nm, eu4::hs);
+    EU4_BODY_CONTRACT_SLOTS(EU4_REPLAY_CONTRACT)
+#undef EU4_REPLAY_CONTRACT
+}
 
 double QpcMs(LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER freq) {
     return (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
@@ -2766,7 +2884,8 @@ bool RunResolveInternal(uintptr_t module_base,
                         SigResolveReport& out,
                         bool is_live_relocated,
                         const char* const* fail_sym_names,
-                        size_t fail_sym_count) {
+                        size_t fail_sym_count,
+                        uint8_t body_contract_mode) {
     out = SigResolveReport{};
     out.total_symbols = kSymCount;
     out.total_offsets = kOffCount;
@@ -2787,14 +2906,16 @@ bool RunResolveInternal(uintptr_t module_base,
 
     std::vector<uint32_t> sym_rvas(kSymCount, 0);
     std::vector<uint32_t> off_vals(kOffCount, 0);
-    uint8_t extra_blob[477] = {}; // [0..4]: gov_bytes, [5..276]: WaveE..L, [277..388]: WaveM, [389..476]: WaveN
+    uint8_t extra_blob[kExtraBlobSize] = {}; // [0..4]: gov_bytes, [5..276]: WaveE..L, [277..388]: WaveM, [389..476]: WaveN, [477..505]: body contracts
 
-    const sig_engine::DiskCacheConfig cache_cfg{ cache_dir, L"eu4_sigs", 0x43533445u , 13u };
-    const bool use_cache = (cache_dir != nullptr && cache_dir[0] != L'\0' && fail_sym_count == 0);
+    const uint64_t cache_sig_hash = kSigTableHash ^ ComputeContractTableHash();
+    const sig_engine::DiskCacheConfig cache_cfg{ cache_dir, L"eu4_sigs", 0x43533445u , 14u };
+    const bool use_cache = (cache_dir != nullptr && cache_dir[0] != L'\0' && fail_sym_count == 0 && body_contract_mode != 0u);
     if (use_cache &&
         sig_engine::RvaDiskCache::Load(
-            cache_cfg, pe.timestamp, pe.size_of_image, pe.checksum, kSigTableHash,
+            cache_cfg, pe.timestamp, pe.size_of_image, pe.checksum, cache_sig_hash,
             kSymCount, kOffCount, sizeof(extra_blob), sym_rvas, off_vals, extra_blob) &&
+        extra_blob[kExtraBaseBytes] == body_contract_mode &&
         VerifyCacheAnchors(pe, sym_rvas)) {
         out.from_cache = true;
     } else {
@@ -3217,6 +3338,12 @@ bool RunResolveInternal(uintptr_t module_base,
         eu4::RVA_g_AeCacheEts              = wn.g_ae_cache_ets;
     }
 
+    if (out.from_cache) {
+        ApplyBodyContractsWarm(extra_blob + kExtraBaseBytes, out, body_contract_mode);
+    } else {
+        ApplyBodyContractsCold(pe, out, body_contract_mode, extra_blob + kExtraBaseBytes);
+    }
+
     for (uint32_t i = 0; i < kSymCount; ++i) {
         if (sym_rvas[i] != 0) {
             ++out.resolved_symbols;
@@ -3239,7 +3366,7 @@ bool RunResolveInternal(uintptr_t module_base,
 
     if (use_cache && !out.from_cache && out.caps.core_engine && out.caps.all_resolved) {
         sig_engine::RvaDiskCache::Save(
-            cache_cfg, pe.timestamp, pe.size_of_image, pe.checksum, kSigTableHash,
+            cache_cfg, pe.timestamp, pe.size_of_image, pe.checksum, cache_sig_hash,
             sym_rvas, off_vals, extra_blob, sizeof(extra_blob));
     }
 
@@ -3264,8 +3391,60 @@ bool RunResolveInternal(uintptr_t module_base,
 bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,
-                          bool is_live_relocated) {
-    return RunResolveInternal(module_base, cache_dir, out, is_live_relocated, nullptr, 0);
+                          bool is_live_relocated,
+                          uint8_t body_contract_mode) {
+    return RunResolveInternal(module_base, cache_dir, out, is_live_relocated, nullptr, 0, body_contract_mode);
+}
+
+bool DumpEu4BodyContractsHeader(uintptr_t module_base,
+                                bool is_live_relocated,
+                                const char* out_header_path) {
+    if (!out_header_path || !out_header_path[0]) return false;
+    sig_engine::PeView pe{};
+    if (!pe.InitFromMappedImage(module_base, is_live_relocated)) return false;
+
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, out_header_path, "wb") != 0 || !fp) return false;
+
+    fprintf(fp, "#pragma once\n");
+    fprintf(fp, "#include <cstdint>\n\n");
+    fprintf(fp, "// Auto-generated Normalized Body & Struct-Displacement Contracts for EU4.\n");
+    fprintf(fp, "// Source PE: ts=0x%08X img=0x%X\n", pe.timestamp, pe.size_of_image);
+    fprintf(fp, "// Refresh after any EU4 game update via:\n");
+    fprintf(fp, "//   test_offline.exe --dump-contracts <path/to/eu4.exe> <out_header.h>\n");
+    fprintf(fp, "// Format: X(name, hook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
+    fprintf(fp, "#define EU4_BODY_CONTRACT_SLOTS(X) \\\n");
+
+    struct Row {
+        const char* name;
+        const char* spec_name;
+        uint32_t    rva;
+        uint64_t    prev_dh;
+        uint64_t    prev_bh;
+    };
+    std::vector<Row> rows;
+#define EU4_COLLECT_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
+    rows.push_back(Row{nm, #hs, static_cast<uint32_t>(eu4::hs.rva), dh1, bh1});
+    EU4_BODY_CONTRACT_SLOTS(EU4_COLLECT_CONTRACT)
+#undef EU4_COLLECT_CONTRACT
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
+                             : sig_engine::BodyContractDigest{};
+        const uint64_t sec_dh = (r.prev_dh != 0ULL && r.prev_dh != d.disp_hash) ? r.prev_dh : 0ULL;
+        const uint64_t sec_bh = (r.prev_bh != 0ULL && r.prev_bh != d.body_hash) ? r.prev_bh : 0ULL;
+        const char* cont = (i + 1u < rows.size()) ? " \\" : "";
+        fprintf(fp, "    X(\"%s\", %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
+                r.name, r.spec_name,
+                static_cast<unsigned long long>(d.disp_hash),
+                static_cast<unsigned long long>(sec_dh),
+                static_cast<unsigned long long>(d.body_hash),
+                static_cast<unsigned long long>(sec_bh),
+                cont);
+    }
+    fclose(fp);
+    return true;
 }
 
 bool ResolveAllEu4SymbolsWithFaults(uintptr_t module_base,
@@ -3273,7 +3452,7 @@ bool ResolveAllEu4SymbolsWithFaults(uintptr_t module_base,
                                     bool is_live_relocated,
                                     const char* const* fail_sym_names,
                                     size_t fail_sym_count) {
-    return RunResolveInternal(module_base, nullptr, out, is_live_relocated, fail_sym_names, fail_sym_count);
+    return RunResolveInternal(module_base, nullptr, out, is_live_relocated, fail_sym_names, fail_sym_count, 1u);
 }
 
 const SubsystemCaps& GetActiveCaps() {

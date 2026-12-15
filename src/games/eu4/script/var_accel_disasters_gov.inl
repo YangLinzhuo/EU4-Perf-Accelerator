@@ -3128,7 +3128,7 @@ const std::vector<int32_t>* ResolveStaticGeoChildPids(Eu4GeoSnapshot* geo, void*
     if (geo_kind == 4u)      lookup_rva = eu4::RVA_LookupArea;
     else if (geo_kind == 3u) lookup_rva = eu4::RVA_LookupProvGroup;
     else if (geo_kind == 2u) lookup_rva = eu4::RVA_Fn_FindRegion;
-    else if (geo_kind == 1u) lookup_rva = eu4::kHookFindStaticModifier.rva;
+    else if (geo_kind == 1u) lookup_rva = eu4::RVA_LookupRegion;
     if (lookup_rva == 0) return nullptr;
 
     using FnDbLookup = const void*(__fastcall*)(const void* db, const void* std_str_key);

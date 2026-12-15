@@ -1934,6 +1934,7 @@ bool InstallDirtyMutatorHook(uintptr_t eu4_base, const eu4::HookSpec& spec,
                              DirtyProvRing* ring1, std::atomic<bool>* dirty1,
                              DirtyProvRing* ring2 = nullptr, std::atomic<bool>* dirty2 = nullptr,
                              std::atomic<uint64_t>* seq_bump = nullptr) {
+    if (spec.rva == 0 || spec.near_len < 5u) return false;
     void* stub = EmitDirtyRingTailStub(eu4_base + spec.rva, spec.prologue, spec.near_len,
                                        ring1, dirty1, ring2, dirty2, seq_bump);
     if (!stub) return false;
@@ -3331,7 +3332,9 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     g_fn_ctry_40a790     = reinterpret_cast<FnBoolPtr1>(eu4_base + eu4::RVA_Fn_CtryCheck40A790);
     g_fn_ai_099e40       = reinterpret_cast<FnBoolPtr1>(eu4_base + eu4::RVA_Fn_AiCheck099E40);
     g_fn_check_dlc       = reinterpret_cast<FnCheckDlc>(eu4_base + eu4::RVA_CheckDlcFlag);
-    g_fn_rel_update_truce = reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::kHookUpdateTruce.rva);
+    g_fn_rel_update_truce = eu4::kHookUpdateTruce.rva
+        ? reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::kHookUpdateTruce.rva)
+        : nullptr;
     g_fn_clist_push_tag   = eu4::RVA_Fn_CListPushTag
         ? reinterpret_cast<FnCListPushTag>(eu4_base + eu4::RVA_Fn_CListPushTag)
         : nullptr;
@@ -3341,7 +3344,9 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     g_fn_cm_ctor          = reinterpret_cast<FnVoidPtr2>(eu4_base + eu4::RVA_Fn_CalcMod_Ctor939EF0);
     g_fn_rel_a6bcf0       = reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::RVA_Fn_RelLoop1_A6BCF0);
     g_fn_rel_a6bee0       = reinterpret_cast<FnVoidPtr1U8>(eu4_base + eu4::RVA_Fn_RelLoop1_A6BEE0);
-    g_fn_check_35a470     = reinterpret_cast<FnCheck35A470>(eu4_base + eu4::kHookCtryCheck35A470.rva);
+    g_fn_check_35a470     = eu4::kHookCtryCheck35A470.rva
+        ? reinterpret_cast<FnCheck35A470>(eu4_base + eu4::kHookCtryCheck35A470.rva)
+        : nullptr;
 
     bool ok = true;
     bool need_dirty_hooks = (cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val);
@@ -3367,6 +3372,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvRemClaim.rva,
                                              eu4::kHookProvRemClaim.prologue, eu4::kHookProvRemClaim.len);
         if (dpre) {
+            perf_hook::PatchTransaction txn(false);
             dirty_hooks_ok = InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner,   &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner2,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner3,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
@@ -3377,6 +3383,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq);
             if (dirty_hooks_ok) {
+                txn.Commit();
                 eu4_simcache::RegisterProvOwnerCounter(&g_prov_owner_seq);
                 eu4_simcache::RegisterProvCoreClaimCounter(&g_prov_cc_seq);
             }
@@ -3401,6 +3408,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
 
         if (pre_ok) {
             void* mid_stub = cfg.verify_rk ? EmitRkVerifyMidStub(eu4_base) : EmitRkFastMidStub(eu4_base);
+            perf_hook::PatchTransaction txn(false);
             bool h1 = perf_hook::InstallHookNear5(eu4::kHookRefreshKnowledge.name,
                                                   eu4_base + eu4::kHookRefreshKnowledge.rva,
                                                   eu4::kHookRefreshKnowledge.prologue,
@@ -3418,7 +3426,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                     h4 = perf_hook::InstallRawNear5Jump("RK_FastMid",
                                                         eu4_base + eu4::RVA_RK_InnerLoopStart,
                                                         kMidStartBytes, 5, mid_stub);
-                    if (h4 && outer_loop_ok) {
+                    if (h4 && outer_loop_ok && g_fn_check_35a470 != nullptr) {
                         void* sweep_stub = EmitRkOuterLoopSweepStub(eu4_base);
                         if (sweep_stub) {
                             g_rk_outer_installed = perf_hook::InstallRawNear5Jump("RK_OuterSweep",
@@ -3437,6 +3445,11 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                 }
             }
             g_rk_installed = (h1 && h4);
+            if (g_rk_installed) {
+                txn.Commit();
+            } else {
+                g_rk_outer_installed = false;
+            }
             ok &= g_rk_installed;
 
             // (M2): Sparse BorderDiv + Sparse 1C38/1C50 Zero + Fast 2060 Zero + AddBorderProvince fast-path
@@ -3637,6 +3650,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                                eu4::kHookAiCalcProvVal.prologue, eu4::kHookAiCalcProvVal.len) &&
                       perf_hook::CheckPrologue(eu4_base + eu4::RVA_AI_HarmLoopStart, kHarmBytes, 11);
         if (pre_ok) {
+            perf_hook::PatchTransaction txn(false);
             bool hpv = perf_hook::InstallHookNear5(eu4::kHookAiCalcProvVal.name,
                                                    eu4_base + eu4::kHookAiCalcProvVal.rva,
                                                    eu4::kHookAiCalcProvVal.prologue,
@@ -3651,6 +3665,11 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                                                        kHarmBytes, 11, hstub);
             }
             g_ai_pv_installed = (hpv && g_harm_stub_installed);
+            if (g_ai_pv_installed) {
+                txn.Commit();
+            } else {
+                g_harm_stub_installed = false;
+            }
             ok &= g_ai_pv_installed;
             char buf[220];
             sprintf_s(buf, "  [N1] AI CalcProvinceValue Prefilter + O(1) Harmonize (%s): %s",

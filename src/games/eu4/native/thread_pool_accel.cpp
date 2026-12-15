@@ -218,14 +218,18 @@ bool InitThreadPoolAccel(uintptr_t eu4_base, const ThreadPoolAccelConfig& cfg) {
             eu4_base, eu4::kHookThreadPoolWorker, &Hook_ThreadPoolWorker, &g_orig_tp_worker);
     }
 
-    if (cfg.parallel_for_accel) {
-        g_parwait2_hooked = eu4::InstallNear5Typed(
+    if (cfg.parallel_for_accel &&
+        eu4::kHookParallelWait2.rva && eu4::kHookParallelWait2.near_len >= 5u &&
+        eu4::kHookParallelFor.rva && eu4::kHookParallelFor.near_len >= 5u) {
+        perf_hook::PatchTransaction txn(false);
+        const bool h1 = eu4::InstallNear5Typed(
             eu4_base, eu4::kHookParallelWait2, &Hook_ParallelWait2, &g_orig_parallel_wait2);
-        if (g_parwait2_hooked) {
-            g_parfor_hooked = eu4::InstallNear5Typed(
-                eu4_base, eu4::kHookParallelFor, &Hook_ParallelFor, &g_orig_parallel_for);
-        }
-        if (g_parfor_hooked && g_parwait2_hooked) {
+        const bool h2 = h1 && eu4::InstallNear5Typed(
+            eu4_base, eu4::kHookParallelFor, &Hook_ParallelFor, &g_orig_parallel_for);
+        if (h1 && h2) {
+            txn.Commit();
+            g_parwait2_hooked = true;
+            g_parfor_hooked   = true;
             g_parfor_gate.store(0u, std::memory_order_release);
         }
     }

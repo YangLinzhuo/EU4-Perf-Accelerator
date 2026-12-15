@@ -550,6 +550,7 @@ void InitTraditionDiploHooks(uintptr_t eu4_base) {
         if (fsite[0] == 0x41u && fsite[1] == 0x80u && fsite[2] == 0xBEu && fsite[7] == 0x00u) {
             void* stub = EmitM1DailyFlushStub(eu4_base);
             if (stub) {
+                perf_hook::PatchTransaction txn(false);
                 const bool h_flush = perf_hook::InstallRawNear5Jump(
                     "M1_DailyTradFlush", eu4_base + eu4::RVA_CtryDailyUpd_FlushSite, fsite, 8u, stub);
                 const bool h_army = h_flush && InstallHookSpec(
@@ -557,6 +558,7 @@ void InitTraditionDiploHooks(uintptr_t eu4_base) {
                 const bool h_navy = h_army && InstallHookSpec(
                     eu4::kHookSetNavyTradition, &Hook_SetTraditionImpl<false>, &g_orig_wm_set_navy_trad);
                 g_wm_m1_installed = (h_flush && h_army && h_navy);
+                if (g_wm_m1_installed) txn.Commit();
             }
         }
     }

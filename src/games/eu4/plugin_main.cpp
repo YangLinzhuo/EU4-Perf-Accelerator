@@ -319,6 +319,17 @@ void InitPlugin(HMODULE hMod) {
             if (used_dyn_sigs) {
                 _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [SigEngine] %s", sig_rep.summary);
                 eng::log::AppendLinePath(acfg.log_path, pbuf);
+                if (sig_rep.body_contracts_checked > 0u) {
+                    _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE,
+                                EU4_PERF_LOG_PREFIX " [BodyContract] Auto-sleep guard: %u/%u verified, %u slept%s%s%s",
+                                sig_rep.body_contracts_checked - sig_rep.body_contracts_slept,
+                                sig_rep.body_contracts_checked,
+                                sig_rep.body_contracts_slept,
+                                sig_rep.body_contracts_slept ? " [" : "",
+                                sig_rep.body_contracts_slept ? sig_rep.body_contract_slept_names : "",
+                                sig_rep.body_contracts_slept ? "]" : "");
+                    eng::log::AppendLinePath(acfg.log_path, pbuf);
+                }
                 const auto& scaps = sig_rep.caps;
                 const sig_engine::AnchorContract eu4_cap_contracts[] = {
                     { "sim_core",     sig_engine::EngineCapability::SimCore,          sig_engine::DeterminismProof::BitExact,                 true, true, false },

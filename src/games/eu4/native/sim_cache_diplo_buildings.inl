@@ -535,23 +535,31 @@ void InitDiploBuildingsHooks(uintptr_t eu4_base) {
         fn_wl_counts_rel       = reinterpret_cast<FnCountsTowardsRelLimit>(eu4_base + eu4::RVA_Fn_CountsTowardsRelLimit);
         fn_wl_get_cached_mods  = reinterpret_cast<FnCtryGetCachedModsWk>(eu4_base + eu4::kHookCtryGetCachedMods.rva);
         g_wl_mod_def_table_ptr = reinterpret_cast<const uintptr_t*>(eu4_base + eu4::RVA_g_ModDefTable);
-        g_wl_upd_act_installed = InstallHookSpec(eu4::kHookUpdateActiveCountries, &Hook_UpdateActiveCountries, &g_orig_wl_upd_act);
-        if (g_wl_upd_act_installed) {
-            g_wl_diplo_slots_installed = InstallHookSpec(eu4::kHookCalcDiploRelSlots, &Hook_CalcDiploRelSlots, &g_orig_wl_diplo_slots);
+        perf_hook::PatchTransaction txn(false);
+        const bool h1 = InstallHookSpec(eu4::kHookUpdateActiveCountries, &Hook_UpdateActiveCountries, &g_orig_wl_upd_act);
+        const bool h2 = h1 && InstallHookSpec(eu4::kHookCalcDiploRelSlots, &Hook_CalcDiploRelSlots, &g_orig_wl_diplo_slots);
+        if (h1 && h2) {
+            txn.Commit();
+            g_wl_upd_act_installed     = true;
+            g_wl_diplo_slots_installed = true;
         }
     }
 
     // AiBuildBuildings (0x118D20) + CountProvBuildings (0xA034B0 via LTCG-safe W^X stub)
     if (eu4::kHookAiBuildBuildings.rva && eu4::kHookAiBuildBuildings.near_len >= 5u &&
         eu4::kHookCountProvBuildings.rva && eu4::kHookCountProvBuildings.near_len >= 5u) {
-        g_wl_ai_build_installed = InstallHookSpec(eu4::kHookAiBuildBuildings, &Hook_AiBuildBuildings, &g_orig_wl_ai_build);
-        if (g_wl_ai_build_installed) {
-            void* stub = EmitCountProvBuildingsStub();
-            if (stub) {
-                g_wl_cnt_bldgs_installed = InstallHookSpec(
-                    eu4::kHookCountProvBuildings,
-                    reinterpret_cast<FnCountProvBuildings>(stub),
-                    &g_orig_wl_cnt_bldgs);
+        void* stub = EmitCountProvBuildingsStub();
+        if (stub) {
+            perf_hook::PatchTransaction txn(false);
+            const bool h1 = InstallHookSpec(eu4::kHookAiBuildBuildings, &Hook_AiBuildBuildings, &g_orig_wl_ai_build);
+            const bool h2 = h1 && InstallHookSpec(
+                eu4::kHookCountProvBuildings,
+                reinterpret_cast<FnCountProvBuildings>(stub),
+                &g_orig_wl_cnt_bldgs);
+            if (h1 && h2) {
+                txn.Commit();
+                g_wl_ai_build_installed  = true;
+                g_wl_cnt_bldgs_installed = true;
             }
         }
     }
