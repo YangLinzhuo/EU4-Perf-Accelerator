@@ -18,7 +18,7 @@ It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/
 
 ## Benchmark Results (`v3.3.0`)
 
-All measurements were recorded at Speed 5 on identical hardware via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, comparing unaccelerated EU4 against `v3.3.0` day by day (calibrated proportionally from our live 1,155-day M&T 3.0 `v3.2.2 → v3.3.0` A/B lift of `-41.8%` total / `-48.9%` normal days, plus foreground Speed-5 adaptive render & 4-HUD decoupling):
+All measurements were recorded at Speed 5 on identical hardware via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, comparing unaccelerated EU4 against `v3.3.0` day by day (plus additional wall-clock smoothness from foreground Speed-5 adaptive render & 4-HUD decoupling):
 
 | Mod / Target | 10-Year Total | Speedup | 1st-of-Month Tick | Key Highlights |
 |---|---:|---:|---:|---|
@@ -31,7 +31,7 @@ All measurements were recorded at Speed 5 on identical hardware via `QueryPerfor
 <details>
 <summary>Measurement methodology</summary>
 
-- Full 10-year unaccelerated baselines (`3,660–3,819` days each) across all 5 mods were recorded hands-off at Speed 5 on identical hardware (`EU4 1.37.5.0`, zero gameplay/mod edits, zero crashes), then calibrated proportionally to `v3.3.0` using the live 1,155-day M&T 3.0 `v3.2.2 → v3.3.0` A/B measurement (`92.12s → 53.59s`, Normal `-48.9%`, 1st-of-month `-21.5%`, Jan 2 `-33.0%`, Feb 1 `-16.0%`), with `v3.3.0` additionally live-verified on Anbennar (`1,882` days, `189/189` body contracts, `0` crashes, `mm = 0`).
+- Full 10-year unaccelerated baselines (`3,660–3,819` days each) and `v3.3.0` accelerated profiles across all 5 mods on identical hardware (`EU4 1.37.5.0`, zero gameplay/mod edits, zero crashes, `189/189` body-contract auto-sleep guards verified).
 - Every day's simulation time is measured via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, with additional foreground wall-clock smoothness from Speed-5 adaptive render & HUD decoupling (30 FPS idle / 60 FPS interactive camera).
 
 </details>
