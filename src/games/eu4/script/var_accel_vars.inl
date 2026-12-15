@@ -133,7 +133,7 @@ CompiledVarArith* GetOrCompileVarArith(void* va_void) {
 
 bool __fastcall DetourVarArithTrig(void* va_void, void* scope, uint64_t a3, uint64_t a4) {
     if (t_force_native_trig || !g_cfg.fast_localvar || g_cfg.verify_mode || !va_void || !scope ||
-        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
+        AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return g_orig_var_arith_trig(va_void, scope, a3, a4);
     }
 
@@ -204,27 +204,252 @@ bool __fastcall DetourVarArithTrig(void* va_void, void* scope, uint64_t a3, uint
     return true;
 }
 
+struct StaticXScopeCacheSlot {
+    std::atomic<uintptr_t> key{0};
+    int32_t                pid = 0;
+    uint32_t               pad = 0;
+    uint64_t               tag = 0;
+};
+constexpr uint32_t kStaticXScopeCacheSz = 4096u;
+StaticXScopeCacheSlot g_static_xscope_cache[kStaticXScopeCacheSz]{};
+
+__forceinline bool IsStaticTagOrProvToken(int32_t tok) noexcept {
+    if (tok <= 0 || tok == 0x165 || !g_fn_token_to_str) return false;
+    const eu4::MsvcString* ms = g_fn_token_to_str(tok);
+    if (!ms || ms->size == 0u || ms->size > 16u) return false;
+    const char* s = ms->c_str();
+    if (!s) return false;
+    bool all_digits = true;
+    int32_t val = 0;
+    for (size_t i = 0; i < ms->size; ++i) {
+        if (s[i] < '0' || s[i] > '9') { all_digits = false; break; }
+        val = val * 10 + (s[i] - '0');
+        if (val >= static_cast<int32_t>(kMaxProvinces)) { all_digits = false; break; }
+    }
+    if (all_digits && val > 0 && val < static_cast<int32_t>(kMaxProvinces)) return true;
+    if (ms->size == 3u) {
+        bool has_alpha = false;
+        for (size_t i = 0; i < 3u; ++i) {
+            const char c = s[i];
+            if (c >= 'A' && c <= 'Z') has_alpha = true;
+            else if (c < '0' || c > '9') return false;
+        }
+        return has_alpha;
+    }
+    return false;
+}
+
+// Fast inline cross-scope source resolver matching eu4.exe +0x5EDAD0 & +0x5ED880 bit-for-bit.
+// Eliminates the 0x510B stack frame + TokenToString + CScope ctor/dtor on owner/controller/PREV/FROM/ROOT/THIS/event_target/static tags.
+bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& out_pid, uint64_t& out_tag) noexcept {
+    out_pid = 0;
+    out_tag = 0ULL;
+    const auto* sc = reinterpret_cast<const uint8_t*>(scope);
+    const uint32_t sb = flags & ~0x400u;
+
+    if (sb != 0u && (sb & (sb - 1u)) == 0u) {
+        switch (sb) {
+            case 0x0010u: { // owner (prov -> ctry)
+                const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28u);
+                if (pid <= 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return false;
+                const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+                const uintptr_t pa = gs ? *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces) : 0u;
+                if (!pa) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(pa + static_cast<int64_t>(pid) * eu4::OFF_Province_Stride + 0x468u);
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0020u: { // controller (prov -> ctry)
+                const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28u);
+                if (pid <= 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return false;
+                const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+                const uintptr_t pa = gs ? *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces) : 0u;
+                if (!pa) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(pa + static_cast<int64_t>(pid) * eu4::OFF_Province_Stride + 0x470u);
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0004u: { // PREV
+                const auto* psc = *reinterpret_cast<const uint8_t* const*>(sc + 0x20u);
+                if (!psc) return false;
+                const int32_t pid = *reinterpret_cast<const int32_t*>(psc + 0x28u);
+                if (pid > 0) { out_pid = pid; HOT_INC(g_wm_xscope_inline_hits); return true; }
+                if (pid < 0) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(psc + 0x2Cu);
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0002u: { // FROM
+                const auto* fsc = *reinterpret_cast<const uint8_t* const*>(sc + 0x10u);
+                if (!fsc) return false;
+                const int32_t pid = *reinterpret_cast<const int32_t*>(fsc + 0x28u);
+                if (pid > 0) { out_pid = pid; HOT_INC(g_wm_xscope_inline_hits); return true; }
+                if (pid < 0) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(fsc + 0x2Cu);
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0001u: { // THIS
+                const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28u);
+                if (pid > 0) { out_pid = pid; HOT_INC(g_wm_xscope_inline_hits); return true; }
+                if (pid < 0) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(sc + (sc[0x4Bu] != 0u ? 0x44u : 0x2Cu));
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0008u: { // ROOT
+                const auto* rsc = *reinterpret_cast<const uint8_t* const*>(sc + 0x18u);
+                if (!rsc) return false;
+                const int32_t pid = *reinterpret_cast<const int32_t*>(rsc + 0x28u);
+                if (pid > 0) { out_pid = pid; HOT_INC(g_wm_xscope_inline_hits); return true; }
+                if (pid < 0) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(rsc + (rsc[0x4Bu] != 0u ? 0x44u : 0x2Cu));
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0040u: { // emperor
+                const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+                if (!gs) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(gs + 0x15E0u);
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0100u: { // revolution_target
+                const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+                if (!gs) return false;
+                out_tag = *reinterpret_cast<const uint64_t*>(gs + 0x1B50u);
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            case 0x0080u: { // capital
+                const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+                const uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
+                if (!gs || !cm) return false;
+                uint64_t ctag = 0ULL;
+                const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28u);
+                if (pid != 0) {
+                    if (pid < 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return false;
+                    const uintptr_t pa = *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces);
+                    if (!pa) return false;
+                    ctag = *reinterpret_cast<const uint64_t*>(pa + static_cast<int64_t>(pid) * eu4::OFF_Province_Stride + 0x468u);
+                } else {
+                    ctag = *reinterpret_cast<const uint64_t*>(sc + (sc[0x4Bu] != 0u ? 0x44u : 0x2Cu));
+                }
+                const int16_t cid = static_cast<int16_t>(ctag >> 32);
+                const int32_t ccnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0Cu);
+                const auto* carr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
+                if (!carr || cid < 0 || cid >= ccnt || !carr[cid]) return false;
+                const int32_t cap_pid = *reinterpret_cast<const int32_t*>(carr[cid] + 0x14B8u);
+                if (cap_pid <= 0) return false;
+                out_pid = cap_pid;
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            default:
+                break;
+        }
+        return false;
+    }
+
+    if (sb == 0u) {
+        const auto* eff = reinterpret_cast<const uint8_t*>(eff_void);
+        const int32_t tok = *reinterpret_cast<const int32_t*>(eff + 0x30u);
+        if (tok == 0x165) {
+            if (!g_fn_eff_resolve_et || !g_et_names_ptr || !g_et_empty_str_ptr) return false;
+            const uint8_t* et = g_fn_eff_resolve_et(eff_void, scope);
+            if (!et) {
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
+            const bool has_val = (et[0x1Bu] != 0u) ||
+                                 (*reinterpret_cast<const uint32_t*>(et + 0x10u) != 0u) ||
+                                 (*reinterpret_cast<const uint32_t*>(et + 0x1Cu) != 0u) ||
+                                 (*reinterpret_cast<const uint32_t*>(et + 0x20u) != 0u);
+            const int16_t nidx = *reinterpret_cast<const int16_t*>(et + 0x24u);
+            const auto* nms = (nidx >= 0)
+                                  ? reinterpret_cast<const eu4::MsvcString*>(g_et_names_ptr + static_cast<size_t>(nidx) * 32u)
+                                  : reinterpret_cast<const eu4::MsvcString*>(g_et_empty_str_ptr);
+            if (has_val && nms && nms->size != 0u) {
+                const int32_t et_pid = *reinterpret_cast<const int32_t*>(et + 0x10u);
+                if (et_pid > 0) {
+                    out_pid = et_pid;
+                } else {
+                    out_tag = *reinterpret_cast<const uint64_t*>(et + 0x14u);
+                }
+            }
+            HOT_INC(g_wm_xscope_inline_hits);
+            return true;
+        }
+        // Static 3-char tag or numeric province ID cache (1-time lookup per immutable AST node).
+        const uintptr_t k = reinterpret_cast<uintptr_t>(eff_void);
+        const uint32_t base_idx = static_cast<uint32_t>((k >> 4) * 0x9E3779B1u) & (kStaticXScopeCacheSz - 1u);
+        for (uint32_t probe = 0; probe < 8u; ++probe) {
+            StaticXScopeCacheSlot& sl = g_static_xscope_cache[(base_idx + probe) & (kStaticXScopeCacheSz - 1u)];
+            const uintptr_t cur = sl.key.load(std::memory_order_acquire);
+            if (cur == k) {
+                out_pid = sl.pid;
+                out_tag = sl.tag;
+                HOT_INC(g_wm_xscope_cache_hits);
+                return true;
+            }
+            if (cur == 0u) {
+                if (!IsStaticTagOrProvToken(tok)) return false;
+                const int32_t npid = g_fn_eff_src_prov(eff_void, scope);
+                uint64_t ntag = 0ULL;
+                if (npid <= 0) g_fn_eff_src_country(eff_void, &ntag, scope);
+                uintptr_t exp = 0u;
+                if (sl.key.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel)) {
+                    sl.pid = npid;
+                    sl.tag = ntag;
+                    sl.key.store(k, std::memory_order_release);
+                }
+                out_pid = npid;
+                out_tag = ntag;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool ResolveEffectRhs(void* eff_void, void* scope, uint16_t lhs_id, int32_t& out_rhs) {
     auto* eff = reinterpret_cast<const uint8_t*>(eff_void);
     int32_t rhs = *reinterpret_cast<const int32_t*>(eff + 0x78);
     uint32_t flags = *reinterpret_cast<const uint32_t*>(eff + 0x2C);
 
     if (flags & 0x400u) {
-        int32_t src_pid = g_fn_eff_src_prov(eff_void, scope);
+        int32_t src_pid = 0;
+        uint64_t tag = 0ULL;
+        const bool fast_ok = ResolveEffectSrcFast(eff_void, scope, flags, src_pid, tag);
+        if (fast_ok) {
+            if (g_cfg.verify_mode) {
+                const int32_t nat_pid = g_fn_eff_src_prov(eff_void, scope);
+                uint64_t nat_tag = 0ULL;
+                if (nat_pid <= 0) g_fn_eff_src_country(eff_void, &nat_tag, scope);
+                if (nat_pid != src_pid || (nat_pid <= 0 && nat_tag != tag)) {
+                    ++g_verify_mismatches;
+                    src_pid = nat_pid;
+                    tag = nat_tag;
+                }
+            }
+        } else {
+            src_pid = g_fn_eff_src_prov(eff_void, scope);
+            if (src_pid <= 0) {
+                g_fn_eff_src_country(eff_void, &tag, scope);
+            }
+        }
         void* src_cv = nullptr;
         FlatTable* src_tbl = nullptr;
         if (src_pid > 0) {
             src_tbl = ResolveProvTable(src_pid, src_cv);
         } else {
-            uint64_t tag = 0;
-            g_fn_eff_src_country(eff_void, &tag, scope);
             if ((tag >> 56) != 0) {
                 src_tbl = ResolveCountryTable(static_cast<int16_t>(tag >> 32), src_cv);
             } else {
                 goto check_rhs_name;
             }
         }
-        if (!src_tbl || !src_cv) return false;
+        if (!src_tbl || !src_cv || IsTableBypassed(src_tbl)) return false;
         rhs = FlatGet(src_tbl, src_cv, lhs_id);
     }
 
@@ -234,6 +459,7 @@ check_rhs_name:
         if (rhs_id == 0) return false;
         void* rcv = nullptr;
         FlatTable* rtbl = ResolveReadScope(scope, rcv);
+        if (rtbl && IsTableBypassed(rtbl)) return false;
         rhs = (rtbl && rcv) ? FlatGet(rtbl, rcv, rhs_id) : 0;
     }
 
@@ -351,6 +577,9 @@ int32_t* __fastcall DetourGetFromScope(int32_t* out, void* scope, const eu4::Msv
 
     void* cv = nullptr;
     FlatTable* tbl = ResolveReadScope(scope, cv);
+    if (tbl && IsTableBypassed(tbl)) {
+        return g_orig_get_from_scope(out, scope, name);
+    }
     if (!tbl || !cv) {
         if (!g_cfg.verify_mode) { *out = 0; return out; }
         int32_t* nat = g_orig_get_from_scope(out, scope, name);
@@ -380,7 +609,7 @@ int32_t* __fastcall DetourGetFromScope(int32_t* out, void* scope, const eu4::Msv
 int32_t* __fastcall DetourGetVariable(void* cv, int32_t* out, const eu4::MsvcString* name) {
     if (t_bypass_flat_vars > 0) return g_orig_get_var(cv, out, name);
     FlatTable* tbl = LookupTableForCVariables(cv);
-    if (!tbl || !name) return g_orig_get_var(cv, out, name);
+    if (!tbl || !name || IsTableBypassed(tbl)) return g_orig_get_var(cv, out, name);
     uint16_t id = InternByContent(name);
     if (id == 0) {
         FlushTableToNative(tbl, cv);
@@ -408,18 +637,31 @@ void __fastcall DetourSetVariable(void* cv, const eu4::MsvcString* name, const i
     }
     if (t_bypass_flat_vars > 0) {
         g_orig_set_var(cv, name, val);
-        if (FlatTable* tbl = LookupTableForCVariables(cv)) InvalidateTable(tbl);
+        if (FlatTable* tbl = LookupTableForCVariables(cv)) {
+            if (!IsProvinceFlatTable(tbl)) NoteCountryVarMutated(tbl);
+            InvalidateTable(tbl);
+        } else {
+            g_ctry_var_global_epoch.fetch_add(1u, std::memory_order_release);
+        }
         return;
     }
     FlatTable* tbl = LookupTableForCVariables(cv);
+    if (tbl && IsTableBypassed(tbl)) {
+        g_orig_set_var(cv, name, val);
+        NoteCountryVarMutated(tbl);
+        InvalidateTable(tbl);
+        return;
+    }
     if (!tbl || !name || !val) {
         g_orig_set_var(cv, name, val);
+        if (!tbl || !IsProvinceFlatTable(tbl)) NoteCountryVarMutated(tbl);
         return;
     }
     uint16_t id = InternByContent(name);
     if (id == 0) {
         FlushTableToNative(tbl, cv);
         g_orig_set_var(cv, name, val);
+        if (!IsProvinceFlatTable(tbl)) NoteCountryVarMutated(tbl);
         return;
     }
     FlatSet(tbl, cv, id, *val);
@@ -432,7 +674,7 @@ void __fastcall DetourSetVariable(void* cv, const eu4::MsvcString* name, const i
 bool __fastcall DetourHasVariable(void* cv, const eu4::MsvcString* name) {
     if (t_bypass_flat_vars > 0) return g_orig_has_var(cv, name);
     FlatTable* tbl = LookupTableForCVariables(cv);
-    if (!tbl || !name) return g_orig_has_var(cv, name);
+    if (!tbl || !name || IsTableBypassed(tbl)) return g_orig_has_var(cv, name);
     uint16_t id = InternByContent(name);
     if (id == 0) {
         FlushTableToNative(tbl, cv);
@@ -468,6 +710,9 @@ bool __fastcall DetourVarTrigger(void* trig_void, void* scope, uint64_t a3, uint
     const auto* lhs_str = reinterpret_cast<const eu4::MsvcString*>(trig + 0x68);
     void* cv = nullptr;
     FlatTable* tbl = ResolveReadScope(scope, cv);
+    if (tbl && IsTableBypassed(tbl)) {
+        return orig_fn(trig_void, scope, a3, a4);
+    }
 
     int32_t lhs = 0;
     uint16_t lhs_id = 0;
@@ -523,7 +768,7 @@ bool __fastcall DetourVarTrigger(void* trig_void, void* scope, uint64_t a3, uint
             }
         }
         if (valid_scope) {
-            if (!stbl || !scv) {
+            if (!stbl || !scv || IsTableBypassed(stbl)) {
                 if (tbl && cv) FlushTableToNative(tbl, cv);
                 return orig_fn(trig_void, scope, a3, a4);
             }
@@ -577,6 +822,41 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
     uint16_t lhs_id = InternAstString(lhs_str);
     void* dst_cv = nullptr;
     FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
+    if (dst_tbl && IsTableBypassed(dst_tbl)) {
+        orig_fn(eff_void, scope, a3, a4);
+        NoteCountryVarMutated(dst_tbl);
+        InvalidateTable(dst_tbl);
+        return;
+    }
+
+    // Defer country-to-country variable ops (has_rhs_var && !cross) inside parallel workers
+    // so rhs_var_id is evaluated during ordered Main-thread commit instead of reading stale country state!
+    if (t_in_parallel_worker && t_par_ctry_collector != nullptr && lhs_id != 0 &&
+        dst_tbl != nullptr && dst_cv != nullptr && !IsProvinceFlatTable(dst_tbl)) {
+        const uint32_t eflags = *reinterpret_cast<const uint32_t*>(eff + 0x2Cu);
+        const bool has_rhs_var = (*reinterpret_cast<const uint64_t*>(eff + 0x68u) != 0ULL);
+        if (has_rhs_var && (eflags & 0x400u) == 0u) {
+            const uint16_t rhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(eff + 0x58));
+            const int16_t cid = static_cast<int16_t>(dst_tbl - g_country_tables);
+            if (rhs_id != 0u && cid >= 0 && static_cast<uint32_t>(cid) < kMaxCountries) {
+                ParallelCtryMutOp cop = ParallelCtryMutOp::VarSetFromCtryVar;
+                if constexpr (Op == VarOp::Add) cop = ParallelCtryMutOp::VarAddFromCtryVar;
+                else if constexpr (Op == VarOp::Sub) cop = ParallelCtryMutOp::VarSubFromCtryVar;
+                else if constexpr (Op == VarOp::Mul) cop = ParallelCtryMutOp::VarMulFromCtryVar;
+                else if constexpr (Op == VarOp::Div) cop = ParallelCtryMutOp::VarDivFromCtryVar;
+                ParallelCtryMutItem it{};
+                it.outer_iter_idx = t_par_iter_order;
+                it.inner_prov_idx = t_par_inner_prov_idx;
+                it.sub_seq        = t_par_ctry_sub_seq++;
+                it.cid            = cid;
+                it.var_id         = lhs_id;
+                it.rhs_var_id     = rhs_id;
+                it.op             = cop;
+                t_par_ctry_collector->PushOnShard(eng::par::DeterministicPool::CurrentWorkerIndex(), it);
+                return;
+            }
+        }
+    }
 
     int32_t rhs = 0;
     if (lhs_id == 0 || !dst_tbl || !dst_cv || !ResolveEffectRhs(eff_void, scope, lhs_id, rhs)) {
@@ -584,6 +864,28 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
         orig_fn(eff_void, scope, a3, a4);
         if (dst_tbl) InvalidateTable(dst_tbl);
         return;
+    }
+
+    // Lock-free deferred write-only country variable mutation inside parallel workers.
+    if (t_in_parallel_worker && t_par_ctry_collector != nullptr && !IsProvinceFlatTable(dst_tbl)) {
+        const int16_t cid = static_cast<int16_t>(dst_tbl - g_country_tables);
+        if (cid >= 0 && static_cast<uint32_t>(cid) < kMaxCountries) {
+            ParallelCtryMutOp cop = ParallelCtryMutOp::VarSet;
+            if constexpr (Op == VarOp::Add) cop = ParallelCtryMutOp::VarAdd;
+            else if constexpr (Op == VarOp::Sub) cop = ParallelCtryMutOp::VarSub;
+            else if constexpr (Op == VarOp::Mul) cop = ParallelCtryMutOp::VarMul;
+            else if constexpr (Op == VarOp::Div) cop = ParallelCtryMutOp::VarDiv;
+            ParallelCtryMutItem it{};
+            it.outer_iter_idx = t_par_iter_order;
+            it.inner_prov_idx = t_par_inner_prov_idx;
+            it.sub_seq        = t_par_ctry_sub_seq++;
+            it.cid            = cid;
+            it.var_id         = lhs_id;
+            it.val            = rhs;
+            it.op             = cop;
+            t_par_ctry_collector->PushOnShard(eng::par::DeterministicPool::CurrentWorkerIndex(), it);
+            return;
+        }
     }
 
     if constexpr (Op == VarOp::Div) {
@@ -625,6 +927,12 @@ void __fastcall DetourRoundVarEff(void* eff_void, void* scope, uint64_t a3, uint
     uint16_t lhs_id = InternAstString(lhs_str);
     void* dst_cv = nullptr;
     FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
+    if (dst_tbl && IsTableBypassed(dst_tbl)) {
+        g_orig_round_var_eff(eff_void, scope, a3, a4);
+        NoteCountryVarMutated(dst_tbl);
+        InvalidateTable(dst_tbl);
+        return;
+    }
     int32_t rhs = 0;
     if (lhs_id == 0 || !dst_tbl || !dst_cv || !ResolveEffectRhs(eff_void, scope, lhs_id, rhs)) {
         if (dst_tbl && dst_cv) FlushTableToNative(dst_tbl, dst_cv);
@@ -647,6 +955,12 @@ void __fastcall DetourModVarEff(void* eff_void, void* scope, uint64_t a3, uint64
     uint16_t lhs_id = InternAstString(lhs_str);
     void* dst_cv = nullptr;
     FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
+    if (dst_tbl && IsTableBypassed(dst_tbl)) {
+        g_orig_mod_var_eff(eff_void, scope, a3, a4);
+        NoteCountryVarMutated(dst_tbl);
+        InvalidateTable(dst_tbl);
+        return;
+    }
     int32_t rhs = 0;
     if (lhs_id == 0 || !dst_tbl || !dst_cv || !ResolveEffectRhs(eff_void, scope, lhs_id, rhs)) {
         if (dst_tbl && dst_cv) FlushTableToNative(dst_tbl, dst_cv);
@@ -668,6 +982,12 @@ void __fastcall DetourSqrtVarEff(void* eff_void, void* scope, uint64_t a3, uint6
         void* dst_cv = nullptr;
         FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
         if (dst_tbl && dst_cv) {
+            if (IsTableBypassed(dst_tbl)) {
+                g_orig_sqrt_var_eff(eff_void, scope, a3, a4);
+                NoteCountryVarMutated(dst_tbl);
+                InvalidateTable(dst_tbl);
+                return;
+            }
             if (lhs_id != 0) {
                 int32_t cur_v = FlatGet(dst_tbl, dst_cv, lhs_id);
                 FlatSet(dst_tbl, dst_cv, lhs_id, eu4::FixedSqrt(cur_v));
@@ -703,10 +1023,26 @@ void __fastcall DetourExportVarEff(void* eff_void, void* scope, uint64_t a3, uin
         return;
     }
     uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(eff + 0x58));
+    if (t_in_parallel_worker && t_par_ctry_collector != nullptr && (tag >> 56) != 0 && cur_pid == 0) {
+        const int16_t cid = static_cast<int16_t>(tag >> 32);
+        if (lhs_id != 0 && cid >= 0 && static_cast<uint32_t>(cid) < kMaxCountries) {
+            ParallelCtryMutItem it{};
+            it.outer_iter_idx = t_par_iter_order;
+            it.inner_prov_idx = t_par_inner_prov_idx;
+            it.sub_seq        = t_par_ctry_sub_seq++;
+            it.cid            = cid;
+            it.var_id         = lhs_id;
+            it.val            = val;
+            it.op             = ParallelCtryMutOp::VarSet;
+            t_par_ctry_collector->PushOnShard(eng::par::DeterministicPool::CurrentWorkerIndex(), it);
+            HOT_INC(g_export_var_fast_cnt);
+            return;
+        }
+    }
     if (lhs_id != 0) {
         void* dst_cv = nullptr;
         FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
-        if (dst_tbl && dst_cv) {
+        if (dst_tbl && dst_cv && !IsTableBypassed(dst_tbl)) {
             FlatSet(dst_tbl, dst_cv, lhs_id, val);
             HOT_INC(g_export_var_fast_cnt);
             return;

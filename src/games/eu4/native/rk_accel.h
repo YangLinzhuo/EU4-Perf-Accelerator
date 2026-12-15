@@ -63,6 +63,12 @@ struct RkStats {
     uint64_t pv_verified;
     uint64_t pv_mismatches;
     double   pv_total_ms;
+    uint64_t wm_rk_border_div_sparse;
+    uint64_t wm_rk_zero_sparse;
+    uint64_t wm_rk_addborder_skip;
+    uint64_t wn_evopt_rk_elided;
+    uint64_t wn_border_stamp_fast;
+    uint64_t wn_border_stamp_mm;
 };
 
 bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg);
@@ -71,6 +77,22 @@ void ShutdownRkAccel();
 void MarkWorldReligDirty();
 
 void InvalidateStaticMap();
+
+// Per-thread guard for empty/RK-clean CSelectEventOptionCommand::Execute RK elision.
+void SetEvOptRkElideGuard(void* ctry, const void* reason_str, uint64_t prov_ep, uint32_t mil_ep, uint32_t cmod_ep);
+void ClearEvOptRkElideGuard();
+
+struct ScopedEvOptRkElideGuard {
+    ScopedEvOptRkElideGuard(void* ctry, const void* reason_str,
+                            uint64_t prov_ep, uint32_t mil_ep, uint32_t cmod_ep) noexcept {
+        SetEvOptRkElideGuard(ctry, reason_str, prov_ep, mil_ep, cmod_ep);
+    }
+    ~ScopedEvOptRkElideGuard() noexcept {
+        ClearEvOptRkElideGuard();
+    }
+    ScopedEvOptRkElideGuard(const ScopedEvOptRkElideGuard&) = delete;
+    ScopedEvOptRkElideGuard& operator=(const ScopedEvOptRkElideGuard&) = delete;
+};
 
 RkStats GetRkStats();
 

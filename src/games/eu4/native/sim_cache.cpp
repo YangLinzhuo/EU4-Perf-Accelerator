@@ -4,6 +4,7 @@
 #include <emmintrin.h>
 #include <xmmintrin.h>
 #include "sim_cache.h"
+#include "ai_fm_action_index.h"
 #include "seqlock_ring.h"
 #include "interval_bound_pruner.h"
 #include "msvc_umap_mirror.h"
@@ -133,6 +134,17 @@ FnMsvcStrAssign  fn_msvc_str_assign = nullptr;
 FnDailyTbb1Dlc   fn_daily_tbb1_dlc  = nullptr;
 using FnCopyStaticModAssign = void*(__fastcall*)(void*, const void*);
 FnCopyStaticModAssign g_orig_copy_static_mod_assign = nullptr;
+using FnCtryGetTolCore      = int32_t*(__fastcall*)(const void* ctry, int32_t* out_val, const void* prov_cmod, const void* relig);
+using FnCtryGetCachedMods   = uint8_t*(__fastcall*)(void* cached_mods_subobj);
+using FnProvDevScale        = void*(__fastcall*)(void* prov, int32_t* out_val, const int32_t* arg3);
+using FnProvSepYears        = int32_t(__fastcall*)(void* prov, const int32_t* mod_c3, uint8_t flag);
+FnCtryGetTolCore    fn_s32_get_tol_core    = nullptr;
+FnCtryGetCachedMods fn_s32_get_cached_mods = nullptr;
+FnProvGetDev        fn_s15_get_manp_raw    = nullptr;
+FnProvGetTotDev     fn_s15_get_dev_raw     = nullptr;
+FnProvDevScale      fn_s15_get_dev_scale   = nullptr;
+FnBoolPtr1          fn_s15_has_no_sailors  = nullptr;
+FnProvSepYears      fn_s34_get_sep_years   = nullptr;
 
 FnGeneric4 g_orig_diplo_set      = nullptr;
 FnGeneric4 g_orig_diplo_clear    = nullptr;
@@ -144,21 +156,23 @@ FnGeneric4 g_orig_monthly_serial = nullptr;
 FnGeneric4 g_orig_init_save      = nullptr;
 FnGeneric4 g_orig_set_fort_maint = nullptr;
 
-std::atomic<uint32_t> g_global_epoch{1};
-std::atomic<uint32_t> g_country_mod_epoch[4096]{};
-std::atomic<uint32_t> g_country_mod_global_bump{1};
-std::atomic<int32_t>  g_mil_mut_depth{0};
-std::atomic<uint32_t> g_mil_epoch{2};
-std::atomic<uint64_t> g_ai_fm_epoch{1};
-std::atomic<uint64_t> g_session_epoch{1};
-std::atomic<uintptr_t> g_observed_world_ptr{0};
-std::atomic<uint32_t> g_trade_power_epoch{1};
+// Read-hot invalidation epochs isolated onto dedicated 64B cache lines away from write-hot telemetry counters.
+alignas(64) std::atomic<uint32_t>  g_global_epoch{1};
+alignas(64) std::atomic<uint32_t>  g_country_mod_epoch[4096]{};
+alignas(64) std::atomic<uint32_t>  g_country_mod_global_bump{1};
+alignas(64) std::atomic<int32_t>   g_mil_mut_depth{0};
+            std::atomic<uint32_t>  g_mil_epoch{2};
+alignas(64) std::atomic<uint64_t>  g_ai_fm_epoch{1};
+alignas(64) std::atomic<uint64_t>  g_session_epoch{1};
+alignas(64) std::atomic<uint64_t>  g_prov_owner_strict_epoch{1};
+            std::atomic<uintptr_t> g_observed_world_ptr{0};
+alignas(64) std::atomic<uint32_t>  g_trade_power_epoch{1};
 
 constexpr size_t kMaxSessionResetCbs = 16;
-void (*g_session_reset_cbs[kMaxSessionResetCbs])() = {};
+alignas(64) void (*g_session_reset_cbs[kMaxSessionResetCbs])() = {};
 std::atomic<size_t> g_session_reset_cnt{0};
 
-std::atomic<uint64_t> g_rel_calls{0};
+alignas(64) std::atomic<uint64_t> g_rel_calls{0};
 std::atomic<uint64_t> g_rel_hits{0};
 std::atomic<uint64_t> g_rel_mismatches{0};
 std::atomic<uint64_t> g_loyeq_calls{0};
@@ -208,7 +222,7 @@ std::atomic<uint64_t> g_mon_cser_calls{0};
 std::atomic<int64_t>  g_mon_cser_qpc{0};
 std::atomic<uint64_t> g_mon_cser_dead_calls{0};
 std::atomic<int64_t>  g_mon_cser_dead_qpc{0};
-std::atomic<uint64_t> g_prov_cm_calls{0};
+alignas(64) std::atomic<uint64_t> g_prov_cm_calls{0};
 std::atomic<int64_t>  g_prov_cm_qpc{0};
 std::atomic<int64_t>  g_prov_cm_rst_qpc{0};
 std::atomic<int64_t>  g_prov_cm_c36_qpc{0};
@@ -223,6 +237,8 @@ std::atomic<int64_t>  g_mon_rk_qpc{0};
 std::atomic<int64_t>  g_mon_cm_qpc{0};
 std::atomic<int64_t>  g_mon_prog_qpc{0};
 thread_local int      tl_in_mon_cser = 0;
+std::atomic<int32_t>  g_in_daily_tbb1{0};
+thread_local void*    t_wm_mon_ctry_cur = nullptr;
 std::atomic<uint64_t> g_pcm_slot_cyc[36]{};
 std::atomic<uint64_t> g_updest_calls{0};
 std::atomic<int64_t>  g_updest_qpc{0};
@@ -247,8 +263,10 @@ __declspec(noinline) void LogSimVerifyMismatch(std::atomic<uint64_t>& counter, u
 }
 
 #define SC_HOT_INC(atom_var) do { \
-    thread_local uint32_t tl_sc_ = 0; \
-    if ((++tl_sc_ & 255u) == 0u) (atom_var).fetch_add(256u, std::memory_order_relaxed); \
+    if (g_cfg.log_bench) { \
+        thread_local uint32_t tl_sc_ = 0; \
+        if ((++tl_sc_ & 255u) == 0u) (atom_var).fetch_add(256u, std::memory_order_relaxed); \
+    } \
 } while (0)
 
 __forceinline uint32_t GetCountryModEpoch(int16_t cid) {
@@ -549,7 +567,7 @@ struct alignas(64) ProvDevSlot {
 };
 static_assert(sizeof(ProvDevSlot) == 64, "ProvDevSlot must fit in 1 cache line");
 
-struct alignas(32) ProvFortSlot {
+struct alignas(64) ProvFortSlot {
     std::atomic<uint32_t> local_epoch{2};
     std::atomic<uint32_t> seq{0};
     uint32_t global_ep   = 0;
@@ -557,11 +575,11 @@ struct alignas(32) ProvFortSlot {
     uint32_t ctrl_mod_ep = 0;
     uint32_t ctrl_state  = 0xFFFFFFFFu;
     int32_t  val         = 0;
-    uint32_t pad         = 0;
+    uint32_t pad[9]{};
 };
-static_assert(sizeof(ProvFortSlot) == 32, "ProvFortSlot must be 32 bytes");
+static_assert(sizeof(ProvFortSlot) == 64, "ProvFortSlot must fit in 1 dedicated cache line");
 
-struct ProvPruneSlot {
+struct alignas(64) ProvPruneSlot {
     std::atomic<uint32_t> local_epoch{2};
     std::atomic<uint32_t> seq{0};
     uint32_t cached_local  = 0;
@@ -571,9 +589,11 @@ struct ProvPruneSlot {
     uintptr_t end   = 0;
     int32_t min_expiry = INT32_MIN;
     uint8_t valid      = 0;
+    uint8_t pad_[19]{};
 };
+static_assert(sizeof(ProvPruneSlot) == 64, "ProvPruneSlot must fit in 1 dedicated cache line");
 
-std::atomic<uint32_t> g_prov_read_gen{2};
+alignas(64) std::atomic<uint32_t> g_prov_read_gen{2};
 FnProvAddTempMod      g_orig_prov_add_temp = nullptr;
 FnProvReadMember      g_orig_prov_read_mem = nullptr;
 bool                  g_prune_barriers_ok  = false;
@@ -1033,6 +1053,30 @@ void FastProvSlot17_DevAndLocal(ProvCalcCtx* ctx) {
     FastAddRefToFlat(pm + 0x10, dst);
 }
 
+__forceinline bool IsPureAiCountrySimCache(const void* country_void) noexcept {
+    if (!country_void || !g_eu4_base) return false;
+    const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (!gs) return false;
+    const auto* country = reinterpret_cast<const uint8_t*>(country_void);
+    const uint64_t tag = *reinterpret_cast<const uint64_t*>(country + 0x20u);
+    const int16_t cid = static_cast<int16_t>(tag >> 32);
+    if (cid < 0) return false;
+
+    const uint64_t ptag = *reinterpret_cast<const uint64_t*>(gs + 0x1E60u);
+    if (static_cast<int16_t>(ptag >> 32) == cid) return false;
+    if (*reinterpret_cast<const uint8_t*>(gs + 0x1E66u) == 7u &&
+        *reinterpret_cast<const uint8_t*>(gs + 0x1E6Fu) != 0u) {
+        const uint64_t otag = *reinterpret_cast<const uint64_t*>(gs + 0x1E68u);
+        if (static_cast<int16_t>(otag >> 32) == cid) return false;
+    }
+
+    const int32_t* beg = *reinterpret_cast<const int32_t* const*>(gs + 0x1D48u);
+    const int32_t* end = *reinterpret_cast<const int32_t* const*>(gs + 0x1D50u);
+    if (!beg || beg >= end) return false;
+    if (cid >= (end - beg)) return false;
+    return (beg[cid] == 0);
+}
+
 void FastProvSlot31_Buildings(ProvCalcCtx* ctx) {
     auto* pm   = reinterpret_cast<uint8_t*>(ctx->pm);
     auto* prov = reinterpret_cast<uint8_t*>(ctx->prov);
@@ -1075,15 +1119,25 @@ void FastProvSlot31_Buildings(ProvCalcCtx* ctx) {
         if (!has_mfg) {
             FastAddRefToFlat(pm + 0x10, src_mod);
         } else {
-            void* copy = fn_op_new(0x150);
-            fn_copy_static_mod(copy, src_mod);
-            int32_t scale1000 = 1000;
-            fn_cmod_add_scaled(copy, bldg + 0x350, &scale1000);
-            void* owned = copy;
-            fn_cmod_add_owned(pm + 0x10, &owned);
-            if (owned) {
-                auto* vt = *reinterpret_cast<void* const* const*>(owned);
-                reinterpret_cast<void(__fastcall*)(void*, int)>(vt[0])(owned, 1);
+            const auto* mfg_mod = bldg + 0x350;
+            const uintptr_t m_eb = *reinterpret_cast<const uintptr_t*>(mfg_mod + 0xA8u);
+            const uintptr_t m_ee = *reinterpret_cast<const uintptr_t*>(mfg_mod + 0xB0u);
+            const uintptr_t s_eb = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(src_mod) + 0xA8u);
+            const uintptr_t s_ee = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(src_mod) + 0xB0u);
+            if (m_eb == m_ee && s_eb == s_ee && !g_cfg.verify_mode && IsPureAiCountrySimCache(ctx->owner_c)) {
+                FastAddRefToFlat(pm + 0x10, src_mod);
+                FastAddRefToFlat(pm + 0x10, mfg_mod);
+            } else {
+                void* copy = fn_op_new(0x150);
+                fn_copy_static_mod(copy, src_mod);
+                int32_t scale1000 = 1000;
+                fn_cmod_add_scaled(copy, bldg + 0x350, &scale1000);
+                void* owned = copy;
+                fn_cmod_add_owned(pm + 0x10, &owned);
+                if (owned) {
+                    auto* vt = *reinterpret_cast<void* const* const*>(owned);
+                    reinterpret_cast<void(__fastcall*)(void*, int)>(vt[0])(owned, 1);
+                }
             }
         }
     }
@@ -1095,6 +1149,290 @@ void FastProvSlot31_Buildings(ProvCalcCtx* ctx) {
     const auto* owner_c = reinterpret_cast<const uint8_t*>(ctx->owner_c);
     if (owner_c && *reinterpret_cast<const int32_t*>(owner_c + 0x14B8) == *reinterpret_cast<const int32_t*>(prov + 0x20) && ebp < 1) {
         *reinterpret_cast<int32_t*>(pm + 0x2458) = *reinterpret_cast<const int32_t*>(pm + 0x2454);
+    }
+}
+
+__forceinline void DirectScaleCModInPlace(uint8_t* m, int32_t scale) {
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(m + 0x64);
+    if (cnt <= 0) return;
+    auto* arr = *reinterpret_cast<int32_t* const*>(m + 0x58);
+    if (!arr) return;
+    const int64_t sc = static_cast<int64_t>(scale);
+    if (m[0x10] != 0) {
+        for (int32_t i = 0; i < cnt; ++i) {
+            if (arr[i * 2] != 0x286) {
+                arr[i * 2 + 1] = static_cast<int32_t>((static_cast<int64_t>(arr[i * 2 + 1]) * sc) / 1000LL);
+            }
+        }
+    } else {
+        for (int32_t i = 0; i < cnt; ++i) {
+            arr[i * 2 + 1] = static_cast<int32_t>((static_cast<int64_t>(arr[i * 2 + 1]) * sc) / 1000LL);
+        }
+    }
+}
+
+__forceinline void DirectSetCModKey(uint8_t* m, int32_t key, int32_t val) {
+    if (key == 0x286) return;
+    if (m[0x10] != 0 && key >= 0 && key < 0x286) {
+        auto* flat = *reinterpret_cast<int32_t* const*>(m + 0x58);
+        if (flat) {
+            flat[static_cast<size_t>(key) * 2u]      = key;
+            flat[static_cast<size_t>(key) * 2u + 1u] = val;
+            return;
+        }
+    }
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(m + 0x64);
+    auto* arr = *reinterpret_cast<int32_t* const*>(m + 0x58);
+    if (arr) {
+        for (int32_t i = 0; i < cnt; ++i) {
+            if (arr[i * 2] == key) {
+                arr[i * 2 + 1] = val;
+                return;
+            }
+        }
+    }
+    int32_t k_tmp = key;
+    int32_t v_tmp = val;
+    fn_smallarr_insert(m + 0x50, &k_tmp, &v_tmp);
+}
+
+__forceinline int32_t DirectCModGetVal(const void* mod_void, int32_t mod_id) {
+    const auto* mb = reinterpret_cast<const uint8_t*>(mod_void);
+    const auto* pairs = *reinterpret_cast<const int32_t* const*>(mb + 0x58);
+    int32_t raw = 0;
+    if (mb[0x10] != 0 && mod_id >= 0 && mod_id <= 0x286) {
+        if (pairs) raw = pairs[static_cast<int64_t>(mod_id) * 2 + 1];
+    } else {
+        const int32_t sz = *reinterpret_cast<const int32_t*>(mb + 0x64);
+        if (sz > 0 && pairs) {
+            for (int32_t i = 0; i < sz; ++i) {
+                if (pairs[static_cast<int64_t>(i) * 2] == mod_id) {
+                    raw = pairs[static_cast<int64_t>(i) * 2 + 1];
+                    break;
+                }
+            }
+        }
+    }
+    const uintptr_t def_tbl = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_ModHookMgr);
+    void* clamp_obj = (def_tbl && mod_id >= 0)
+        ? *reinterpret_cast<void* const*>(def_tbl + static_cast<uint64_t>(static_cast<uint32_t>(mod_id)) * 96ULL + 0x40ULL)
+        : nullptr;
+    if (clamp_obj) {
+        using FnClamp = void(__fastcall*)(void*, int32_t*, const void*, const int32_t*);
+        auto* vt = *reinterpret_cast<void* const* const*>(clamp_obj);
+        int32_t out_v = raw;
+        reinterpret_cast<FnClamp>(vt[1])(clamp_obj, &out_v, mod_void, &raw);
+        return out_v;
+    }
+    return raw;
+}
+
+__forceinline bool DirectCModHasBoolKey(const void* mod_void, int32_t key) {
+    uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_ModHookMgr);
+    if (!mgr) return false;
+    const uint64_t entry_off = static_cast<uint64_t>(static_cast<uint32_t>(key)) * 96ULL;
+    void* hobj = *reinterpret_cast<void* const*>(mgr + entry_off + 0x40ULL);
+    int32_t mapped = *reinterpret_cast<const int32_t*>(mgr + entry_off + 0x54ULL);
+    if (hobj) {
+        using FnMapKey = int32_t(__fastcall*)(void*, int32_t);
+        auto* vt = *reinterpret_cast<void* const* const*>(hobj);
+        mapped = reinterpret_cast<FnMapKey>(vt[2])(hobj, mapped);
+        mgr = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_ModHookMgr);
+    }
+    const uint64_t mapped_off = static_cast<uint64_t>(static_cast<uint32_t>(mapped)) * 96ULL;
+    if ((*reinterpret_cast<const uint8_t*>(mgr + mapped_off + 0x5CULL) & 0x40u) == 0u) {
+        return false;
+    }
+    return DirectCModGetVal(mod_void, key) != 0;
+}
+
+__forceinline void DirectCopyScaleAddRef(uint8_t* pm_cmod, uint8_t* dst, const void* src, int32_t scale) {
+    Hook_CopyStaticModAssign(dst, src);
+    DirectScaleCModInPlace(dst, scale);
+    FastAddRefToFlat(pm_cmod, dst);
+}
+
+void FastProvSlot15_BaseDev(ProvCalcCtx* ctx) {
+    auto* pm       = reinterpret_cast<uint8_t*>(ctx->pm);
+    auto* pm_cmod  = pm + 0x10;
+    auto* prov     = reinterpret_cast<uint8_t*>(ctx->prov);
+    const auto* sm = reinterpret_cast<const uint8_t*>(ctx->static_mods);
+    const auto* owner_c = reinterpret_cast<const uint8_t*>(ctx->owner_c);
+    const auto* cap_bonus_obj = (owner_c && *reinterpret_cast<const int32_t*>(owner_c + 0x14B8) == *reinterpret_cast<const int32_t*>(prov + 0x20))
+        ? *reinterpret_cast<const uint8_t* const*>(owner_c + 0x9A78)
+        : nullptr;
+
+    const int32_t prod_bonus = cap_bonus_obj ? ((*reinterpret_cast<const int32_t*>(cap_bonus_obj + 0x20) / 1000) * 1000) : 0;
+    const int32_t prod = *reinterpret_cast<const int32_t*>(prov + 0x3E8) + prod_bonus;
+    if (prod > 0) {
+        void* sm_prod = *reinterpret_cast<void* const*>(sm + 0x400);
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_prod);
+        if (reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_prod)) {
+            DirectCopyScaleAddRef(pm_cmod, pm + 0xC00, sm_prod, prod);
+        }
+    }
+
+    const int32_t tax_bonus = cap_bonus_obj ? ((*reinterpret_cast<const int32_t*>(cap_bonus_obj + 0x1C) / 1000) * 1000) : 0;
+    const int32_t tax = *reinterpret_cast<const int32_t*>(prov + 0x3E4) + tax_bonus;
+    if (tax > 0) {
+        void* sm_tax = *reinterpret_cast<void* const*>(sm + 0x3F0);
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_tax);
+        if (reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_tax)) {
+            DirectCopyScaleAddRef(pm_cmod, pm + 0xA88, sm_tax, tax);
+        }
+    }
+
+    FnProvGetDev fn_manp = g_orig_get_manp ? g_orig_get_manp : fn_s15_get_manp_raw;
+    int32_t manp = 0;
+    fn_manp(prov, &manp, 1, nullptr);
+    if (manp > 0) {
+        void* sm_manp = *reinterpret_cast<void* const*>(sm + 0x380);
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_manp);
+        if (reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_manp)) {
+            DirectCopyScaleAddRef(pm_cmod, pm + 0xD78, sm_manp, manp);
+        }
+    }
+
+    FnProvGetTotDev fn_dev = g_orig_prov_totdev ? g_orig_prov_totdev : fn_s15_get_dev_raw;
+    int32_t dev = 0;
+    fn_dev(prov, &dev, 0, 1, nullptr);
+    if (dev > 0) {
+        void* sm_dev = *reinterpret_cast<void* const*>(sm + 0x3A0);
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_dev);
+        if (reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_dev)) {
+            uint8_t* dst = pm + 0xEF0;
+            Hook_CopyStaticModAssign(dst, sm_dev);
+            DirectScaleCModInPlace(dst, dev);
+
+            void* sm_dev2 = *reinterpret_cast<void* const*>(sm + 0x3B0);
+            auto* vt2 = *reinterpret_cast<void* const* const*>(sm_dev2);
+            if (reinterpret_cast<FnBoolPtr1>(vt2[0x90 / 8])(sm_dev2)) {
+                int32_t zero_arg = 0;
+                int32_t dev_sc = 0;
+                fn_s15_get_dev_scale(prov, &dev_sc, &zero_arg);
+                uint8_t* dst2 = pm + 0x1068;
+                Hook_CopyStaticModAssign(dst2, sm_dev2);
+                DirectScaleCModInPlace(dst2, dev_sc);
+                const int32_t k0d = DirectCModGetVal(dst2, 0x0D);
+                DirectSetCModKey(dst, 0x0D, k0d);
+            }
+
+            const uint64_t own_tag = *reinterpret_cast<const uint64_t*>(prov + 0x468);
+            if ((own_tag >> 56) == 0 || *reinterpret_cast<void* const*>(prov + 0x550) == nullptr) {
+                DirectSetCModKey(dst, 0x37, 0);
+                DirectSetCModKey(dst, 0x31, 0);
+            }
+            if ((own_tag >> 56) == 0 || (ctx->owner_c && fn_s15_has_no_sailors(ctx->owner_c))) {
+                DirectSetCModKey(dst, 0x31, 0);
+            }
+            FastAddRefToFlat(pm_cmod, dst);
+        }
+    }
+}
+
+void FastProvSlot21_Autonomy(ProvCalcCtx* ctx) {
+    auto* pm       = reinterpret_cast<uint8_t*>(ctx->pm);
+    const auto* prov = reinterpret_cast<const uint8_t*>(ctx->prov);
+    const auto* sm = reinterpret_cast<const uint8_t*>(ctx->static_mods);
+
+    int32_t aut = *reinterpret_cast<const int32_t*>(prov + 0x428);
+    const int32_t min_aut = *reinterpret_cast<const int32_t*>(prov + 0x2DF0);
+    const int32_t max_aut = *reinterpret_cast<const int32_t*>(prov + 0x2DF4);
+    if (aut < min_aut) aut = min_aut;
+    if (aut > max_aut) aut = max_aut;
+    const int32_t scale = aut / 100;
+    const bool is_terr = (prov[0x958] & 4u) != 0u;
+
+    void* sm_a = *reinterpret_cast<void* const*>(sm + (is_terr ? 0x530 : 0x510));
+    uint8_t* dst_a = pm + 0x4A8;
+    {
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_a);
+        if (reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_a)) {
+            Hook_CopyStaticModAssign(dst_a, sm_a);
+            DirectScaleCModInPlace(dst_a, scale);
+        }
+    }
+
+    void* sm_b = *reinterpret_cast<void* const*>(sm + (is_terr ? 0x540 : 0x520));
+    {
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_b);
+        if (reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_b)) {
+            uint8_t* dst_b = pm + 0x1AB0;
+            Hook_CopyStaticModAssign(dst_b, sm_b);
+            DirectScaleCModInPlace(dst_b, scale);
+        }
+    }
+    FastAddRefToFlat(pm + 0x10, dst_a);
+}
+
+void FastProvSlot32_ReligionTol(ProvCalcCtx* ctx) {
+    auto* pm       = reinterpret_cast<uint8_t*>(ctx->pm);
+    auto* pm_cmod  = pm + 0x10;
+    const auto* prov = reinterpret_cast<const uint8_t*>(ctx->prov);
+    auto* relig    = *reinterpret_cast<uint8_t* const*>(prov + 0x448);
+    FastAddRefToFlat(pm_cmod, relig + 0x120);
+
+    {
+        auto* vt = *reinterpret_cast<void* const* const*>(relig);
+        if (!reinterpret_cast<FnBoolPtr1>(vt[0x40 / 8])(relig)) return;
+    }
+
+    auto* ctrl_c = reinterpret_cast<uint8_t*>(ctx->ctrl_c);
+    if (!ctrl_c) return;
+    const auto* sm = reinterpret_cast<const uint8_t*>(ctx->static_mods);
+
+    if (relig[0x113] != 0 && relig == *reinterpret_cast<void* const*>(ctrl_c + 0xF30)) {
+        void* sm_rel = *reinterpret_cast<void* const*>(sm + 0x9B0);
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_rel);
+        if (reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_rel)) {
+            DirectCopyScaleAddRef(pm_cmod, pm + 0x1358, sm_rel, *reinterpret_cast<const int32_t*>(ctrl_c + 0xF88));
+        }
+    }
+
+    const uint64_t ctag = *reinterpret_cast<const uint64_t*>(ctrl_c + 0x20);
+    if ((ctag >> 56) == 0 || static_cast<uint8_t>(ctag >> 48) == 7) return;
+    const int32_t cid = static_cast<int16_t>(ctag >> 32);
+    if (cid == *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagReb) ||
+        cid == *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagPir) ||
+        cid == *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagNat)) {
+        return;
+    }
+
+    void* sm_pos = *reinterpret_cast<void* const*>(sm + 0x360);
+    void* sm_neg = *reinterpret_cast<void* const*>(sm + 0x370);
+    {
+        auto* vt_p = *reinterpret_cast<void* const* const*>(sm_pos);
+        if (!reinterpret_cast<FnBoolPtr1>(vt_p[0x90 / 8])(sm_pos)) return;
+        auto* vt_n = *reinterpret_cast<void* const* const*>(sm_neg);
+        if (!reinterpret_cast<FnBoolPtr1>(vt_n[0x90 / 8])(sm_neg)) return;
+    }
+
+    int32_t tol = 0;
+    fn_s32_get_tol_core(ctrl_c, &tol, pm_cmod, relig);
+    void* chosen = sm_pos;
+    if (tol < 0) {
+        chosen = sm_neg;
+        uint8_t* cmods = fn_s32_get_cached_mods(ctrl_c + 0x28C0);
+        if ((cmods && DirectCModHasBoolKey(cmods + 8, 0xE7)) || (prov[0x958] & 4u) != 0u) {
+            tol = 0;
+        }
+    }
+    DirectCopyScaleAddRef(pm_cmod, pm + 0x11E0, chosen, tol);
+}
+
+void FastProvSlot34_Separatism(ProvCalcCtx* ctx) {
+    auto* pm       = reinterpret_cast<uint8_t*>(ctx->pm);
+    auto* pm_cmod  = pm + 0x10;
+    const auto* sm = reinterpret_cast<const uint8_t*>(ctx->static_mods);
+    void* sm_sep   = *reinterpret_cast<void* const*>(sm + 0x3D0);
+    {
+        auto* vt = *reinterpret_cast<void* const* const*>(sm_sep);
+        if (!reinterpret_cast<FnBoolPtr1>(vt[0x90 / 8])(sm_sep)) return;
+    }
+    int32_t c3 = DirectCModGetVal(pm_cmod, 0xC3);
+    const int32_t years = fn_s34_get_sep_years(ctx->prov, &c3, 1);
+    if (years > 0) {
+        DirectCopyScaleAddRef(pm_cmod, pm + 0x17C0, sm_sep, years * 1000);
     }
 }
 
@@ -1126,24 +1464,38 @@ void RunProvCalcMod36Fast(uint8_t* pm, bool sample_slots) {
 
     ProvCalcCtx ctx{ pm, owner_c, ctrl_c, eff_c, prov, fn_get_static_mods(), 0, 0 };
     const auto* tbl = reinterpret_cast<const FnVoidPtr1*>(g_eu4_base + eu4::RVA_Tbl_ProvCalc36);
+    const bool s15_ok = (fn_s15_get_manp_raw && fn_s15_get_dev_raw && fn_s15_get_dev_scale && fn_s15_has_no_sailors);
+    const bool s32_ok = (fn_s32_get_tol_core && fn_s32_get_cached_mods);
+    const bool s34_ok = (fn_s34_get_sep_years != nullptr);
     if (sample_slots) {
         for (int s = 0; s < 36; ++s) {
             uint64_t t0 = __rdtsc();
-            if (s == 1)       FastProvSlot01_TempMods(&ctx);
-            else if (s == 17) FastProvSlot17_DevAndLocal(&ctx);
-            else if (s == 31) FastProvSlot31_Buildings(&ctx);
-            else              tbl[s](&ctx);
+            if (s == 1)                 FastProvSlot01_TempMods(&ctx);
+            else if (s == 15 && s15_ok) FastProvSlot15_BaseDev(&ctx);
+            else if (s == 17)           FastProvSlot17_DevAndLocal(&ctx);
+            else if (s == 21)           FastProvSlot21_Autonomy(&ctx);
+            else if (s == 31)           FastProvSlot31_Buildings(&ctx);
+            else if (s == 32 && s32_ok) FastProvSlot32_ReligionTol(&ctx);
+            else if (s == 34 && s34_ok) FastProvSlot34_Separatism(&ctx);
+            else                        tbl[s](&ctx);
             uint64_t t1 = __rdtsc();
             g_pcm_slot_cyc[s].fetch_add(t1 - t0, std::memory_order_relaxed);
         }
     } else {
         tbl[0](&ctx);
         FastProvSlot01_TempMods(&ctx);
-        for (int s = 2; s < 17; ++s) tbl[s](&ctx);
+        for (int s = 2; s < 15; ++s) tbl[s](&ctx);
+        if (s15_ok) FastProvSlot15_BaseDev(&ctx); else tbl[15](&ctx);
+        tbl[16](&ctx);
         FastProvSlot17_DevAndLocal(&ctx);
-        for (int s = 18; s < 31; ++s) tbl[s](&ctx);
+        for (int s = 18; s < 21; ++s) tbl[s](&ctx);
+        FastProvSlot21_Autonomy(&ctx);
+        for (int s = 22; s < 31; ++s) tbl[s](&ctx);
         FastProvSlot31_Buildings(&ctx);
-        for (int s = 32; s < 36; ++s) tbl[s](&ctx);
+        if (s32_ok) FastProvSlot32_ReligionTol(&ctx); else tbl[32](&ctx);
+        tbl[33](&ctx);
+        if (s34_ok) FastProvSlot34_Separatism(&ctx); else tbl[34](&ctx);
+        tbl[35](&ctx);
     }
 
     int32_t edi = 0;
@@ -1170,10 +1522,14 @@ void __fastcall Hook_ProvCalcMod(void* prov) {
     bool sample_slots = false;
     LARGE_INTEGER q0{}, q1{}, q2{};
     if (g_cfg.log_bench) {
-        uint64_t call_n = g_prov_cm_calls.fetch_add(1u, std::memory_order_relaxed);
-        sample_qpc   = ((call_n & 15u) == 0u);
-        sample_slots = ((call_n & 63u) == 0u);
-        if (sample_qpc) QueryPerformanceCounter(&q0);
+        thread_local uint32_t tl_pcm_calls = 0u;
+        const uint32_t call_n = tl_pcm_calls++;
+        if ((call_n & 15u) == 0u) {
+            g_prov_cm_calls.fetch_add(16u, std::memory_order_relaxed);
+            sample_qpc   = true;
+            sample_slots = ((call_n & 63u) == 0u);
+            QueryPerformanceCounter(&q0);
+        }
     }
 
     const int32_t pid = prov ? ResolveProvIdFast(prov) : -1;
@@ -1249,88 +1605,57 @@ __forceinline bool ComputeProvCapTag(uint64_t own_raw, int32_t pid, uint32_t& ou
 }
 
 template <int Kind>
+__declspec(noinline) int32_t* Hook_ProvGetDev_Verify(void* prov, int32_t* out_fixed, uint8_t include_mods, int32_t fast_val) {
+    FnProvGetDev orig_fn = (Kind == 0) ? g_orig_get_tax : ((Kind == 1) ? g_orig_get_prod : g_orig_get_manp);
+    int32_t orig_v = 0;
+    int32_t* ret = orig_fn(prov, &orig_v, include_mods, nullptr);
+    if (orig_v != fast_val) {
+        const int32_t pid = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(prov) + 0x20u);
+        LogSimVerifyMismatch(g_dev_mismatches, 1u,
+            "ProvDev(kind=%d) pid=%d fast=%d orig=%d", Kind, pid, fast_val, orig_v);
+    }
+    *out_fixed = orig_v;
+    return (ret == &orig_v) ? out_fixed : ret;
+}
+
+template <int Kind>
 int32_t* __fastcall Hook_ProvGetDev(void* prov, int32_t* out_fixed, uint8_t include_mods, void* out_tooltip) {
     FnProvGetDev orig_fn = (Kind == 0) ? g_orig_get_tax : ((Kind == 1) ? g_orig_get_prod : g_orig_get_manp);
-    if (!prov || !out_fixed || include_mods == 0 || out_tooltip != nullptr || !g_prov_dev_slots) {
-        return orig_fn(prov, out_fixed, include_mods, out_tooltip);
-    }
-
-    int32_t pid = ResolveProvIdFast(prov);
-    if (pid < 0 || static_cast<uint32_t>(pid) >= kMaxCachedProvs) {
-        return orig_fn(prov, out_fixed, include_mods, out_tooltip);
-    }
-
-    SC_HOT_INC(g_dev_calls);
-
-    ProvDevSlot& s = g_prov_dev_slots[pid];
-    const uint32_t lep = s.local_epoch.load(std::memory_order_acquire);
-    if ((lep & 1u) != 0u) {
+    if (!prov || !out_fixed || out_tooltip != nullptr) {
         return orig_fn(prov, out_fixed, include_mods, out_tooltip);
     }
 
     const auto* pb = reinterpret_cast<const uint8_t*>(prov);
-    const uint64_t own_raw = *reinterpret_cast<const uint64_t*>(pb + 0x468);
-    uint32_t cap_tag = 0u;
-    if (!ComputeProvCapTag(own_raw, pid, cap_tag)) {
-        return orig_fn(prov, out_fixed, include_mods, out_tooltip);
-    }
+    constexpr size_t kBaseOff   = (Kind == 0) ? 0x3E4u : ((Kind == 1) ? 0x3E8u : 0x3E0u);
+    constexpr size_t kTribalOff = (Kind == 0) ? 0x1Cu  : ((Kind == 1) ? 0x20u  : 0x24u);
+    int32_t val = *reinterpret_cast<const int32_t*>(pb + kBaseOff);
 
-    const uint32_t gep = g_global_epoch.load(std::memory_order_acquire);
-    const uint32_t own_cid = static_cast<uint32_t>(own_raw >> 32);
-    const uint32_t cme = ((own_raw >> 56) != 0) ? GetCountryModEpoch(static_cast<int16_t>(own_cid)) : 0u;
-    // Hash live raw development + autonomy (offsets verified in calcmod_accel Slot38) so mid-day dev/autonomy writes never hit stale cache!
-    const uint32_t raw_dev = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(
-        pb + ((Kind == 0) ? 0x3E4 : ((Kind == 1) ? 0x3E8 : 0x3E0))));
-    const uint32_t raw_aut = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(pb + 0x428));
-    const uint32_t tag = (gep * 0x9E3779B1u) ^ (cme * 0x85EBCA77u) ^ (raw_dev * 0xC2B2AE35u) ^
-                         (raw_aut * 0x27D4EB2Fu) ^ cap_tag ^ 1u;
-
-    uint32_t sq1 = s.seq.load(std::memory_order_acquire);
-    if ((sq1 & 1u) == 0u) {
-        uint32_t c_tag = (Kind == 0) ? s.tag_tax  : ((Kind == 1) ? s.tag_prod  : s.tag_manp);
-        uint32_t c_lep = (Kind == 0) ? s.lep_tax  : ((Kind == 1) ? s.lep_prod  : s.lep_manp);
-        int32_t  c_val = (Kind == 0) ? s.val_tax  : ((Kind == 1) ? s.val_prod  : s.val_manp);
-        uint32_t c_own = (Kind == 0) ? s.own_tax  : ((Kind == 1) ? s.own_prod  : s.own_manp);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        uint32_t sq2 = s.seq.load(std::memory_order_relaxed);
-        if (sq1 == sq2 && c_tag == tag && c_lep == lep && c_own == own_cid) {
-            SC_HOT_INC(g_dev_hits);
-            if (g_cfg.verify_mode) {
-                int32_t orig_v = 0;
-                int32_t* ret = orig_fn(prov, &orig_v, include_mods, out_tooltip);
-                if (orig_v != c_val) {
-                    LogSimVerifyMismatch(g_dev_mismatches, 1u,
-                        "ProvDev(kind=%d) pid=%d cached=%d orig=%d", Kind, pid, c_val, orig_v);
+    if (include_mods != 0u) {
+        const uint64_t own_raw = *reinterpret_cast<const uint64_t*>(pb + 0x468u);
+        const int16_t cid = static_cast<int16_t>(own_raw >> 32);
+        const uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
+        if (cm && cid >= 0) {
+            const int32_t ccnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0Cu);
+            const auto* carr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
+            if (carr && cid < ccnt && carr[cid]) {
+                const auto* owner = reinterpret_cast<const uint8_t*>(carr[cid]);
+                const auto* tribal = *reinterpret_cast<const uint8_t* const*>(owner + 0x9A78u);
+                if (tribal && *reinterpret_cast<const int32_t*>(owner + 0x14B8u) == *reinterpret_cast<const int32_t*>(pb + 0x20u)) {
+                    val += (*reinterpret_cast<const int32_t*>(tribal + kTribalOff) / 1000) * 1000;
                 }
-                *out_fixed = orig_v;
-                return (ret == &orig_v) ? out_fixed : ret;
             }
-            *out_fixed = c_val;
-            return out_fixed;
         }
     }
 
-    int32_t* ret = orig_fn(prov, out_fixed, include_mods, out_tooltip);
-    int32_t computed = *out_fixed;
-
-    const uint32_t post_cme = ((own_raw >> 56) != 0) ? GetCountryModEpoch(static_cast<int16_t>(own_cid)) : 0u;
-    if (s.local_epoch.load(std::memory_order_acquire) == lep &&
-        g_global_epoch.load(std::memory_order_acquire) == gep &&
-        post_cme == cme) {
-        uint32_t expected_sq = s.seq.load(std::memory_order_relaxed);
-        if ((expected_sq & 1u) == 0u &&
-            s.seq.compare_exchange_strong(expected_sq, expected_sq + 1u, std::memory_order_acq_rel)) {
-            if (Kind == 0) {
-                s.val_tax = computed; s.own_tax = own_cid; s.lep_tax = lep; s.tag_tax = tag;
-            } else if (Kind == 1) {
-                s.val_prod = computed; s.own_prod = own_cid; s.lep_prod = lep; s.tag_prod = tag;
-            } else {
-                s.val_manp = computed; s.own_manp = own_cid; s.lep_manp = lep; s.tag_manp = tag;
-            }
-            s.seq.store(expected_sq + 2u, std::memory_order_release);
-        }
+    if (g_cfg.log_bench) {
+        SC_HOT_INC(g_dev_calls);
+        SC_HOT_INC(g_dev_hits);
     }
-    return ret;
+    if (g_cfg.verify_mode) {
+        return Hook_ProvGetDev_Verify<Kind>(prov, out_fixed, include_mods, val);
+    }
+    *out_fixed = val;
+    return out_fixed;
 }
 
 struct alignas(32) ProvTotDevSlot {
@@ -1730,6 +2055,10 @@ std::atomic<const DailyTbb1Snap*>   g_tbb1_pub_snap{nullptr};
 std::vector<DailyTbb1Snap*>         g_tbb1_retired;
 
 void __fastcall Hook_DailyTbb1(void* ctry_void) {
+    struct DailyTbb1Guard {
+        DailyTbb1Guard() noexcept { g_in_daily_tbb1.fetch_add(1, std::memory_order_relaxed); }
+        ~DailyTbb1Guard() noexcept { g_in_daily_tbb1.fetch_sub(1, std::memory_order_relaxed); }
+    } tbb1_guard;
     if (!ctry_void || !fn_daily_tbb1_dlc) {
         if (g_orig_daily_tbb1) g_orig_daily_tbb1(ctry_void);
         return;
@@ -2135,10 +2464,14 @@ uint64_t __fastcall Hook_MilMutatorWrap(uint64_t a1, uint64_t a2, uint64_t a3, u
     return r;
 }
 
-thread_local int tl_in_ai_fm = 0;
+thread_local int      tl_in_ai_fm = 0;
+thread_local uint64_t tl_aifm_seq = 0;
 
 uint64_t __fastcall Hook_AiForeignMinTimed(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    g_ai_fm_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    // Bump thread-local tl_aifm_seq instead of global g_ai_fm_epoch so sibling worker
+    // AI_FM entries never wipe each other's actor memos (~7x/call thrashing eliminated).
+    // Global g_ai_fm_epoch still bumps on all state mutations (diplo/mil/global/session).
+    ++tl_aifm_seq;
     ++tl_in_ai_fm;
     if (!g_cfg.log_bench) {
         uint64_t r = g_orig_aifm(a1, a2, a3, a4);
@@ -2157,10 +2490,13 @@ uint64_t __fastcall Hook_AiForeignMinTimed(uint64_t a1, uint64_t a2, uint64_t a3
 
 uint64_t __fastcall Hook_CtryMonthlySerialTimed(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     g_trade_power_epoch.fetch_add(1u, std::memory_order_release);
+    void* prev_mon_ctry = t_wm_mon_ctry_cur;
+    t_wm_mon_ctry_cur = reinterpret_cast<void*>(a1);
     if (!g_cfg.log_bench) {
         BeginMilAccessMutation();
         uint64_t r = g_orig_monthly_serial(a1, a2, a3, a4);
         EndMilAccessMutation();
+        t_wm_mon_ctry_cur = prev_mon_ctry;
         return r;
     }
     const bool is_dead = (a1 != 0) && (*reinterpret_cast<const int32_t*>(a1 + 0x1344) == 0);
@@ -2171,6 +2507,7 @@ uint64_t __fastcall Hook_CtryMonthlySerialTimed(uint64_t a1, uint64_t a2, uint64
     uint64_t r = g_orig_monthly_serial(a1, a2, a3, a4);
     EndMilAccessMutation();
     --tl_in_mon_cser;
+    t_wm_mon_ctry_cur = prev_mon_ctry;
     QueryPerformanceCounter(&q1);
     const int64_t dt = q1.QuadPart - q0.QuadPart;
     g_mon_cser_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -2446,38 +2783,131 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
     }
 }
 
+alignas(64) std::atomic<bool>     g_trdclr_deferred{false};
+alignas(64) std::atomic<uint8_t>  g_trdclr_prev_paused{1u};
+alignas(64) std::atomic<uint64_t> g_wn_trdclr_o1_skips{0};
+alignas(64) std::atomic<uint64_t> g_wn_trdclr_flushes{0};
+
+void ClearTradeRouteBitForCountry(void* ctry) noexcept {
+    if (!ctry) return;
+    auto* cb = reinterpret_cast<uint8_t*>(ctry);
+    uint8_t* beg = *reinterpret_cast<uint8_t**>(cb + 0x1510);
+    uint8_t* end = *reinterpret_cast<uint8_t**>(cb + 0x1518);
+    if (!beg || end <= beg) return;
+    const intptr_t cnt = (end - beg) / 0x48;
+    uint8_t* p = beg + 0x46;
+    for (intptr_t i = 0; i < cnt; ++i, p += 0x48) {
+        if (*p & 4u) *p &= 0xFBu;
+    }
+}
+
+void FlushDeferredTradeRouteClearAllImpl() noexcept {
+    if (!g_eu4_base) return;
+    if (!g_trdclr_deferred.exchange(false, std::memory_order_acq_rel)) return;
+    const uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
+    if (!cm) return;
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0Cu);
+    const auto* arr   = *reinterpret_cast<void* const* const*>(cm + eu4::OFF_CountryMgr_Array);
+    if (arr && cnt > 0 && cnt <= 8192) {
+        for (int32_t cid = 0; cid < cnt; ++cid) {
+            if (arr[cid]) ClearTradeRouteBitForCountry(arr[cid]);
+        }
+        g_wn_trdclr_flushes.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
 void __fastcall Hook_UpdateTradeRouteClear(void* ctry) {
-    SC_HOT_INC(g_trdclr_calls);
+    if (g_cfg.log_bench) SC_HOT_INC(g_trdclr_calls);
     if (!ctry) {
         g_orig_trd_clr(ctry);
         return;
     }
-    const auto* cb = reinterpret_cast<const uint8_t*>(ctry);
-    const uint8_t* beg = *reinterpret_cast<const uint8_t* const*>(cb + 0x1510);
-    const uint8_t* end = *reinterpret_cast<const uint8_t* const*>(cb + 0x1518);
+    // Only 4 sites in eu4.exe read rel[0x46] & 4 (0x02EE070, CRelation::IsDefault/WriteMembers on save,
+    // CRelation::Copy on ChangeTags). When gs+0x74C8 == 0, 0x02EE070 only clears bit 2 and returns.
+    // Defer clearing in O(1) and flush on DetourCountryWriteMembers, DetourChangeTags, pause, or gs+0x74C8 != 0.
+    const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (gs != 0u && *reinterpret_cast<const uint64_t*>(gs + 0x74C8u) == 0ULL && !g_cfg.verify_mode) {
+        g_trdclr_deferred.store(true, std::memory_order_relaxed);
+        SC_HOT_INC(g_wn_trdclr_o1_skips);
+        if (g_cfg.log_bench) SC_HOT_INC(g_trdclr_hits);
+        return;
+    }
+    if (g_trdclr_deferred.load(std::memory_order_acquire)) {
+        FlushDeferredTradeRouteClearAllImpl();
+    }
+    auto* cb = reinterpret_cast<uint8_t*>(ctry);
+    uint8_t* beg = *reinterpret_cast<uint8_t**>(cb + 0x1510);
+    uint8_t* end = *reinterpret_cast<uint8_t**>(cb + 0x1518);
     if (!beg || end <= beg) {
-        SC_HOT_INC(g_trdclr_hits);
+        if (g_cfg.log_bench) SC_HOT_INC(g_trdclr_hits);
         return;
     }
     const intptr_t cnt = (end - beg) / 0x48;
     if (cnt <= 0) {
-        SC_HOT_INC(g_trdclr_hits);
+        if (g_cfg.log_bench) SC_HOT_INC(g_trdclr_hits);
         return;
     }
-    uint8_t acc = 0;
-    const uint8_t* p = beg + 0x46;
+    const bool clear_inline = (gs != 0u && *reinterpret_cast<const uint64_t*>(gs + 0x74C8u) == 0ULL);
+
+    uint8_t* p = beg + 0x46;
     intptr_t i = 0;
-    for (; i + 8 <= cnt; i += 8, p += 0x48 * 8) {
-        _mm_prefetch(reinterpret_cast<const char*>(p + 0x48 * 12), _MM_HINT_T0);
-        acc |= p[0 * 0x48] | p[1 * 0x48] | p[2 * 0x48] | p[3 * 0x48]
-             | p[4 * 0x48] | p[5 * 0x48] | p[6 * 0x48] | p[7 * 0x48];
+    if (clear_inline) {
+        for (; i + 8 <= cnt; i += 8, p += 0x48 * 8) {
+            const char* pf = reinterpret_cast<const char*>(p + 0x48 * 8);
+            _mm_prefetch(pf +   0, _MM_HINT_NTA);
+            _mm_prefetch(pf +  64, _MM_HINT_NTA);
+            _mm_prefetch(pf + 128, _MM_HINT_NTA);
+            _mm_prefetch(pf + 192, _MM_HINT_NTA);
+            _mm_prefetch(pf + 256, _MM_HINT_NTA);
+            _mm_prefetch(pf + 320, _MM_HINT_NTA);
+            _mm_prefetch(pf + 384, _MM_HINT_NTA);
+            _mm_prefetch(pf + 448, _MM_HINT_NTA);
+            _mm_prefetch(pf + 512, _MM_HINT_NTA);
+            const uint8_t b = p[0 * 0x48] | p[1 * 0x48] | p[2 * 0x48] | p[3 * 0x48]
+                            | p[4 * 0x48] | p[5 * 0x48] | p[6 * 0x48] | p[7 * 0x48];
+            if ((b & 4u) != 0u) {
+                if (p[0 * 0x48] & 4u) p[0 * 0x48] &= 0xFBu;
+                if (p[1 * 0x48] & 4u) p[1 * 0x48] &= 0xFBu;
+                if (p[2 * 0x48] & 4u) p[2 * 0x48] &= 0xFBu;
+                if (p[3 * 0x48] & 4u) p[3 * 0x48] &= 0xFBu;
+                if (p[4 * 0x48] & 4u) p[4 * 0x48] &= 0xFBu;
+                if (p[5 * 0x48] & 4u) p[5 * 0x48] &= 0xFBu;
+                if (p[6 * 0x48] & 4u) p[6 * 0x48] &= 0xFBu;
+                if (p[7 * 0x48] & 4u) p[7 * 0x48] &= 0xFBu;
+            }
+        }
+        for (; i < cnt; ++i, p += 0x48) {
+            if (*p & 4u) *p &= 0xFBu;
+        }
+        if (g_cfg.log_bench) SC_HOT_INC(g_trdclr_hits);
+        return;
     }
-    for (; i < cnt; ++i, p += 0x48) {
-        acc |= *p;
+
+    uint8_t acc = 0;
+    for (; i + 8 <= cnt; i += 8, p += 0x48 * 8) {
+        const char* pf = reinterpret_cast<const char*>(p + 0x48 * 8);
+        _mm_prefetch(pf +   0, _MM_HINT_NTA);
+        _mm_prefetch(pf +  64, _MM_HINT_NTA);
+        _mm_prefetch(pf + 128, _MM_HINT_NTA);
+        _mm_prefetch(pf + 192, _MM_HINT_NTA);
+        _mm_prefetch(pf + 256, _MM_HINT_NTA);
+        _mm_prefetch(pf + 320, _MM_HINT_NTA);
+        _mm_prefetch(pf + 384, _MM_HINT_NTA);
+        _mm_prefetch(pf + 448, _MM_HINT_NTA);
+        _mm_prefetch(pf + 512, _MM_HINT_NTA);
+        const uint8_t b = p[0 * 0x48] | p[1 * 0x48] | p[2 * 0x48] | p[3 * 0x48]
+                        | p[4 * 0x48] | p[5 * 0x48] | p[6 * 0x48] | p[7 * 0x48];
+        acc |= b;
+        if ((b & 4u) != 0u) break;
     }
     if ((acc & 4u) == 0u) {
-        SC_HOT_INC(g_trdclr_hits);
-        return;
+        for (; i < cnt; ++i, p += 0x48) {
+            acc |= *p;
+        }
+        if ((acc & 4u) == 0u) {
+            if (g_cfg.log_bench) SC_HOT_INC(g_trdclr_hits);
+            return;
+        }
     }
     g_orig_trd_clr(ctry);
 }
@@ -3102,9 +3532,27 @@ bool InstallHookSpec(const eu4::HookSpec& sp, FnPtr detour, FnPtr* out_orig) {
 
 std::atomic<uint64_t> g_ai_prov_desire_epoch{1};
 
-#include "sim_cache_wave1.inl"
-#include "sim_cache_wave2.inl"
-#include "sim_cache_wave3.inl"
+constexpr size_t kMaxCtryModRmCbs = 8u;
+void (*g_ctry_mod_rm_cbs[kMaxCtryModRmCbs])(const void*) = {};
+std::atomic<size_t> g_ctry_mod_rm_cnt{0};
+
+__forceinline void NotifyCtryModRemovedCallbacks(const void* ctry) noexcept {
+    if (!ctry) return;
+    size_t n = g_ctry_mod_rm_cnt.load(std::memory_order_acquire);
+    if (n > kMaxCtryModRmCbs) n = kMaxCtryModRmCbs;
+    for (size_t i = 0; i < n; ++i) {
+        if (g_ctry_mod_rm_cbs[i]) g_ctry_mod_rm_cbs[i](ctry);
+    }
+}
+
+#include "sim_cache_cmod_rng_trade.inl"
+#include "sim_cache_tol_gov_geo.inl"
+#include "sim_cache_warscore_adj_ai.inl"
+#include "sim_cache_aifm_war.inl"
+#include "sim_cache_country_economy.inl"
+#include "sim_cache_diplo_buildings.inl"
+#include "sim_cache_tradition_diplo.inl"
+#include "sim_cache_combat_core_ae.inl"
 
 }
 
@@ -3132,6 +3580,10 @@ uint64_t PackAdjDepthKey(uint16_t prov_id, uint8_t rem_depth, uint16_t country_i
 
 uint64_t GetAiFmEpoch() {
     return g_ai_fm_epoch.load(std::memory_order_acquire);
+}
+
+uint64_t GetAiFmLocalSeq() noexcept {
+    return (tl_in_ai_fm > 0) ? tl_aifm_seq : 0ULL;
 }
 
 uint64_t GetSessionEpoch() {
@@ -3164,6 +3616,7 @@ void EndUpdEstatesScope() {
 
 void BumpDiploMemoEpoch() {
     g_ai_fm_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    NotifyDiploBuildingsDayOrSessionChange();
 }
 
 void RegisterSessionResetCallback(void (*cb)()) {
@@ -3174,10 +3627,23 @@ void RegisterSessionResetCallback(void (*cb)()) {
     }
 }
 
+void RegisterCtryModRemovedCallback(void (*cb)(const void*)) {
+    if (!cb) return;
+    size_t idx = g_ctry_mod_rm_cnt.fetch_add(1u, std::memory_order_acq_rel);
+    if (idx < kMaxCtryModRmCbs) {
+        g_ctry_mod_rm_cbs[idx] = cb;
+    }
+}
+
 void NotifySessionReset() {
     g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_prov_owner_strict_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_trade_power_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_ai_fm_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_trdclr_deferred.store(false, std::memory_order_release);
+    g_trdclr_prev_paused.store(1u, std::memory_order_release);
+    NotifyDiploBuildingsDayOrSessionChange();
+    NotifyTraditionDiploSessionReset();
     size_t n = g_session_reset_cnt.load(std::memory_order_acquire);
     if (n > kMaxSessionResetCbs) n = kMaxSessionResetCbs;
     for (size_t i = 0; i < n; ++i) {
@@ -3225,10 +3691,17 @@ void RegisterProvOwnerCounter(const std::atomic<uint64_t>* counter_ptr) {
 
 void RegisterProvCoreClaimCounter(const std::atomic<uint64_t>* cc_counter_ptr) {
     g_ext_prov_cc_dirty.store(cc_counter_ptr, std::memory_order_release);
+    const std::atomic<uint64_t>* ow_ext = g_ext_prov_owner_dirty.load(std::memory_order_acquire);
     if (g_w3_adj_cache) {
-        const std::atomic<uint64_t>* ow_ext = g_ext_prov_owner_dirty.load(std::memory_order_acquire);
-        g_w3_adj_cache->Reset(ComputeW3AdjRawEpoch(ow_ext, cc_counter_ptr));
+        g_w3_adj_cache->Reset(ComputeW3AdjOwnerOnlyEpoch(ow_ext));
     }
+    if (g_w3_adj_cores_cache) {
+        g_w3_adj_cores_cache->Reset(ComputeW3AdjWithCoresEpoch(ow_ext, cc_counter_ptr));
+    }
+}
+
+void NotifyProvOwnerMutated() {
+    g_prov_owner_strict_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void NotifyAiProvDesireMutated() {
@@ -3242,6 +3715,7 @@ void InvalidateSimCachesGlobal() {
     g_country_mod_global_bump.fetch_add(1u, std::memory_order_release);
     g_ai_fm_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_prov_owner_local_epoch.fetch_add(1u, std::memory_order_release);
+    NotifyDiploBuildingsDayOrSessionChange();
     AdvanceMilAccessEpoch(2u);
 }
 
@@ -3290,6 +3764,36 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
         fn_vec_str_assign  = reinterpret_cast<FnVecStrAssign>(eu4_base + eu4::RVA_Fn_VecStrAssign);
         fn_vec_u32_reserve = reinterpret_cast<FnVecU32Reserve>(eu4_base + eu4::RVA_Fn_VecU32Reserve);
         fn_msvc_str_assign = reinterpret_cast<FnMsvcStrAssign>(eu4_base + eu4::RVA_Fn_MsvcStrAssign);
+        // 0-RVA resolution of S15/S32/S34 helpers from existing symbols + ProvCalc36 table slots.
+        fn_s32_get_tol_core    = eu4::RVA_CtryGetTolCore ? reinterpret_cast<FnCtryGetTolCore>(eu4_base + eu4::RVA_CtryGetTolCore) : nullptr;
+        fn_s32_get_cached_mods = eu4::kHookCtryGetCachedMods.rva ? reinterpret_cast<FnCtryGetCachedMods>(eu4_base + eu4::kHookCtryGetCachedMods.rva) : nullptr;
+        fn_s15_get_manp_raw    = eu4::kHookProvGetManp.rva ? reinterpret_cast<FnProvGetDev>(eu4_base + eu4::kHookProvGetManp.rva) : nullptr;
+        fn_s15_get_dev_raw     = eu4::kProbeProvGetDev.rva ? reinterpret_cast<FnProvGetTotDev>(eu4_base + eu4::kProbeProvGetDev.rva) : nullptr;
+        fn_s15_get_dev_scale   = nullptr;
+        fn_s15_has_no_sailors  = nullptr;
+        fn_s34_get_sep_years   = nullptr;
+        if (eu4::RVA_Tbl_ProvCalc36 != 0) {
+            auto extract_call_after = [](const uint8_t* fn_ptr, size_t scan_len, const uint8_t* pat, size_t pat_len) -> uintptr_t {
+                if (!fn_ptr || scan_len < pat_len + 5u) return 0;
+                uintptr_t found = 0;
+                for (size_t i = 0; i + pat_len + 5u <= scan_len; ++i) {
+                    if (std::memcmp(fn_ptr + i, pat, pat_len) == 0 && fn_ptr[i + pat_len] == 0xE8u) {
+                        if (found != 0) return 0; // must be unique
+                        int32_t rel = 0;
+                        std::memcpy(&rel, fn_ptr + i + pat_len + 1u, 4);
+                        found = reinterpret_cast<uintptr_t>(fn_ptr + i + pat_len + 5u) + static_cast<intptr_t>(rel);
+                    }
+                }
+                return found;
+            };
+            const auto* tbl = reinterpret_cast<const uint8_t* const*>(eu4_base + eu4::RVA_Tbl_ProvCalc36);
+            static constexpr uint8_t kPatDevScale[12]   = {0x4C, 0x8D, 0x45, 0x30, 0x48, 0x8D, 0x55, 0x38, 0x48, 0x8B, 0x4E, 0x20};
+            static constexpr uint8_t kPatNoSailors[11]  = {0x48, 0x8B, 0x88, 0x18, 0x01, 0x00, 0x00, 0x4A, 0x8B, 0x0C, 0xC1};
+            static constexpr uint8_t kPatSepYears[9]    = {0x41, 0xB0, 0x01, 0x48, 0x8B, 0xD0, 0x48, 0x8B, 0xCB};
+            fn_s15_get_dev_scale  = reinterpret_cast<FnProvDevScale>(extract_call_after(tbl[15], 0x396u, kPatDevScale, sizeof(kPatDevScale)));
+            fn_s15_has_no_sailors = reinterpret_cast<FnBoolPtr1>(extract_call_after(tbl[15], 0x396u, kPatNoSailors, sizeof(kPatNoSailors)));
+            fn_s34_get_sep_years  = reinterpret_cast<FnProvSepYears>(extract_call_after(tbl[34], 0x216u, kPatSepYears, sizeof(kPatSepYears)));
+        }
         prov_cm_ok = InstallHookSpec(eu4::kHookProvCalcModInvalid, &Hook_ProvCalcMod, &g_orig_prov_cm);
         InstallHookSpec(eu4::kHookCopyStaticModAssign, &Hook_CopyStaticModAssign, &g_orig_copy_static_mod_assign);
         InstallHookSpec(eu4::kProbeAiForeignMin, &Hook_AiForeignMinTimed, &g_orig_aifm);
@@ -3450,6 +3954,11 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
     InitWave1Hooks(eu4_base);
     InitWave2Hooks(eu4_base);
     InitWave3Hooks(eu4_base);
+    InitWaveGHooks(eu4_base);
+    InitWaveKHooks(eu4_base);
+    InitDiploBuildingsHooks(eu4_base);
+    InitTraditionDiploHooks(eu4_base);
+    InitCombatCoreAeHooks(eu4_base);
 
     if (cfg.log_path[0]) {
         char buf[560];
@@ -3518,6 +4027,11 @@ void ShutdownSimCache(bool process_terminating) {
     g_observed_world_ptr.store(0u, std::memory_order_release);
     ShutdownWave2Hooks(process_terminating);
     ShutdownWave3Hooks(process_terminating);
+    ShutdownWaveGHooks(process_terminating);
+    ShutdownWaveKHooks(process_terminating);
+    ShutdownDiploBuildingsHooks(process_terminating);
+    ShutdownTraditionDiploHooks(process_terminating);
+    ShutdownCombatCoreAeHooks(process_terminating);
     if (!process_terminating) {
         AcquireSRWLockExclusive(&g_tbb1_build_lock);
         const DailyTbb1Snap* t1 = g_tbb1_pub_snap.exchange(nullptr, std::memory_order_acq_rel);
@@ -3645,11 +4159,106 @@ SimCacheStats GetSimCacheStats() {
     s.w3_aiw_calls               = g_w3_aiw_calls.load(std::memory_order_relaxed);
     s.w3_aiw_hits                = g_w3_aiw_hits.load(std::memory_order_relaxed);
     s.w3_mismatches              = g_w3_mismatches.load(std::memory_order_relaxed);
+    s.wg_ld_calls                = g_wg_ld_calls.load(std::memory_order_relaxed);
+    s.wg_ld_nonsubj              = g_wg_ld_nonsubj.load(std::memory_order_relaxed);
+    s.wg_ld_hits                 = g_wg_ld_hits.load(std::memory_order_relaxed);
+    s.wg_act_calls               = g_wg_act_calls.load(std::memory_order_relaxed);
+    s.wg_act_o1                  = g_wg_act_o1.load(std::memory_order_relaxed);
+    s.wg_ws_calls                = g_wg_ws_calls.load(std::memory_order_relaxed);
+    s.wg_ws_hits                 = g_wg_ws_hits.load(std::memory_order_relaxed);
+    s.wg_mismatches              = g_wg_mismatches.load(std::memory_order_relaxed);
+    s.wk_upkeep_skip             = g_wk_upkeep_skip.load(std::memory_order_relaxed);
+    s.wk_pp_skip                 = g_wk_pp_skip.load(std::memory_order_relaxed);
+    s.wk_rk_fused                = g_wk_rk_fused.load(std::memory_order_relaxed);
+    s.wk_mismatches              = g_wk_mismatches.load(std::memory_order_relaxed);
+    s.wl_coal_fast               = g_wl_coal_fast.load(std::memory_order_relaxed);
+    s.wl_diplo_fast              = g_wl_diplo_fast.load(std::memory_order_relaxed);
+    s.wl_bldg_hits               = g_wl_bldg_hits.load(std::memory_order_relaxed);
+    s.wl_mismatches              = g_wl_mismatches.load(std::memory_order_relaxed);
+    s.wm_trad_rk_elided_mon      = g_wm_trad_rk_elided_mon.load(std::memory_order_relaxed);
+    s.wm_trad_rk_elided_daily    = g_wm_trad_rk_elided_daily.load(std::memory_order_relaxed);
+    s.wm_trad_cm_flushed         = g_wm_trad_cm_flushed.load(std::memory_order_relaxed);
+    s.wm_alliance_fast           = g_wm_alliance_fast.load(std::memory_order_relaxed);
+    s.wm_diplo_mon_fast          = g_wm_diplo_mon_fast.load(std::memory_order_relaxed);
+    s.wm_gov_attr_fast           = g_wm_gov_attr_fast.load(std::memory_order_relaxed);
+    s.wm_mismatches              = g_wm_mismatches.load(std::memory_order_relaxed);
+    s.wn_trdclr_o1_skips         = g_wn_trdclr_o1_skips.load(std::memory_order_relaxed);
+    s.wn_trdclr_flushes          = g_wn_trdclr_flushes.load(std::memory_order_relaxed);
+    s.wn_rebel_sc_skips          = g_wn_rebel_sc_skips.load(std::memory_order_relaxed);
+    s.wn_hre_memo_hits           = g_wn_hre_memo_hits.load(std::memory_order_relaxed);
+    s.wn_unit_str_hits           = g_wn_unit_str_hits.load(std::memory_order_relaxed);
+    s.wn_core_act_hits           = g_wn_core_act_hits.load(std::memory_order_relaxed);
+    s.wn_calc_ae_hits            = g_wn_calc_ae_hits.load(std::memory_order_relaxed);
+    s.wn_mismatches              = g_wn_mismatches.load(std::memory_order_relaxed);
     return s;
 }
 
+void NotifyCountryCalcModRan(const void* country) {
+    NotifyTraditionDiploCalcModRan(country);
+}
+
+void FlushDeferredTradeRouteClearForCountry(void* ctry) noexcept {
+    if (!ctry || !g_trdclr_deferred.load(std::memory_order_relaxed) || !g_eu4_base) return;
+    const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (gs != 0u && *reinterpret_cast<const uint64_t*>(gs + 0x74C8u) == 0ULL) {
+        ClearTradeRouteBitForCountry(ctry);
+        g_wn_trdclr_flushes.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void FlushDeferredTradeRouteClearAll() noexcept {
+    FlushDeferredTradeRouteClearAllImpl();
+}
+
+void FlushDeferredTradeRouteClearAllIfPaused(uintptr_t gs) noexcept {
+    if (!gs || !g_eu4_base) return;
+    uint8_t paused = 1u;
+    if (!eu4::SafeReadPod(gs + 0x1ED1u, paused)) return;
+    const uint8_t prev = g_trdclr_prev_paused.exchange(paused, std::memory_order_acq_rel);
+    if (paused != 0u && prev == 0u && g_trdclr_deferred.load(std::memory_order_acquire)) {
+        uint64_t r74c8 = 1ULL;
+        if (eu4::SafeReadPod(gs + 0x74C8u, r74c8) && r74c8 == 0ULL) {
+            FlushDeferredTradeRouteClearAllImpl();
+        }
+    }
+}
+
+bool IsTraditionModifierNameSafeForTest(const char* name) noexcept {
+    return IsTraditionModifierNameSafe(name);
+}
+
+void* BuildCountProvBuildingsLtcgStubForTest() {
+    void* stub = EmitCountProvBuildingsStub();
+    perf_hook::SealNearPool();
+    return stub;
+}
+
+void* BuildMt19937NextLtcgStubForTest(bool force_avx2) {
+    g_w1_has_avx2 = force_avx2 && algo::bitset_simd::HasVarSimdAvx2();
+    void* stub = EmitMt19937NextStub();
+    perf_hook::SealNearPool();
+    return stub;
+}
+
+void SetTraditionDirtyForTest(int16_t cid, uint8_t val) noexcept {
+    if (cid >= 0 && static_cast<uint32_t>(cid) < kWmMaxCids) {
+        g_wm_trad_cm_dirty[cid].store(val, std::memory_order_release);
+    }
+}
+
+uint8_t GetTraditionDirtyForTest(int16_t cid) noexcept {
+    if (cid >= 0 && static_cast<uint32_t>(cid) < kWmMaxCids) {
+        return g_wm_trad_cm_dirty[cid].load(std::memory_order_acquire);
+    }
+    return 0u;
+}
+
 bool IsInMonCtrySer() { return tl_in_mon_cser > 0; }
+bool IsInDailyTbb1() { return g_in_daily_tbb1.load(std::memory_order_relaxed) > 0; }
 bool IsInAiForeignMinister() { return tl_in_ai_fm > 0; }
+bool IsMilMutIdle() { return g_mil_mut_depth.load(std::memory_order_acquire) == 0; }
+uint32_t GetMilEpoch() { return g_mil_epoch.load(std::memory_order_acquire); }
+uint64_t GetProvOwnerEpoch() { return GetCombinedProvOwnerEpoch(); }
 void RecordMonCtryRkQpc(int64_t dt_qpc) { g_mon_rk_qpc.fetch_add(dt_qpc, std::memory_order_relaxed); }
 void RecordMonCtryCmQpc(int64_t dt_qpc) { g_mon_cm_qpc.fetch_add(dt_qpc, std::memory_order_relaxed); }
 void RecordMonCtryProgQpc(int64_t dt_qpc) { g_mon_prog_qpc.fetch_add(dt_qpc, std::memory_order_relaxed); }

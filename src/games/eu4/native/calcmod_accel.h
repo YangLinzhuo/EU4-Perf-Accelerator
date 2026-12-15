@@ -17,6 +17,7 @@ struct CalcModAccelConfig {
     bool fast_slot111      = true;
     bool v4_daily_monthly  = true;
     bool verify_mode     = false;
+    bool log_bench       = false;
     char log_path[512]   = {};
 };
 
@@ -34,6 +35,7 @@ struct CalcModAccelStats {
     uint64_t slot82_fast_calls     = 0;
     uint64_t slot111_fast_calls    = 0;
     uint64_t slot18_hidden_hits    = 0;
+    uint64_t wn_s27_skips          = 0;
     uint64_t verify_mismatches     = 0;
 };
 

@@ -11,6 +11,7 @@ struct PathRangeConfig {
     bool rough_travel_isqrt   = true;
     bool ets_teb_fastpath     = true;
     bool verify_mode          = false;
+    bool log_bench            = false;
     char log_path[512]        = {};
 };
 
@@ -38,6 +39,10 @@ struct PathRangeStats {
     uint64_t ctry_mods_calls      = 0;
     uint64_t ctry_mods_fast       = 0;
     uint64_t ctry_mods_mismatches = 0;
+
+    uint64_t coring_calls         = 0;
+    uint64_t coring_hits          = 0;
+    uint64_t coring_mismatches    = 0;
 };
 
 bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg);

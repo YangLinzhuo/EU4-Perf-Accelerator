@@ -284,11 +284,14 @@ void InitPlugin(HMODULE hMod) {
             acfg.fast_native_triggers = true;
         }
 
+        acfg.fast_ctry_mtth         = (GetPrivateProfileIntA("universal", "fast_ctry_mtth", 1, ini) != 0);
         acfg.fast_refresh_knowledge = (GetPrivateProfileIntA("universal", "fast_refresh_knowledge", 1, ini) != 0);
         acfg.fast_truce_check       = (GetPrivateProfileIntA("universal", "fast_truce_check", 1, ini) != 0);
         acfg.fast_rel_noop          = (GetPrivateProfileIntA("universal", "fast_rel_noop", 1, ini) != 0);
         acfg.fast_ai_prov_val       = (GetPrivateProfileIntA("universal", "fast_ai_prov_val", 1, ini) != 0);
         acfg.fast_parser            = (GetPrivateProfileIntA("universal", "fast_parser", 1, ini) != 0);
+        acfg.fast_trade_route_clear = (!used_dyn_sigs || sig_rep.caps.sim_cache) &&
+                                      (GetPrivateProfileIntA("universal", "fast_trade_route_clear", 1, ini) != 0);
         acfg.verify_rk              = (GetPrivateProfileIntA("universal", "verify_rk", 0, ini) != 0);
         acfg.auto_exit_days         = static_cast<uint32_t>(GetPrivateProfileIntA("accel", "auto_exit_days", 0, ini));
 
@@ -407,19 +410,19 @@ void InitPlugin(HMODULE hMod) {
                                       (!used_dyn_sigs || sig_rep.caps.mp_transfer);
             if (want_mp_xfer) {
                 ckit::mp::MpTransferPolicy mp_pol{};
-                int s_kb = GetPrivateProfileIntA("mp_transfer", "steam_chunk_kb", 384, ini);
-                int n_kb = GetPrivateProfileIntA("mp_transfer", "nakama_chunk_kb", 192, ini);
-                int s_w  = GetPrivateProfileIntA("mp_transfer", "steam_window", 6, ini);
-                int n_w  = GetPrivateProfileIntA("mp_transfer", "nakama_window", 4, ini);
-                int t_s  = GetPrivateProfileIntA("mp_transfer", "timeout_sec", 10, ini);
+                int s_kb = GetPrivateProfileIntA("mp_transfer", "steam_chunk_kb", 64, ini);
+                int n_kb = GetPrivateProfileIntA("mp_transfer", "nakama_chunk_kb", 64, ini);
+                int s_w  = GetPrivateProfileIntA("mp_transfer", "steam_window", 10, ini);
+                int n_w  = GetPrivateProfileIntA("mp_transfer", "nakama_window", 24, ini);
+                int t_s  = GetPrivateProfileIntA("mp_transfer", "timeout_sec", 3, ini);
                 int hj_z = GetPrivateProfileIntA("mp_transfer", "compress_hotjoin", 1, ini);
                 int hj_l = GetPrivateProfileIntA("mp_transfer", "hotjoin_zip_level", 3, ini);
                 int hj_t = GetPrivateProfileIntA("mp_transfer", "hotjoin_zip_threads", zcfg.max_threads > 0 ? zcfg.max_threads : 8, ini);
-                if (s_kb < 32) s_kb = 32; else if (s_kb > 512) s_kb = 512;
-                if (n_kb < 32) n_kb = 32; else if (n_kb > 512) n_kb = 512;
-                if (s_w < 1) s_w = 1; else if (s_w > 12) s_w = 12;
-                if (n_w < 1) n_w = 1; else if (n_w > 8) n_w = 8;
-                if (t_s < 4) t_s = 4; else if (t_s > 30) t_s = 30;
+                if (s_kb < 32) s_kb = 32; else if (s_kb > 256) s_kb = 256; // <=256KB prevents _alloca stack overflow
+                if (n_kb < 32) n_kb = 32; else if (n_kb > 256) n_kb = 256;
+                if (s_w < 1) s_w = 1; else if (s_w > 16) s_w = 16;
+                if (n_w < 1) n_w = 1; else if (n_w > 32) n_w = 32;
+                if (t_s < 2) t_s = 2; else if (t_s > 30) t_s = 30;
                 if (hj_l < 1) hj_l = 1; else if (hj_l > 9) hj_l = 9;
                 if (hj_t < 1) hj_t = 1; else if (hj_t > 16) hj_t = 16;
                 mp_pol.steam_chunk_bytes      = static_cast<uint32_t>(s_kb) * 1024u;
@@ -439,7 +442,7 @@ void InitPlugin(HMODULE hMod) {
             fcfg.speed5_governor       = fg_ok && (GetPrivateProfileIntA("universal", "speed5_frame_governor", 1, ini) != 0);
             fcfg.unthrottle_background = fg_ok && (GetPrivateProfileIntA("universal", "unthrottle_background", 1, ini) != 0);
             fcfg.fg_speed5_decouple    = dec_ok && (GetPrivateProfileIntA("universal", "fg_speed5_decouple", 1, ini) != 0);
-            fcfg.fg_speed5_render_ms   = static_cast<double>(GetPrivateProfileIntA("universal", "fg_speed5_render_ms", 66, ini));
+            fcfg.fg_speed5_render_ms   = static_cast<double>(GetPrivateProfileIntA("universal", "fg_speed5_render_ms", 33, ini));
             fcfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("universal", "fg_idle_grace_ms", 400, ini));
             fcfg.speed5_multi_tick     = dec_ok && (GetPrivateProfileIntA("universal", "speed5_multi_tick", 0, ini) != 0);
             fcfg.speed5_max_batch      = GetPrivateProfileIntA("universal", "speed5_max_batch", 3, ini);
@@ -496,6 +499,7 @@ void InitPlugin(HMODULE hMod) {
             prcfg.rough_travel_isqrt = pr_on;
             prcfg.ets_teb_fastpath   = pr_on;
             prcfg.verify_mode        = acfg.verify_rk;
+            prcfg.log_bench          = acfg.log_bench;
             strncpy_s(prcfg.log_path, acfg.log_path, _TRUNCATE);
             g_active.path_range = eu4_pathrange::InitPathRangeAccel(eu4_base, prcfg);
 
@@ -516,6 +520,7 @@ void InitPlugin(HMODULE hMod) {
             cmcfg.fast_slot111   = fast_cm_slots;
             cmcfg.enabled        = fast_cm_slots;
             cmcfg.verify_mode    = acfg.verify_rk;
+            cmcfg.log_bench      = acfg.log_bench;
             strncpy_s(cmcfg.log_path, acfg.log_path, _TRUNCATE);
             g_active.calcmod = eu4_calcmod::InitCalcModAccel(eu4_base, cmcfg);
 

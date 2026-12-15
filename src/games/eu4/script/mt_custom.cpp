@@ -119,10 +119,62 @@ __forceinline void DestroyScopeFast(uint8_t* sc) {
     if (ScopeNeedsDtorFast(sc)) g_fn_scope_dtor(sc);
 }
 
+__forceinline bool ShouldTryPureProvPar(uint8_t par_tier, const eu4_accel::CompiledBlock* blk, uint32_t cnt) noexcept {
+    return par_tier == 0 && blk != nullptr &&
+           (cnt >= 128u || (cnt >= 32u && blk->count >= 40u) || (cnt >= 12u && blk->count >= 250u));
+}
+
+__forceinline bool IsCrossSafeForPureProvList(const EveryProvPlan* plan, const int32_t* cross_src_pid,
+                                              const bool* cross_valid, const int32_t* pids, size_t cnt) noexcept {
+    if (!plan) return true;
+    for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
+        if (!plan->filters[f].is_cross_scope || !cross_valid[f]) continue;
+        const int32_t spid = cross_src_pid[f];
+        if (spid <= 0) continue; // Country scope: par_tier==0 never mutates country state!
+        for (size_t i = 0; i < cnt; ++i) {
+            if (pids[i] == spid) return false;
+        }
+    }
+    return true;
+}
+
+__forceinline bool IsCrossSafeForEveryProv(const EveryProvPlan* plan, const int32_t* cross_src_pid,
+                                           const bool* cross_valid) noexcept {
+    if (!plan) return true;
+    for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
+        if (!plan->filters[f].is_cross_scope || !cross_valid[f]) continue;
+        const int32_t spid = cross_src_pid[f];
+        if (spid <= 0) continue; // Country scope: par_tier==0 never mutates country state!
+        bool excluded = false;
+        for (uint32_t fi = 0; fi < plan->flag_cnt; ++fi) {
+            if (!eu4_accel::HasProvinceFlagFast(spid, plan->flag_ids[fi])) {
+                excluded = true;
+                break;
+            }
+        }
+        if (!excluded) return false;
+    }
+    return true;
+}
+
+bool HasOnlyUniqueValidPids(const int32_t* pids, size_t cnt) {
+    uint64_t seen[eu4_accel::kMaxProvinces / 64]{};
+    for (size_t i = 0; i < cnt; ++i) {
+        int32_t pid = pids[i];
+        if (pid <= 0) continue;
+        if (static_cast<uint32_t>(pid) >= eu4_accel::kMaxProvinces) return false;
+        const uint32_t w = static_cast<uint32_t>(pid) >> 6;
+        const uint64_t b = 1ULL << (static_cast<uint32_t>(pid) & 63u);
+        if (seen[w] & b) return false;
+        seen[w] |= b;
+    }
+    return true;
+}
+
 void RunPureProvList(void* eff_void, eu4_accel::CompiledBlock* prep_blk, uint8_t par_tier,
                      const int32_t* pids, uint32_t n, uint8_t* child_scope, uint64_t arg3) {
     if (n == 0) return;
-    if (par_tier == 0 && prep_blk && n >= 128u &&
+    if (ShouldTryPureProvPar(par_tier, prep_blk, n) &&
         eu4_accel::TryExecuteParallelPureProvLoop(prep_blk, pids, n, child_scope, arg3)) {
         return;
     }
@@ -345,12 +397,14 @@ EveryProvPlan* GetOrBuildPlan(void* eff_void) {
 
 bool ResolveFilterCrossScope(const VarFilter& vf, void* child_scope,
                              eu4_accel::FlatTable*& out_tbl, void*& out_cv,
-                             int32_t& out_val, bool& out_valid_scope) {
+                             int32_t& out_val, bool& out_valid_scope, int32_t& out_src_pid) {
     out_tbl = nullptr;
     out_cv = nullptr;
     out_valid_scope = true;
+    out_src_pid = 0;
     int32_t src_pid = g_fn_trig_src_prov(vf.orig_trig, child_scope);
     if (src_pid > 0) {
+        out_src_pid = src_pid;
         out_tbl = eu4_accel::GetProvTable(src_pid, out_cv);
     } else {
         uint64_t tag = 0;
@@ -515,13 +569,14 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
     eu4_accel::FlatTable* cross_tbl[4] = {};
     void* cross_cv[4] = {};
     bool cross_valid[4] = {};
+    int32_t cross_src_pid[4] = {};
     bool any_cross = false;
 
     if (plan && plan->filter_cnt > 0) {
         for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
             const VarFilter& vf = plan->filters[f];
             if (vf.is_cross_scope) {
-                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f])) {
+                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f], cross_src_pid[f])) {
                     DestroyScopeFast(child_scope);
                     g_orig_every_prov(eff_void, parent_scope, arg3, a4);
                     return;
@@ -532,6 +587,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
             }
         }
     }
+    const bool cross_ro_safe = !any_cross || IsCrossSafeForEveryProv(plan, cross_src_pid, cross_valid);
 
     ++g_every_prov_fast_calls;
     eu4_accel::CompiledBlock* prep_blk = eu4_accel::PrepareCompoundBlock(eff_void);
@@ -560,7 +616,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
     bool oreg_disjoint = false;
     bool batch_active = eu4_accel::EnterBatchScope();
 
-    if (plan && plan->oreg.has_region && plan->oreg.tier == 0 && !any_cross) {
+    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross) {
         std::vector<int32_t> reg_pids;
         reg_pids.reserve(256);
         if (lim_cnt == 0) {
@@ -627,7 +683,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
         if (!reg_pids.empty()) {
             if (!eu4_accel::TryExecuteParallelDisjointRegions(
                     eff_void, prep_blk, reg_pids.data(), static_cast<uint32_t>(reg_pids.size()),
-                    child_scope, arg3, oreg_disjoint)) {
+                    child_scope, arg3, plan->oreg, oreg_disjoint)) {
                 // Overlapping regions fallback: MUST re-evaluate limit per province to preserve 1-pass vanilla semantics!
                 l_exec = 0;
                 uint64_t dummy_scan = 0;
@@ -645,7 +701,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
             }
         }
     } else if (lim_cnt == 0) {
-        if (par_tier == 0 && prep_blk && prov_cnt >= 128) {
+        if (ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(prov_cnt))) {
             thread_local std::vector<int32_t> tl_par_pids;
             tl_par_pids.clear();
             for (int32_t i = 0; i < prov_cnt; ++i) {
@@ -683,47 +739,89 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
         }
 
         uint64_t local_heals = 0;
-        for (uint32_t w = 0; w < nwords; ++w) {
-
-            uint32_t bit_cursor = 0;
-            for (;;) {
+        if (par_tier == 0 && prep_blk && cross_ro_safe && !plan->rest_needs_batch_flush) {
+            thread_local std::vector<int32_t> tl_filt_pids;
+            tl_filt_pids.clear();
+            for (uint32_t w = 0; w < nwords; ++w) {
                 uint64_t mask = bsets[0]->words[w].load(std::memory_order_acquire);
                 for (uint32_t fi = 1; fi < plan->flag_cnt; ++fi) {
                     mask &= bsets[fi]->words[w].load(std::memory_order_acquire);
                 }
-                if (bit_cursor > 0) {
-                    if (bit_cursor >= 64) break;
-                    mask &= (~0ULL << bit_cursor);
-                }
-                if (!mask) break;
+                while (mask) {
+                    unsigned long bit = 0;
+                    _BitScanForward64(&bit, mask);
+                    mask &= (mask - 1);
+                    int32_t idx = static_cast<int32_t>((w << 6) | static_cast<uint32_t>(bit));
+                    if (idx >= prov_cnt) break;
 
-                unsigned long bit = 0;
-                _BitScanForward64(&bit, mask);
-                bit_cursor = static_cast<uint32_t>(bit) + 1;
+                    uint8_t* p = all_provs[idx];
+                    const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
+                    if (!info || (info[0x228] & 8) == 0) continue;
+                    int32_t pid = *reinterpret_cast<const int32_t*>(p + 0x20);
 
-                int32_t idx = static_cast<int32_t>((w << 6) | static_cast<uint32_t>(bit));
-                if (idx >= prov_cnt) break;
+                    bool flags_ok = true;
+                    for (uint32_t fi = 0; fi < plan->flag_cnt; ++fi) {
+                        if (!eu4_accel::HasProvinceFlagFast(pid, plan->flag_ids[fi])) {
+                            bsets[fi]->words[w].fetch_and(~(1ULL << bit), std::memory_order_relaxed);
+                            ++local_heals;
+                            flags_ok = false;
+                            break;
+                        }
+                    }
+                    if (!flags_ok) continue;
 
-                uint8_t* p = all_provs[idx];
-                const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
-                if (!info || (info[0x228] & 8) == 0) continue;
-                int32_t pid = *reinterpret_cast<const int32_t*>(p + 0x20);
-
-                bool flags_ok = true;
-                for (uint32_t fi = 0; fi < plan->flag_cnt; ++fi) {
-                    if (!eu4_accel::HasProvinceFlagFast(pid, plan->flag_ids[fi])) {
-                        bsets[fi]->words[w].fetch_and(~(1ULL << bit), std::memory_order_relaxed);
-                        ++local_heals;
-                        flags_ok = false;
-                        break;
+                    if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, false, l_scan, l_skip_v, l_skip_f)) {
+                        tl_filt_pids.push_back(pid);
                     }
                 }
-                if (!flags_ok) continue;
+            }
+            l_exec = tl_filt_pids.size();
+            if (!tl_filt_pids.empty()) {
+                RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                                static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
+            }
+        } else {
+            for (uint32_t w = 0; w < nwords; ++w) {
+                uint32_t bit_cursor = 0;
+                for (;;) {
+                    uint64_t mask = bsets[0]->words[w].load(std::memory_order_acquire);
+                    for (uint32_t fi = 1; fi < plan->flag_cnt; ++fi) {
+                        mask &= bsets[fi]->words[w].load(std::memory_order_acquire);
+                    }
+                    if (bit_cursor > 0) {
+                        if (bit_cursor >= 64) break;
+                        mask &= (~0ULL << bit_cursor);
+                    }
+                    if (!mask) break;
 
-                TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
-                                   resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
-                                   false,
-                                   l_scan, l_skip_v, l_skip_f, l_exec);
+                    unsigned long bit = 0;
+                    _BitScanForward64(&bit, mask);
+                    bit_cursor = static_cast<uint32_t>(bit) + 1;
+
+                    int32_t idx = static_cast<int32_t>((w << 6) | static_cast<uint32_t>(bit));
+                    if (idx >= prov_cnt) break;
+
+                    uint8_t* p = all_provs[idx];
+                    const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
+                    if (!info || (info[0x228] & 8) == 0) continue;
+                    int32_t pid = *reinterpret_cast<const int32_t*>(p + 0x20);
+
+                    bool flags_ok = true;
+                    for (uint32_t fi = 0; fi < plan->flag_cnt; ++fi) {
+                        if (!eu4_accel::HasProvinceFlagFast(pid, plan->flag_ids[fi])) {
+                            bsets[fi]->words[w].fetch_and(~(1ULL << bit), std::memory_order_relaxed);
+                            ++local_heals;
+                            flags_ok = false;
+                            break;
+                        }
+                    }
+                    if (!flags_ok) continue;
+
+                    TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
+                                       resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
+                                       false,
+                                       l_scan, l_skip_v, l_skip_f, l_exec);
+                }
             }
         }
 
@@ -739,49 +837,92 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
             bsets[fi] = eu4_accel::GetOrBuildProvFlagBitset(plan->body_or_flag_ids[fi], all_provs, prov_cnt);
         }
         uint64_t local_heals = 0;
-        for (uint32_t w = 0; w < nwords; ++w) {
-            uint32_t bit_cursor = 0;
-            for (;;) {
+        if (par_tier == 0 && prep_blk && cross_ro_safe && !plan->rest_needs_batch_flush) {
+            thread_local std::vector<int32_t> tl_filt_pids;
+            tl_filt_pids.clear();
+            for (uint32_t w = 0; w < nwords; ++w) {
                 uint64_t mask = 0ULL;
                 for (uint32_t fi = 0; fi < plan->body_or_flag_cnt; ++fi) {
                     mask |= bsets[fi]->words[w].load(std::memory_order_acquire);
                 }
-                if (bit_cursor > 0) {
-                    if (bit_cursor >= 64) break;
-                    mask &= (~0ULL << bit_cursor);
-                }
-                if (!mask) break;
-                unsigned long bit = 0;
-                _BitScanForward64(&bit, mask);
-                bit_cursor = static_cast<uint32_t>(bit) + 1;
-                int32_t idx = static_cast<int32_t>((w << 6) | static_cast<uint32_t>(bit));
-                if (idx >= prov_cnt) break;
-                uint8_t* p = all_provs[idx];
-                const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
-                if (!info || (info[0x228] & 8) == 0) continue;
-                int32_t pid = *reinterpret_cast<const int32_t*>(p + 0x20);
-                bool any_flag = false;
-                for (uint32_t fi = 0; fi < plan->body_or_flag_cnt; ++fi) {
-                    if (eu4_accel::HasProvinceFlagFast(pid, plan->body_or_flag_ids[fi])) {
-                        any_flag = true;
-                        break;
+                while (mask) {
+                    unsigned long bit = 0;
+                    _BitScanForward64(&bit, mask);
+                    mask &= (mask - 1);
+                    int32_t idx = static_cast<int32_t>((w << 6) | static_cast<uint32_t>(bit));
+                    if (idx >= prov_cnt) break;
+                    uint8_t* p = all_provs[idx];
+                    const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
+                    if (!info || (info[0x228] & 8) == 0) continue;
+                    int32_t pid = *reinterpret_cast<const int32_t*>(p + 0x20);
+                    bool any_flag = false;
+                    for (uint32_t fi = 0; fi < plan->body_or_flag_cnt; ++fi) {
+                        if (eu4_accel::HasProvinceFlagFast(pid, plan->body_or_flag_ids[fi])) {
+                            any_flag = true;
+                            break;
+                        }
+                        if (bsets[fi]->words[w].load(std::memory_order_relaxed) & (1ULL << bit)) {
+                            bsets[fi]->words[w].fetch_and(~(1ULL << bit), std::memory_order_relaxed);
+                            ++local_heals;
+                        }
                     }
-                    if (bsets[fi]->words[w].load(std::memory_order_relaxed) & (1ULL << bit)) {
-                        bsets[fi]->words[w].fetch_and(~(1ULL << bit), std::memory_order_relaxed);
-                        ++local_heals;
+                    if (!any_flag) continue;
+                    if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
+                        tl_filt_pids.push_back(pid);
                     }
                 }
-                if (!any_flag) continue;
-                TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
-                                   resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
-                                   true, l_scan, l_skip_v, l_skip_f, l_exec);
+            }
+            l_exec = tl_filt_pids.size();
+            if (!tl_filt_pids.empty()) {
+                RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                                static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
+            }
+        } else {
+            for (uint32_t w = 0; w < nwords; ++w) {
+                uint32_t bit_cursor = 0;
+                for (;;) {
+                    uint64_t mask = 0ULL;
+                    for (uint32_t fi = 0; fi < plan->body_or_flag_cnt; ++fi) {
+                        mask |= bsets[fi]->words[w].load(std::memory_order_acquire);
+                    }
+                    if (bit_cursor > 0) {
+                        if (bit_cursor >= 64) break;
+                        mask &= (~0ULL << bit_cursor);
+                    }
+                    if (!mask) break;
+                    unsigned long bit = 0;
+                    _BitScanForward64(&bit, mask);
+                    bit_cursor = static_cast<uint32_t>(bit) + 1;
+                    int32_t idx = static_cast<int32_t>((w << 6) | static_cast<uint32_t>(bit));
+                    if (idx >= prov_cnt) break;
+                    uint8_t* p = all_provs[idx];
+                    const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
+                    if (!info || (info[0x228] & 8) == 0) continue;
+                    int32_t pid = *reinterpret_cast<const int32_t*>(p + 0x20);
+                    bool any_flag = false;
+                    for (uint32_t fi = 0; fi < plan->body_or_flag_cnt; ++fi) {
+                        if (eu4_accel::HasProvinceFlagFast(pid, plan->body_or_flag_ids[fi])) {
+                            any_flag = true;
+                            break;
+                        }
+                        if (bsets[fi]->words[w].load(std::memory_order_relaxed) & (1ULL << bit)) {
+                            bsets[fi]->words[w].fetch_and(~(1ULL << bit), std::memory_order_relaxed);
+                            ++local_heals;
+                        }
+                    }
+                    if (!any_flag) continue;
+                    TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
+                                       resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
+                                       true, l_scan, l_skip_v, l_skip_f, l_exec);
+                }
             }
         }
         if (static_cast<uint64_t>(prov_cnt) > l_scan) {
             g_provs_avoided_by_index.fetch_add(static_cast<uint64_t>(prov_cnt) - l_scan, std::memory_order_relaxed);
         }
         if (local_heals) eu4_accel::RecordProvFlagSelfHeals(local_heals);
-    } else if (par_tier == 0 && prep_blk && !any_cross && plan && !plan->rest_needs_batch_flush && prov_cnt >= 128) {
+    } else if (par_tier == 0 && prep_blk && cross_ro_safe && plan && !plan->rest_needs_batch_flush &&
+               ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(prov_cnt))) {
         thread_local std::vector<int32_t> tl_filt_pids;
         tl_filt_pids.clear();
         for (int32_t i = 0; i < prov_cnt; ++i) {
@@ -860,13 +1001,14 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
     eu4_accel::FlatTable* cross_tbl[4] = {};
     void* cross_cv[4] = {};
     bool cross_valid[4] = {};
+    int32_t cross_src_pid[4] = {};
     bool any_cross = false;
 
     if (plan && plan->filter_cnt > 0) {
         for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
             const VarFilter& vf = plan->filters[f];
             if (vf.is_cross_scope) {
-                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f])) {
+                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f], cross_src_pid[f])) {
                     DestroyScopeFast(child_scope);
                     g_orig_prov_group(eff_void, parent_scope, arg3, a4);
                     return;
@@ -877,6 +1019,7 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
             }
         }
     }
+    const bool cross_ro_safe = !any_cross || IsCrossSafeForPureProvList(plan, cross_src_pid, cross_valid, pids, static_cast<size_t>(pid_cnt));
 
     ++g_prov_group_fast_calls;
     eu4_accel::CompiledBlock* prep_blk = eu4_accel::PrepareCompoundBlock(eff_void);
@@ -905,7 +1048,7 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
     bool oreg_disjoint = false;
     bool batch_active = eu4_accel::EnterBatchScope();
 
-    if (plan && plan->oreg.has_region && plan->oreg.tier == 0 && !any_cross) {
+    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross) {
         std::vector<int32_t> reg_pids;
         reg_pids.reserve(static_cast<size_t>(pid_cnt > 0 ? pid_cnt : 16));
         for (int32_t i = 0; i < pid_cnt; ++i) {
@@ -920,7 +1063,7 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
         if (!reg_pids.empty()) {
             if (!eu4_accel::TryExecuteParallelDisjointRegions(
                     eff_void, prep_blk, reg_pids.data(), static_cast<uint32_t>(reg_pids.size()),
-                    child_scope, arg3, oreg_disjoint)) {
+                    child_scope, arg3, plan->oreg, oreg_disjoint)) {
                 // Overlapping regions fallback: MUST re-evaluate limit per province to preserve 1-pass vanilla semantics!
                 l_exec = 0;
                 uint64_t dummy_scan = 0;
@@ -938,16 +1081,45 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
             }
         }
     } else if (lim_cnt == 0) {
+        if (ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(pid_cnt))) {
+            thread_local std::vector<int32_t> tl_par_pids;
+            tl_par_pids.clear();
+            for (int32_t i = 0; i < pid_cnt; ++i) {
+                if (pids[i] > 0) tl_par_pids.push_back(pids[i]);
+            }
+            l_scan = tl_par_pids.size();
+            l_exec = tl_par_pids.size();
+            RunPureProvList(eff_void, prep_blk, par_tier, tl_par_pids.data(),
+                            static_cast<uint32_t>(tl_par_pids.size()), child_scope, arg3);
+        } else {
+            for (int32_t i = 0; i < pid_cnt; ++i) {
+                int32_t pid = pids[i];
+                if (pid <= 0) continue;
+                ++l_scan;
+                *reinterpret_cast<int32_t*>(child_scope + 0x28) = pid;
+                *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
+                *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
+                *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
+                ++l_exec;
+                eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
+            }
+        }
+    } else if (par_tier == 0 && prep_blk && cross_ro_safe && plan && !plan->rest_needs_batch_flush &&
+               ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(pid_cnt)) &&
+               HasOnlyUniqueValidPids(pids, static_cast<size_t>(pid_cnt))) {
+        thread_local std::vector<int32_t> tl_filt_pids;
+        tl_filt_pids.clear();
         for (int32_t i = 0; i < pid_cnt; ++i) {
             int32_t pid = pids[i];
             if (pid <= 0) continue;
-            ++l_scan;
-            *reinterpret_cast<int32_t*>(child_scope + 0x28) = pid;
-            *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
-            *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
-            *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
-            ++l_exec;
-            eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
+            if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
+                tl_filt_pids.push_back(pid);
+            }
+        }
+        l_exec = tl_filt_pids.size();
+        if (!tl_filt_pids.empty()) {
+            RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                            static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
         }
     } else {
         for (int32_t i = 0; i < pid_cnt; ++i) {
@@ -985,7 +1157,7 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
 
     auto* eff = reinterpret_cast<const uint8_t*>(eff_void);
     int32_t lim_cnt = *reinterpret_cast<const int32_t*>(eff + 0x4C);
-    EveryProvPlan* plan = (lim_cnt > 0) ? GetOrBuildPlan(eff_void) : nullptr;
+    EveryProvPlan* plan = GetOrBuildPlan(eff_void);
     if (lim_cnt > 0 && (!plan || !plan->usable)) {
         g_orig_every_owned(eff_void, parent_scope, arg3, a4);
         return;
@@ -1027,13 +1199,14 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
     eu4_accel::FlatTable* cross_tbl[4] = {};
     void* cross_cv[4] = {};
     bool cross_valid[4] = {};
+    int32_t cross_src_pid[4] = {};
     bool any_cross = false;
 
     if (plan && plan->filter_cnt > 0) {
         for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
             const VarFilter& vf = plan->filters[f];
             if (vf.is_cross_scope) {
-                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f])) {
+                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f], cross_src_pid[f])) {
                     g_fn_scope_dtor(child_scope);
                     g_orig_every_owned(eff_void, parent_scope, arg3, a4);
                     return;
@@ -1044,6 +1217,7 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
             }
         }
     }
+    const bool cross_ro_safe = !any_cross || IsCrossSafeForPureProvList(plan, cross_src_pid, cross_valid, pids, static_cast<size_t>(cnt));
 
     ++g_every_owned_fast_calls;
     eu4_accel::CompiledBlock* prep_blk = eu4_accel::PrepareCompoundBlock(eff_void);
@@ -1073,17 +1247,44 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
     bool batch_active = eu4_accel::EnterBatchScope();
 
     if (lim_cnt == 0) {
-
+        if (ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(cnt))) {
+            thread_local std::vector<int32_t> tl_par_pids;
+            tl_par_pids.clear();
+            for (int32_t i = 0; i < cnt; ++i) {
+                if (pids[i] > 0) tl_par_pids.push_back(pids[i]);
+            }
+            l_scan = tl_par_pids.size();
+            l_exec = tl_par_pids.size();
+            RunPureProvList(eff_void, prep_blk, par_tier, tl_par_pids.data(),
+                            static_cast<uint32_t>(tl_par_pids.size()), child_scope, arg3);
+        } else {
+            for (int32_t i = 0; i < cnt; ++i) {
+                int32_t pid = pids[i];
+                if (pid <= 0) continue;
+                ++l_scan;
+                *reinterpret_cast<int32_t*>(child_scope + 0x28) = pid;
+                *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
+                *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
+                *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
+                ++l_exec;
+                eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
+            }
+        }
+    } else if (par_tier == 0 && prep_blk && cross_ro_safe && plan && !plan->rest_needs_batch_flush &&
+               ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(cnt))) {
+        thread_local std::vector<int32_t> tl_filt_pids;
+        tl_filt_pids.clear();
         for (int32_t i = 0; i < cnt; ++i) {
             int32_t pid = pids[i];
             if (pid <= 0) continue;
-            ++l_scan;
-            *reinterpret_cast<int32_t*>(child_scope + 0x28) = pid;
-            *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
-            *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
-            *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
-            ++l_exec;
-            eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
+            if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
+                tl_filt_pids.push_back(pid);
+            }
+        }
+        l_exec = tl_filt_pids.size();
+        if (!tl_filt_pids.empty()) {
+            RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                            static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
         }
     } else {
         for (int32_t i = 0; i < cnt; ++i) {
@@ -1161,13 +1362,14 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
     eu4_accel::FlatTable* cross_tbl[4] = {};
     void* cross_cv[4] = {};
     bool cross_valid[4] = {};
+    int32_t cross_src_pid[4] = {};
     bool any_cross = false;
 
     if (plan && plan->filter_cnt > 0) {
         for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
             const VarFilter& vf = plan->filters[f];
             if (vf.is_cross_scope) {
-                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f])) {
+                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f], cross_src_pid[f])) {
                     DestroyScopeFast(child_scope);
                     g_orig_prov_group2(eff_void, parent_scope, arg3, a4);
                     return;
@@ -1178,6 +1380,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
             }
         }
     }
+    const bool cross_ro_safe = !any_cross || IsCrossSafeForPureProvList(plan, cross_src_pid, cross_valid, beg, static_cast<size_t>(cnt));
 
     ++g_prov_group2_fast_calls;
     eu4_accel::CompiledBlock* prep_blk = eu4_accel::PrepareCompoundBlock(eff_void);
@@ -1206,7 +1409,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
     bool oreg_disjoint = false;
     bool batch_active = eu4_accel::EnterBatchScope();
 
-    if (plan && plan->oreg.has_region && plan->oreg.tier == 0 && !any_cross) {
+    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross) {
         std::vector<int32_t> reg_pids;
         reg_pids.reserve(static_cast<size_t>(cnt > 0 ? cnt : 16));
         for (ptrdiff_t i = 0; i < cnt; ++i) {
@@ -1221,7 +1424,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
         if (!reg_pids.empty()) {
             if (!eu4_accel::TryExecuteParallelDisjointRegions(
                     eff_void, prep_blk, reg_pids.data(), static_cast<uint32_t>(reg_pids.size()),
-                    child_scope, arg3, oreg_disjoint)) {
+                    child_scope, arg3, plan->oreg, oreg_disjoint)) {
                 // Overlapping regions fallback: MUST re-evaluate limit per province to preserve 1-pass vanilla semantics!
                 l_exec = 0;
                 uint64_t dummy_scan = 0;
@@ -1239,7 +1442,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
             }
         }
     } else if (lim_cnt == 0) {
-        if (par_tier == 0 && prep_blk && cnt >= 128) {
+        if (ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(cnt))) {
             thread_local std::vector<int32_t> tl_par_pids;
             tl_par_pids.clear();
             for (ptrdiff_t i = 0; i < cnt; ++i) {
@@ -1262,6 +1465,23 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
                 ++l_exec;
                 eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
             }
+        }
+    } else if (par_tier == 0 && prep_blk && cross_ro_safe && plan && !plan->rest_needs_batch_flush &&
+               ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(cnt)) &&
+               HasOnlyUniqueValidPids(beg, static_cast<size_t>(cnt))) {
+        thread_local std::vector<int32_t> tl_filt_pids;
+        tl_filt_pids.clear();
+        for (ptrdiff_t i = 0; i < cnt; ++i) {
+            int32_t pid = beg[i];
+            if (pid <= 0) continue;
+            if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
+                tl_filt_pids.push_back(pid);
+            }
+        }
+        l_exec = tl_filt_pids.size();
+        if (!tl_filt_pids.empty()) {
+            RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                            static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
         }
     } else {
         for (ptrdiff_t i = 0; i < cnt; ++i) {
@@ -1386,13 +1606,14 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
     eu4_accel::FlatTable* cross_tbl[4] = {};
     void* cross_cv[4] = {};
     bool cross_valid[4] = {};
+    int32_t cross_src_pid[4] = {};
     bool any_cross = false;
 
     if (plan && plan->filter_cnt > 0) {
         for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
             const VarFilter& vf = plan->filters[f];
             if (vf.is_cross_scope) {
-                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f])) {
+                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f], cross_src_pid[f])) {
                     DestroyScopeFast(child_scope);
                     g_orig_region_eff(eff_void, parent_scope, arg3, a4);
                     return;
@@ -1427,6 +1648,33 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
     bool batch_active = eu4_accel::EnterBatchScope();
 
     if (dyn_reg) {
+        if (!in_worker && par_tier == 0 && prep_blk &&
+            (!plan || !plan->rest_needs_batch_flush)) {
+            thread_local std::vector<int32_t> tl_dyn_raw;
+            FlattenRegionPids(dyn_reg, tl_dyn_raw);
+            const uint32_t dcnt = static_cast<uint32_t>(tl_dyn_raw.size());
+            const bool dyn_cross_ok = !any_cross || IsCrossSafeForPureProvList(plan, cross_src_pid, cross_valid, tl_dyn_raw.data(), tl_dyn_raw.size());
+            if (dyn_cross_ok && ShouldTryPureProvPar(par_tier, prep_blk, dcnt) &&
+                (lim_cnt == 0 || HasOnlyUniqueValidPids(tl_dyn_raw.data(), tl_dyn_raw.size()))) {
+                thread_local std::vector<int32_t> tl_filt_pids;
+                tl_filt_pids.clear();
+                for (int32_t pid : tl_dyn_raw) {
+                    if (pid <= 0) continue;
+                    if (lim_cnt == 0) {
+                        ++l_scan;
+                        tl_filt_pids.push_back(pid);
+                    } else if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
+                        tl_filt_pids.push_back(pid);
+                    }
+                }
+                l_exec = tl_filt_pids.size();
+                if (!tl_filt_pids.empty()) {
+                    RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                                    static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
+                }
+                goto region_done;
+            }
+        }
         auto* abeg = *reinterpret_cast<const uint8_t* const* const*>(dyn_reg + 0x80);
         auto* aend = *reinterpret_cast<const uint8_t* const* const*>(dyn_reg + 0x88);
         if (abeg && aend > abeg) {
@@ -1439,6 +1687,7 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
                     for (const int32_t* pp = pbeg; pp < pend; ++pp) {
                         int32_t pid = *pp;
                         if (pid <= 0) continue;
+                        if (in_worker) eu4_accel::NoteParInnerProvStep();
                         ++l_scan;
                         *reinterpret_cast<int32_t*>(child_scope + 0x28) = pid;
                         *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
@@ -1457,6 +1706,7 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
                     for (const int32_t* pp = pbeg; pp < pend; ++pp) {
                         int32_t pid = *pp;
                         if (pid <= 0) continue;
+                        if (in_worker) eu4_accel::NoteParInnerProvStep();
                         TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
                                            resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
                                            true, l_scan, l_skip_v, l_skip_f, l_exec);
@@ -1465,7 +1715,7 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
             }
         }
     } else if (lim_cnt == 0) {
-        if (par_tier == 0 && prep_blk && cnt >= 128u) {
+        if (!in_worker && ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(cnt))) {
             thread_local std::vector<int32_t> tl_par_pids;
             tl_par_pids.clear();
             for (size_t i = 0; i < cnt; ++i) {
@@ -1488,6 +1738,25 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
                 eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
             }
         }
+    } else if (!in_worker && par_tier == 0 && prep_blk &&
+               (!any_cross || IsCrossSafeForPureProvList(plan, cross_src_pid, cross_valid, beg, cnt)) &&
+               plan && !plan->rest_needs_batch_flush &&
+               ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(cnt)) &&
+               HasOnlyUniqueValidPids(beg, cnt)) {
+        thread_local std::vector<int32_t> tl_filt_pids;
+        tl_filt_pids.clear();
+        for (size_t i = 0; i < cnt; ++i) {
+            int32_t pid = beg[i];
+            if (pid <= 0) continue;
+            if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
+                tl_filt_pids.push_back(pid);
+            }
+        }
+        l_exec = tl_filt_pids.size();
+        if (!tl_filt_pids.empty()) {
+            RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                            static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
+        }
     } else {
         for (size_t i = 0; i < cnt; ++i) {
             int32_t pid = beg[i];
@@ -1498,6 +1767,7 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
         }
     }
 
+    region_done:
     eu4_accel::LeaveBatchScope(batch_active);
     DestroyScopeFast(child_scope);
     if (!in_worker) {
@@ -1550,13 +1820,14 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
     eu4_accel::FlatTable* cross_tbl[4] = {};
     void* cross_cv[4] = {};
     bool cross_valid[4] = {};
+    int32_t cross_src_pid[4] = {};
     bool any_cross = false;
 
     if (plan && plan->filter_cnt > 0) {
         for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
             const VarFilter& vf = plan->filters[f];
             if (vf.is_cross_scope) {
-                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f])) {
+                if (!ResolveFilterCrossScope(vf, child_scope, cross_tbl[f], cross_cv[f], resolved_rhs[f], cross_valid[f], cross_src_pid[f])) {
                     DestroyScopeFast(child_scope);
                     g_orig_prov_list_6783e0(eff_void, parent_scope, arg3, a4);
                     return;
@@ -1570,6 +1841,23 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
 
     if (!in_worker) ++g_prov_list_6783e0_fast_calls;
     eu4_accel::CompiledBlock* prep_blk = eu4_accel::PrepareCompoundBlock(eff_void);
+    uint8_t par_tier = 4;
+    uintptr_t par_blocker = 0;
+    uint32_t par_ops = 0;
+    if (!in_worker) {
+        if (plan) {
+            if (plan->par_tier == 0xFFu) {
+                plan->par_tier = eu4_accel::ClassifyLoopBlockPurity(eff_void, prep_blk, plan->par_blocker, plan->par_ops);
+            }
+            par_tier = plan->par_tier;
+            par_blocker = plan->par_blocker;
+            par_ops = plan->par_ops;
+        } else {
+            par_tier = eu4_accel::ClassifyLoopBlockPurity(eff_void, prep_blk, par_blocker, par_ops);
+        }
+    }
+
+    const bool cross_ro_safe = !any_cross || IsCrossSafeForPureProvList(plan, cross_src_pid, cross_valid, beg, static_cast<size_t>(cnt));
     uint64_t l_scan = 0, l_skip_v = 0, l_skip_f = 0, l_exec = 0;
     bool batch_active = eu4_accel::EnterBatchScope();
 
@@ -1586,16 +1874,41 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
             run_ptr = heap_pl_raw.data();
             run_cnt = static_cast<uint32_t>(heap_pl_raw.size());
         }
-        for (uint32_t i = 0; i < run_cnt; ++i) {
-            ++l_scan;
-            *reinterpret_cast<int32_t*>(child_scope + 0x28) = run_ptr[i];
-            *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
-            *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
-            *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
-            ++l_exec;
-            eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
+        if (!in_worker && ShouldTryPureProvPar(par_tier, prep_blk, run_cnt) &&
+            HasOnlyUniqueValidPids(run_ptr, run_cnt)) {
+            l_scan = run_cnt;
+            l_exec = run_cnt;
+            RunPureProvList(eff_void, prep_blk, par_tier, run_ptr, run_cnt, child_scope, arg3);
+        } else {
+            for (uint32_t i = 0; i < run_cnt; ++i) {
+                if (in_worker) eu4_accel::NoteParInnerProvStep();
+                ++l_scan;
+                *reinterpret_cast<int32_t*>(child_scope + 0x28) = run_ptr[i];
+                *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
+                *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
+                *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
+                ++l_exec;
+                eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
+            }
         }
-    } else {
+    } else if (!in_worker && par_tier == 0 && prep_blk && cross_ro_safe && plan && !plan->rest_needs_batch_flush &&
+               ShouldTryPureProvPar(par_tier, prep_blk, static_cast<uint32_t>(cnt)) &&
+               HasOnlyUniqueValidPids(beg, static_cast<size_t>(cnt))) {
+        thread_local std::vector<int32_t> tl_filt_pids;
+        tl_filt_pids.clear();
+        for (ptrdiff_t i = 0; i < cnt; ++i) {
+            int32_t pid = beg[i];
+            if (pid <= 0) continue;
+            if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
+                tl_filt_pids.push_back(pid);
+            }
+        }
+        l_exec = tl_filt_pids.size();
+        if (!tl_filt_pids.empty()) {
+            RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
+                            static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
+        }
+    } else if (!any_cross) {
         int32_t matched_stack[128];
         uint32_t mcnt = 0;
         std::vector<int32_t> heap_pl_match;
@@ -1612,12 +1925,21 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
         const int32_t* run_ptr = use_vec ? heap_pl_match.data() : matched_stack;
         uint32_t run_cnt = use_vec ? static_cast<uint32_t>(heap_pl_match.size()) : mcnt;
         for (uint32_t i = 0; i < run_cnt; ++i) {
+            if (in_worker) eu4_accel::NoteParInnerProvStep();
             *reinterpret_cast<int32_t*>(child_scope + 0x28) = run_ptr[i];
             *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
             *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
             *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
             ++l_exec;
             eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
+        }
+    } else {
+        std::vector<int32_t> snap(beg, end);
+        for (int32_t pid : snap) {
+            if (in_worker) eu4_accel::NoteParInnerProvStep();
+            TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
+                               resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
+                               true, l_scan, l_skip_v, l_skip_f, l_exec);
         }
     }
 
@@ -1720,8 +2042,8 @@ bool EvalAnyProvFlagIndexedImpl(void* trig_void, void* parent_scope, bool& out_r
     for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
         const VarFilter& vf = plan->filters[f];
         if (vf.is_cross_scope) {
-            eu4_accel::FlatTable* ct = nullptr; void* cc = nullptr; bool cv = false;
-            if (!ResolveFilterCrossScope(vf, child_scope, ct, cc, resolved_rhs[f], cv)) {
+            eu4_accel::FlatTable* ct = nullptr; void* cc = nullptr; bool cv = false; int32_t spid = 0;
+            if (!ResolveFilterCrossScope(vf, child_scope, ct, cc, resolved_rhs[f], cv, spid)) {
                 g_fn_scope_dtor(child_scope);
                 return false;
             }

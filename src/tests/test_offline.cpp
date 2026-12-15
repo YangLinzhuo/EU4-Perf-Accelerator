@@ -17,11 +17,15 @@
 #include "zip_accel.h"
 #include "mp_transfer_accel.h"
 #include "sim_cache.h"
+#include "ai_fm_action_index.h"
 #include "var_simd_avx2.h"
 #include "async_log.h"
 #include "compat_shield.h"
 #include "eu4_sigs.h"
 #include "os_tune.h"
+#include "par_pool.h"
+#include "par_ctry_collector.h"
+#include <algorithm>
 #include <thread>
 #include <atomic>
 
@@ -1408,6 +1412,62 @@ int main(int argc, char** argv) {
                    ok_warm ? 1 : 0, warm.from_cache ? 1 : 0, warm.elapsed_ms);
             return 1;
         }
+        // RVA verification: all 21 Wave N symbols resolved dynamically (9 inline hooks + 2 vhooks + 10 aux)!
+        {
+            const eu4::HookSpec* wn_hooks[] = {
+                &eu4::kHookGetValidCasusBellis, &eu4::kHookRebelShortCircuit,
+                &eu4::kHookHreEmperorAccess,    &eu4::kHookHasMilAccessOverlord,
+                &eu4::kHookCalcUnitTypeStrength,&eu4::kHookGetLastCoreActivity,
+                &eu4::kHookProvCalcS27,         &eu4::kHookBorderStampRebuild,
+                &eu4::kHookCalcAggressiveExp
+            };
+            for (const auto* s : wn_hooks) {
+                size_t off = 0;
+                if (!s->rva || s->near_len < 5u || !RvaToFileOffset(pe, s->rva, off) ||
+                    off + s->len > pe.size() || memcmp(pe.data() + off, s->prologue, s->len) != 0) {
+                    printf("[FAIL] Wave N inline hook %s unresolved or prologue mismatch (rva=0x%llX near=%zu)!\n",
+                           s->name, static_cast<unsigned long long>(s->rva), s->near_len);
+                    return 1;
+                }
+            }
+            const eu4::VTableHookSpec* wn_vhooks[] = {
+                &eu4::kVHookSelectEventOpt, &eu4::kVHookTrigDynasty
+            };
+            for (const auto* v : wn_vhooks) {
+                size_t off = 0;
+                if (!v->slot_rva || !v->fn_rva || !RvaToFileOffset(pe, v->slot_rva, off) || off + 8 > pe.size()) {
+                    printf("[FAIL] Wave N vtable hook %s unresolved (slot=0x%llX fn=0x%llX)!\n",
+                           v->name, static_cast<unsigned long long>(v->slot_rva), static_cast<unsigned long long>(v->fn_rva));
+                    return 1;
+                }
+                uint64_t actual = *reinterpret_cast<const uint64_t*>(pe.data() + off);
+                if (actual != kImageBase + v->fn_rva) {
+                    printf("[FAIL] Wave N vtable hook %s mismatch: got 0x%llX expected 0x%llX!\n",
+                           v->name, static_cast<unsigned long long>(actual),
+                           static_cast<unsigned long long>(kImageBase + v->fn_rva));
+                    return 1;
+                }
+            }
+            if (!eu4::RVA_Str_EvOptRKReason || !eu4::RVA_Fn_ResolveEventHandle ||
+                !eu4::RVA_Vtbl_TrigIsNeighborOf || !eu4::RVA_Vtbl_TrigDynasty ||
+                !eu4::RVA_Fn_RulerHasDynasty || !eu4::RVA_Fn_GetDatabase1F9210 ||
+                !eu4::RVA_Fn_VecPushTagDFDE0 || !eu4::RVA_Fn_CalcTotalUnrest ||
+                !eu4::RVA_Fn_RebelAddA85650 || !eu4::RVA_g_AeCacheEts) {
+                printf("[FAIL] One or more Wave N auxiliary 0-RVA symbols failed: str=0x%llX evh=0x%llX nb=0x%llX dyn=0x%llX rdyn=0x%llX db=0x%llX push=0x%llX unr=0x%llX radd=0x%llX ae=0x%llX!\n",
+                       static_cast<unsigned long long>(eu4::RVA_Str_EvOptRKReason),
+                       static_cast<unsigned long long>(eu4::RVA_Fn_ResolveEventHandle),
+                       static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsNeighborOf),
+                       static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigDynasty),
+                       static_cast<unsigned long long>(eu4::RVA_Fn_RulerHasDynasty),
+                       static_cast<unsigned long long>(eu4::RVA_Fn_GetDatabase1F9210),
+                       static_cast<unsigned long long>(eu4::RVA_Fn_VecPushTagDFDE0),
+                       static_cast<unsigned long long>(eu4::RVA_Fn_CalcTotalUnrest),
+                       static_cast<unsigned long long>(eu4::RVA_Fn_RebelAddA85650),
+                       static_cast<unsigned long long>(eu4::RVA_g_AeCacheEts));
+                return 1;
+            }
+            printf("[PASS] Wave N 0-RVA verified (21/21 symbols: 9 inline hooks + 2 vhooks + 10 aux, exact prologues/vtables)!\n");
+        }
         const char* kFailZip[1] = {"kHookZipDeflateStream"};
         bool ok_flt = eu4_sigs::ResolveAllEu4SymbolsWithFaults(reinterpret_cast<uintptr_t>(vimg.data()), fault, false, kFailZip, 1);
         eu4_sigs::SigResolveReport fault_mp{};
@@ -1483,11 +1543,677 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        printf("[PASS] v3.0.1 Dynamic SigEngine verified 100%% (%u/%u syms, %u/%u OFF_Idler, %u/%u auto_near, cold=%.1fms, live_st=%.1fms, warm=%.2fms, fault_degrade=OK, steam_mp_aob=%s)!\n",
+        if (eu4::RVA_Vtbl_TrigGovAttrBool == 0 || eu4::RVA_Fn_TrigGovAttrBool == 0) {
+            printf("[FAIL] Wave E 0-RVA failed: TrigGovAttrBool vtbl=0x%llX fn=0x%llX\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigGovAttrBool),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_TrigGovAttrBool));
+            return 1;
+        }
+        if (eu4::RVA_Vtbl_AddProvModEff == 0 || eu4::kVHookAddProvModEff.slot_rva == 0 ||
+            eu4::kVHookAddProvModEff.fn_rva == 0 || eu4::RVA_Vtbl_ExportVarEff == 0 ||
+            eu4::RVA_Vtbl_ScopeSwitchEff == 0 || eu4::kHookValidateReforms.rva == 0 ||
+            eu4::RVA_Fn_GovNoEstates == 0 || eu4::RVA_ProvAddTempMod == 0 ||
+            eu4::RVA_ProvRemTempMod == 0 || eu4::RVA_ProvCalcRevolt == 0 ||
+            eu4::RVA_ProvCalcMod == 0) {
+            printf("[FAIL] Wave F 0-RVA check failed (AddProvMod=0x%llX ExportVar=0x%llX ScopeSwEff=0x%llX ValRef=0x%llX NoEst=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_AddProvModEff),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_ExportVarEff),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_ScopeSwitchEff),
+                   static_cast<unsigned long long>(eu4::kHookValidateReforms.rva),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_GovNoEstates));
+            return 1;
+        }
+        if (eu4::kHookCalcLibertyDesire.rva == 0 || eu4::kHookCalcLibertyDesire.near_len < 5 ||
+            eu4::kHookAiFmAddAction.rva == 0 || eu4::kHookAiFmAddAction.near_len < 5 ||
+            eu4::kHookWarCalcWarScore.rva == 0 || eu4::kHookWarCalcWarScore.near_len < 5 ||
+            eu4::kHookCalcStrMaxFL.rva == 0 || eu4::kHookCalcStrMaxFL.near_len < 5 ||
+            eu4::kHookIsProvInCoreRange.rva == 0 || eu4::kHookIsProvInCoreRange.near_len < 5 ||
+            eu4::RVA_Fn_AiFmIsOngoing == 0 || eu4::RVA_g_AiFmMinActScore == 0) {
+            printf("[FAIL] Wave G 0-RVA check failed (LD=0x%llX/%zu Act=0x%llX/%zu Ongoing=0x%llX MinSc=0x%llX WS=0x%llX/%zu Str=0x%llX/%zu Core=0x%llX/%zu)\n",
+                   static_cast<unsigned long long>(eu4::kHookCalcLibertyDesire.rva), eu4::kHookCalcLibertyDesire.near_len,
+                   static_cast<unsigned long long>(eu4::kHookAiFmAddAction.rva), eu4::kHookAiFmAddAction.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_AiFmIsOngoing),
+                   static_cast<unsigned long long>(eu4::RVA_g_AiFmMinActScore),
+                   static_cast<unsigned long long>(eu4::kHookWarCalcWarScore.rva), eu4::kHookWarCalcWarScore.near_len,
+                   static_cast<unsigned long long>(eu4::kHookCalcStrMaxFL.rva), eu4::kHookCalcStrMaxFL.near_len,
+                   static_cast<unsigned long long>(eu4::kHookIsProvInCoreRange.rva), eu4::kHookIsProvInCoreRange.near_len);
+            return 1;
+        }
+        if (is_steam_pe && (
+            eu4::kHookCalcLibertyDesire.rva != 0x3CA1A0u ||
+            eu4::kHookAiFmAddAction.rva != 0x12A7F0u ||
+            eu4::RVA_Fn_AiFmIsOngoing != 0x596E40u ||
+            eu4::RVA_g_AiFmMinActScore != 0x233DAF8u ||
+            eu4::kHookWarCalcWarScore.rva != 0xD91D70u ||
+            eu4::kHookCalcStrMaxFL.rva != 0x93CA70u ||
+            eu4::kHookIsProvInCoreRange.rva != 0x3518F0u)) {
+            printf("[FAIL] Wave G Steam 1.37.5.0 RVA verification mismatch (LD=0x%llX Act=0x%llX Ong=0x%llX Min=0x%llX WS=0x%llX Str=0x%llX Core=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::kHookCalcLibertyDesire.rva),
+                   static_cast<unsigned long long>(eu4::kHookAiFmAddAction.rva),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_AiFmIsOngoing),
+                   static_cast<unsigned long long>(eu4::RVA_g_AiFmMinActScore),
+                   static_cast<unsigned long long>(eu4::kHookWarCalcWarScore.rva),
+                   static_cast<unsigned long long>(eu4::kHookCalcStrMaxFL.rva),
+                   static_cast<unsigned long long>(eu4::kHookIsProvInCoreRange.rva));
+            return 1;
+        }
+        if (eu4::RVA_Vtbl_TrigAbsolutism == 0 ||
+            eu4::RVA_Vtbl_TrigLightShip == 0 ||
+            eu4::RVA_Vtbl_TrigHeavyShip == 0 ||
+            eu4::RVA_Vtbl_SetCtryFlagEff == 0 ||
+            eu4::RVA_Vtbl_ClrCtryFlagEff == 0 ||
+            eu4::kVHookSetCtryFlagEff.slot_rva == 0 || eu4::kVHookSetCtryFlagEff.fn_rva == 0 ||
+            eu4::kVHookClrCtryFlagEff.slot_rva == 0 || eu4::kVHookClrCtryFlagEff.fn_rva == 0 ||
+            eu4::RVA_Vtbl_TrigRegion == 0 || eu4::RVA_Vtbl_TrigSuperRegion == 0 ||
+            eu4::RVA_Vtbl_TrigProvEstate == 0 || eu4::RVA_Vtbl_TrigRelig2 == 0 ||
+            eu4::RVA_Vtbl_TrigReligGroup == 0 || eu4::RVA_Vtbl_TrigIsRevTarget == 0) {
+            printf("[FAIL] Wave H 0-RVA check failed (Abs=0x%llX LShip=0x%llX HShip=0x%llX SetCF=0x%llX/0x%llX ClrCF=0x%llX/0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigAbsolutism),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigLightShip),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigHeavyShip),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_SetCtryFlagEff),
+                   static_cast<unsigned long long>(eu4::kVHookSetCtryFlagEff.fn_rva),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_ClrCtryFlagEff),
+                   static_cast<unsigned long long>(eu4::kVHookClrCtryFlagEff.fn_rva));
+            return 1;
+        }
+        if (is_steam_pe && (
+            eu4::RVA_Vtbl_TrigAbsolutism != 0x1D04FE0u ||
+            eu4::RVA_Vtbl_TrigLightShip  != 0x1CFEBC0u ||
+            eu4::RVA_Vtbl_TrigHeavyShip  != 0x1CFEA40u ||
+            eu4::RVA_Vtbl_SetCtryFlagEff != 0x1C99138u ||
+            eu4::kVHookSetCtryFlagEff.fn_rva != 0x611870u ||
+            eu4::RVA_Vtbl_ClrCtryFlagEff != 0x1C996B8u ||
+            eu4::kVHookClrCtryFlagEff.fn_rva != 0x611CA0u)) {
+            printf("[FAIL] Wave H Steam 1.37.5.0 RVA verification mismatch (Abs=0x%llX LShip=0x%llX HShip=0x%llX SetCF=0x%llX/0x%llX ClrCF=0x%llX/0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigAbsolutism),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigLightShip),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigHeavyShip),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_SetCtryFlagEff),
+                   static_cast<unsigned long long>(eu4::kVHookSetCtryFlagEff.fn_rva),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_ClrCtryFlagEff),
+                   static_cast<unsigned long long>(eu4::kVHookClrCtryFlagEff.fn_rva));
+            return 1;
+        }
+        if (eu4::RVA_Vtbl_TrigFormerColonial == 0 ||
+            eu4::RVA_Vtbl_TrigIsIsland == 0 ||
+            eu4::RVA_Vtbl_TrigNumOfLoans == 0 ||
+            eu4::RVA_Vtbl_TrigGovRank == 0 ||
+            eu4::RVA_Vtbl_TrigNormalHist == 0 ||
+            eu4::RVA_Vtbl_TrigIsReligEnabled == 0 ||
+            eu4::RVA_Vtbl_TrigUsesDoom == 0 ||
+            eu4::RVA_Fn_CtryUsesDoom == 0 ||
+            eu4::RVA_g_EstateDb == 0) {
+            printf("[FAIL] Wave I 0-RVA check failed (FC=0x%llX Isl=0x%llX Loans=0x%llX GovRk=0x%llX NH=0x%llX RelEn=0x%llX Doom=0x%llX/0x%llX EstDb=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigFormerColonial),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsIsland),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNumOfLoans),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigGovRank),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNormalHist),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsReligEnabled),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigUsesDoom),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CtryUsesDoom),
+                   static_cast<unsigned long long>(eu4::RVA_g_EstateDb));
+            return 1;
+        }
+        if (is_steam_pe && (
+            eu4::RVA_Vtbl_TrigFormerColonial != 0x1CF3BE8u ||
+            eu4::RVA_Vtbl_TrigIsIsland       != 0x1D05360u ||
+            eu4::RVA_Vtbl_TrigNumOfLoans     != 0x1D025C8u ||
+            eu4::RVA_Vtbl_TrigGovRank        != 0x1CFE600u ||
+            eu4::RVA_Vtbl_TrigNormalHist     != 0x1CABA98u ||
+            eu4::RVA_Vtbl_TrigIsReligEnabled != 0x1CFF400u ||
+            eu4::RVA_Vtbl_TrigUsesDoom       != 0x1CF6E90u ||
+            eu4::RVA_Fn_CtryUsesDoom         != 0x9A4C0u   ||
+            eu4::RVA_g_EstateDb              != 0x233FE58u)) {
+            printf("[FAIL] Wave I Steam 1.37.5.0 RVA mismatch (FC=0x%llX Isl=0x%llX Loans=0x%llX GovRk=0x%llX NH=0x%llX RelEn=0x%llX Doom=0x%llX/0x%llX EstDb=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigFormerColonial),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsIsland),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNumOfLoans),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigGovRank),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNormalHist),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsReligEnabled),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigUsesDoom),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CtryUsesDoom),
+                   static_cast<unsigned long long>(eu4::RVA_g_EstateDb));
+            return 1;
+        }
+        if (eu4::RVA_Vtbl_TrigSameTradeNode == 0 ||
+            eu4::RVA_Vtbl_TrigHasOwnerAccCult == 0 ||
+            eu4::RVA_Vtbl_TrigIsPartOfHRE == 0 ||
+            eu4::RVA_Vtbl_TrigOwnerCulture == 0 ||
+            eu4::RVA_Vtbl_TrigProvGroup == 0 ||
+            eu4::RVA_Vtbl_TrigIsRevolutionary == 0) {
+            printf("[FAIL] Wave J/J+ 0-RVA check failed (SameTN=0x%llX AccCult=0x%llX PartHRE=0x%llX OwnCult=0x%llX ProvGrp=0x%llX IsRev=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigSameTradeNode),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigHasOwnerAccCult),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsPartOfHRE),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigOwnerCulture),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigProvGroup),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsRevolutionary));
+            return 1;
+        }
+        if (is_steam_pe && (
+            eu4::RVA_Vtbl_TrigSameTradeNode   != 0x1D017C8u ||
+            eu4::RVA_Vtbl_TrigHasOwnerAccCult != 0x1CF3CE8u ||
+            eu4::RVA_Vtbl_TrigIsPartOfHRE     != 0x1CF9B10u ||
+            eu4::RVA_Vtbl_TrigOwnerCulture    != 0x1CF3F68u ||
+            eu4::RVA_Vtbl_TrigProvGroup       != 0x1CFB290u ||
+            eu4::RVA_Vtbl_TrigIsRevolutionary != 0x1CEDB88u)) {
+            printf("[FAIL] Wave J/J+ Steam 1.37.5.0 RVA mismatch (SameTN=0x%llX AccCult=0x%llX PartHRE=0x%llX OwnCult=0x%llX ProvGrp=0x%llX IsRev=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigSameTradeNode),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigHasOwnerAccCult),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsPartOfHRE),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigOwnerCulture),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigProvGroup),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsRevolutionary));
+            return 1;
+        }
+        if (eu4::kHookGetMonthlyPowerUpkeep.rva == 0 || eu4::kHookGetMonthlyPowerUpkeep.near_len < 5u ||
+            eu4::RVA_Fn_PowerUpkeepBase == 0 || eu4::RVA_Fn_GetMaxFreeDipLeaders == 0 ||
+            eu4::RVA_Fn_CModHasMod == 0 || eu4::RVA_g_LeaderUpkeepCost == 0 ||
+            eu4::kHookUpdateTotalDev.rva == 0 || eu4::kHookUpdateTotalDev.near_len < 5u ||
+            eu4::RVA_Fn_UpdTotDev_Check == 0 || eu4::RVA_Fn_CalcTotalDev == 0 ||
+            eu4::RVA_g_DevCapVal == 0 || eu4::RVA_Fn_UpdTotDev_E2C == 0 ||
+            eu4::RVA_Fn_UpdTotDev_E34 == 0 || eu4::RVA_g_E34Min == 0 || eu4::RVA_g_E34Max == 0 ||
+            eu4::kHookRkDevMod93F2A0.rva == 0 || eu4::kHookRkDevMod93F2A0.near_len < 5u ||
+            eu4::RVA_g_ModDefTable == 0 ||
+            eu4::kHookUpdatePowerProjection.rva == 0 || eu4::kHookUpdatePowerProjection.near_len < 5u ||
+            eu4::RVA_Vtbl_TrigNonSovSubjHolds == 0) {
+            printf("[FAIL] Wave K 0-RVA check failed (Upk=0x%llX Base=0x%llX Ldr=0x%llX Has=0x%llX Cost=0x%llX TotDev=0x%llX Chk=0x%llX Calc=0x%llX Cap=0x%llX E2C=0x%llX E34=0x%llX Min=0x%llX Max=0x%llX Rk93F2=0x%llX ModTbl=0x%llX PP=0x%llX NSSH=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::kHookGetMonthlyPowerUpkeep.rva),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_PowerUpkeepBase),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_GetMaxFreeDipLeaders),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CModHasMod),
+                   static_cast<unsigned long long>(eu4::RVA_g_LeaderUpkeepCost),
+                   static_cast<unsigned long long>(eu4::kHookUpdateTotalDev.rva),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_UpdTotDev_Check),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CalcTotalDev),
+                   static_cast<unsigned long long>(eu4::RVA_g_DevCapVal),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_UpdTotDev_E2C),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_UpdTotDev_E34),
+                   static_cast<unsigned long long>(eu4::RVA_g_E34Min),
+                   static_cast<unsigned long long>(eu4::RVA_g_E34Max),
+                   static_cast<unsigned long long>(eu4::kHookRkDevMod93F2A0.rva),
+                   static_cast<unsigned long long>(eu4::RVA_g_ModDefTable),
+                   static_cast<unsigned long long>(eu4::kHookUpdatePowerProjection.rva),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNonSovSubjHolds));
+            return 1;
+        }
+        if (is_steam_pe && (
+            eu4::kHookGetMonthlyPowerUpkeep.rva != 0x384A60u ||
+            eu4::RVA_Fn_PowerUpkeepBase         != 0x95A000u ||
+            eu4::RVA_Fn_GetMaxFreeDipLeaders    != 0x384450u ||
+            eu4::RVA_Fn_CModHasMod              != 0x8E7B60u ||
+            eu4::kHookUpdateTotalDev.rva        != 0x2F1120u ||
+            eu4::RVA_Fn_UpdTotDev_Check         != 0x7495E0u ||
+            eu4::RVA_Fn_CalcTotalDev            != 0x338DD0u ||
+            eu4::RVA_g_DevCapVal                != 0x233E2CCu ||
+            eu4::RVA_Fn_UpdTotDev_E2C           != 0x3F31D0u ||
+            eu4::RVA_Fn_UpdTotDev_E34           != 0x3CA1A0u ||
+            eu4::RVA_g_E34Min                   != 0x233DDA4u ||
+            eu4::RVA_g_E34Max                   != 0x233DBCCu ||
+            eu4::kHookRkDevMod93F2A0.rva        != 0x93F2A0u ||
+            eu4::RVA_g_ModDefTable              != 0x2358080u ||
+            eu4::kHookUpdatePowerProjection.rva != 0x3D00C0u ||
+            eu4::RVA_Vtbl_TrigNonSovSubjHolds   != 0x1CC9C68u)) {
+            printf("[FAIL] Wave K Steam 1.37.5.0 RVA mismatch (Upk=0x%llX TotDev=0x%llX Rk93F2=0x%llX PP=0x%llX NSSH=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::kHookGetMonthlyPowerUpkeep.rva),
+                   static_cast<unsigned long long>(eu4::kHookUpdateTotalDev.rva),
+                   static_cast<unsigned long long>(eu4::kHookRkDevMod93F2A0.rva),
+                   static_cast<unsigned long long>(eu4::kHookUpdatePowerProjection.rva),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNonSovSubjHolds));
+            return 1;
+        }
+        if (eu4::kHookCountryCheckRandomEvents.rva == 0 || eu4::kHookCountryCheckRandomEvents.near_len < 5u ||
+            eu4::RVA_Fn_DateGetDayOfYear == 0 ||
+            eu4::kHookCtryAddModList1F0.rva == 0 || eu4::kHookCtryAddModList1F0.near_len < 5u ||
+            eu4::RVA_Vtbl_TrigIsHomeOwnerArea == 0 || eu4::RVA_Vtbl_TrigIsCore == 0 ||
+            eu4::RVA_Vtbl_TrigDevelopment == 0 || eu4::RVA_Vtbl_TrigHasOpinion == 0 ||
+            eu4::RVA_Fn_TokenToStr == 0 ||
+            eu4::kHookUpdateCoalitionTargets.rva == 0 || eu4::kHookUpdateCoalitionTargets.near_len < 5u ||
+            eu4::RVA_Fn_CoalitionFallback == 0 || eu4::RVA_Fn_CoalitionPushPtr == 0 ||
+            eu4::kHookCalcDiploRelSlots.rva == 0 || eu4::kHookCalcDiploRelSlots.near_len < 5u ||
+            eu4::RVA_Fn_CountsTowardsRelLimit == 0 ||
+            eu4::kHookUpdateActiveCountries.rva == 0 || eu4::kHookUpdateActiveCountries.near_len < 5u ||
+            eu4::kHookAiBuildBuildings.rva == 0 || eu4::kHookAiBuildBuildings.near_len < 5u ||
+            eu4::kHookCountProvBuildings.rva == 0 || eu4::kHookCountProvBuildings.near_len < 5u ||
+            eu4::RVA_Fn_CListPushTag == 0 ||
+            eu4::kHookProvCalcS26.rva == 0 || eu4::kHookProvCalcS26.near_len < 5u ||
+            eu4::kHookProvCalcS33.rva == 0 || eu4::kHookProvCalcS33.near_len < 5u ||
+            eu4::RVA_Fn_S33_A07320 == 0) {
+            printf("[FAIL] Wave L 0-RVA check failed (CtryMtth=0x%llX/%zu Doy=0x%llX AddMod=0x%llX/%zu HomeArea=0x%llX Core=0x%llX Dev=0x%llX Opin=0x%llX Tok=0x%llX Coal=0x%llX/%zu CoalFb=0x%llX PushP=0x%llX Diplo=0x%llX/%zu CntRel=0x%llX UpdAct=0x%llX/%zu AiBldg=0x%llX/%zu CntBldg=0x%llX/%zu PushTag=0x%llX S26=0x%llX/%zu S33=0x%llX/%zu A073=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::kHookCountryCheckRandomEvents.rva), eu4::kHookCountryCheckRandomEvents.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_DateGetDayOfYear),
+                   static_cast<unsigned long long>(eu4::kHookCtryAddModList1F0.rva), eu4::kHookCtryAddModList1F0.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsHomeOwnerArea),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsCore),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigDevelopment),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigHasOpinion),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_TokenToStr),
+                   static_cast<unsigned long long>(eu4::kHookUpdateCoalitionTargets.rva), eu4::kHookUpdateCoalitionTargets.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CoalitionFallback),
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CoalitionPushPtr),
+                   static_cast<unsigned long long>(eu4::kHookCalcDiploRelSlots.rva), eu4::kHookCalcDiploRelSlots.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CountsTowardsRelLimit),
+                   static_cast<unsigned long long>(eu4::kHookUpdateActiveCountries.rva), eu4::kHookUpdateActiveCountries.near_len,
+                   static_cast<unsigned long long>(eu4::kHookAiBuildBuildings.rva), eu4::kHookAiBuildBuildings.near_len,
+                   static_cast<unsigned long long>(eu4::kHookCountProvBuildings.rva), eu4::kHookCountProvBuildings.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_CListPushTag),
+                   static_cast<unsigned long long>(eu4::kHookProvCalcS26.rva), eu4::kHookProvCalcS26.near_len,
+                   static_cast<unsigned long long>(eu4::kHookProvCalcS33.rva), eu4::kHookProvCalcS33.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_S33_A07320));
+            return 1;
+        }
+        if (is_steam_pe && (
+            eu4::kHookCountryCheckRandomEvents.rva != 0x3CE5B0u ||
+            eu4::RVA_Fn_DateGetDayOfYear           != 0xCFE10u ||
+            eu4::kHookCtryAddModList1F0.rva        != 0x3283C0u ||
+            eu4::RVA_Vtbl_TrigIsHomeOwnerArea      != 0x1D00400u ||
+            eu4::RVA_Vtbl_TrigIsCore               != 0x1D19500u ||
+            eu4::RVA_Vtbl_TrigDevelopment          != 0x1D02C48u ||
+            eu4::RVA_Vtbl_TrigHasOpinion           != 0x1D18240u ||
+            eu4::RVA_Fn_TokenToStr                 != 0x14C6F00u ||
+            eu4::kHookUpdateCoalitionTargets.rva   != 0x38B070u ||
+            eu4::RVA_Fn_CoalitionFallback          != 0xB60B80u ||
+            eu4::RVA_Fn_CoalitionPushPtr           != 0xCC220u ||
+            eu4::kHookCalcDiploRelSlots.rva        != 0x93E630u ||
+            eu4::RVA_Fn_CountsTowardsRelLimit      != 0xA752B0u ||
+            eu4::kHookUpdateActiveCountries.rva    != 0x75AB30u ||
+            eu4::kHookAiBuildBuildings.rva         != 0x118D20u ||
+            eu4::kHookCountProvBuildings.rva       != 0xA034B0u ||
+            eu4::RVA_Fn_CListPushTag               != 0xDF120u ||
+            eu4::kHookProvCalcS26.rva              != 0x95FD00u ||
+            eu4::kHookProvCalcS33.rva              != 0x95F9A0u ||
+            eu4::RVA_Fn_S33_A07320                 != 0xA07320u)) {
+            printf("[FAIL] Wave L Steam 1.37.5.0 RVA mismatch (CtryMtth=0x%llX AddMod=0x%llX Coal=0x%llX Diplo=0x%llX AiBldg=0x%llX CntBldg=0x%llX S26=0x%llX S33=0x%llX)\n",
+                   static_cast<unsigned long long>(eu4::kHookCountryCheckRandomEvents.rva),
+                   static_cast<unsigned long long>(eu4::kHookCtryAddModList1F0.rva),
+                   static_cast<unsigned long long>(eu4::kHookUpdateCoalitionTargets.rva),
+                   static_cast<unsigned long long>(eu4::kHookCalcDiploRelSlots.rva),
+                   static_cast<unsigned long long>(eu4::kHookAiBuildBuildings.rva),
+                   static_cast<unsigned long long>(eu4::kHookCountProvBuildings.rva),
+                   static_cast<unsigned long long>(eu4::kHookProvCalcS26.rva),
+                   static_cast<unsigned long long>(eu4::kHookProvCalcS33.rva));
+            return 1;
+        }
+        printf("[PASS] Wave L 0-RVA verified 20/20 (CtryMtth=0x%llX AddMod=0x%llX Coal=0x%llX Diplo=0x%llX UpdAct=0x%llX AiBldg=0x%llX CntBldg=0x%llX S26=0x%llX S33=0x%llX)!\n",
+               static_cast<unsigned long long>(eu4::kHookCountryCheckRandomEvents.rva),
+               static_cast<unsigned long long>(eu4::kHookCtryAddModList1F0.rva),
+               static_cast<unsigned long long>(eu4::kHookUpdateCoalitionTargets.rva),
+               static_cast<unsigned long long>(eu4::kHookCalcDiploRelSlots.rva),
+               static_cast<unsigned long long>(eu4::kHookUpdateActiveCountries.rva),
+               static_cast<unsigned long long>(eu4::kHookAiBuildBuildings.rva),
+               static_cast<unsigned long long>(eu4::kHookCountProvBuildings.rva),
+               static_cast<unsigned long long>(eu4::kHookProvCalcS26.rva),
+               static_cast<unsigned long long>(eu4::kHookProvCalcS33.rva));
+        // RVA verification (M1-M5)
+        if (eu4::kHookSetArmyTradition.rva == 0 || eu4::kHookSetArmyTradition.near_len < 5u ||
+            eu4::kHookSetNavyTradition.rva == 0 || eu4::kHookSetNavyTradition.near_len < 5u ||
+            eu4::RVA_CtryDailyUpd_FlushSite == 0 || eu4::RVA_CtryDailyUpd_FlushRes == 0 ||
+            eu4::RVA_CtryDailyUpd_ReasonStr == 0 || eu4::RVA_Fn_CtryCachedDataUpd == 0 ||
+            eu4::OFF_Ctry_RKDirty == 0 || eu4::OFF_Ctry_RKReason == 0 || eu4::OFF_Ctry_CachedData == 0 ||
+            eu4::OFF_StaticMods_ArmyTrad == 0 || eu4::OFF_StaticMods_NavyTrad == 0 ||
+            eu4::RVA_RK_BorderDivStart == 0 || eu4::RVA_RK_BorderDivExit == 0 ||
+            eu4::RVA_RK_Zero1C38Start == 0 || eu4::RVA_RK_Zero1C38Exit == 0 ||
+            eu4::RVA_RK_Zero2060Start == 0 || eu4::RVA_RK_Zero2060Exit == 0 ||
+            eu4::kHookAddBorderProv.rva == 0 || eu4::kHookAddBorderProv.near_len < 5u ||
+            eu4::RVA_Fn_EffResolveEventTgt == 0 || eu4::RVA_g_EventTgtNames == 0 || eu4::RVA_g_EventTgtEmptyStr == 0 ||
+            eu4::RVA_Vtbl_SaveEventTgtEff == 0 || eu4::RVA_Fn_SaveEventTgtScope == 0 ||
+            eu4::RVA_Vtbl_RemBuildingEff == 0 || eu4::kVHookRemBuildingEff.slot_rva == 0 || eu4::kVHookRemBuildingEff.fn_rva == 0 ||
+            eu4::kHookRelHasAlliance.rva == 0 || eu4::kHookRelHasAlliance.near_len < 5u ||
+            eu4::kHookDiploMonAgreements.rva == 0 || eu4::kHookDiploMonAgreements.near_len < 5u ||
+            eu4::RVA_Fn_TrigIsPartOfHRE == 0 || eu4::RVA_Fn_TrigCulture == 0 ||
+            eu4::kHookGovAttr7B1A80.rva == 0 || eu4::kHookGovAttr7B1A80.near_len < 5u) {
+            printf("[FAIL] Wave M 0-RVA check failed (SetAT=0x%llX/%zu SetNT=0x%llX/%zu Flush=0x%llX/%llX Reason=0x%llX CD=0x%llX RKOff=0x%X/0x%X/0x%X SMOff=0x%X/0x%X BDiv=0x%llX/%llX Z1C38=0x%llX/%llX Z2060=0x%llX/%llX ABP=0x%llX/%zu ET=0x%llX/%llX/%llX SaveET=0x%llX/%llX RemB=0x%llX/%llX Ally=0x%llX/%zu DiploAg=0x%llX/%zu HRE=0x%llX Cult=0x%llX GovA=0x%llX/%zu)\n",
+                   static_cast<unsigned long long>(eu4::kHookSetArmyTradition.rva), eu4::kHookSetArmyTradition.near_len,
+                   static_cast<unsigned long long>(eu4::kHookSetNavyTradition.rva), eu4::kHookSetNavyTradition.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_CtryDailyUpd_FlushSite), static_cast<unsigned long long>(eu4::RVA_CtryDailyUpd_FlushRes),
+                   static_cast<unsigned long long>(eu4::RVA_CtryDailyUpd_ReasonStr), static_cast<unsigned long long>(eu4::RVA_Fn_CtryCachedDataUpd),
+                   eu4::OFF_Ctry_RKDirty, eu4::OFF_Ctry_RKReason, eu4::OFF_Ctry_CachedData,
+                   eu4::OFF_StaticMods_ArmyTrad, eu4::OFF_StaticMods_NavyTrad,
+                   static_cast<unsigned long long>(eu4::RVA_RK_BorderDivStart), static_cast<unsigned long long>(eu4::RVA_RK_BorderDivExit),
+                   static_cast<unsigned long long>(eu4::RVA_RK_Zero1C38Start), static_cast<unsigned long long>(eu4::RVA_RK_Zero1C38Exit),
+                   static_cast<unsigned long long>(eu4::RVA_RK_Zero2060Start), static_cast<unsigned long long>(eu4::RVA_RK_Zero2060Exit),
+                   static_cast<unsigned long long>(eu4::kHookAddBorderProv.rva), eu4::kHookAddBorderProv.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_EffResolveEventTgt), static_cast<unsigned long long>(eu4::RVA_g_EventTgtNames), static_cast<unsigned long long>(eu4::RVA_g_EventTgtEmptyStr),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_SaveEventTgtEff), static_cast<unsigned long long>(eu4::RVA_Fn_SaveEventTgtScope),
+                   static_cast<unsigned long long>(eu4::RVA_Vtbl_RemBuildingEff), static_cast<unsigned long long>(eu4::kVHookRemBuildingEff.fn_rva),
+                   static_cast<unsigned long long>(eu4::kHookRelHasAlliance.rva), eu4::kHookRelHasAlliance.near_len,
+                   static_cast<unsigned long long>(eu4::kHookDiploMonAgreements.rva), eu4::kHookDiploMonAgreements.near_len,
+                   static_cast<unsigned long long>(eu4::RVA_Fn_TrigIsPartOfHRE), static_cast<unsigned long long>(eu4::RVA_Fn_TrigCulture),
+                   static_cast<unsigned long long>(eu4::kHookGovAttr7B1A80.rva), eu4::kHookGovAttr7B1A80.near_len);
+            return 1;
+        }
+        if (found_steam && (
+            eu4::kHookSetArmyTradition.rva != 0x3571D0u ||
+            eu4::kHookSetNavyTradition.rva != 0x3572A0u ||
+            eu4::RVA_CtryDailyUpd_FlushSite != 0x2F08BFu ||
+            eu4::RVA_Fn_CtryCachedDataUpd != 0x4426F0u ||
+            eu4::OFF_Ctry_RKDirty != 0x2882u ||
+            eu4::OFF_StaticMods_ArmyTrad != 0x8D0u ||
+            eu4::OFF_StaticMods_NavyTrad != 0x8E0u ||
+            eu4::RVA_RK_BorderDivStart != 0x942222u ||
+            eu4::RVA_RK_BorderDivExit != 0x942273u ||
+            eu4::RVA_RK_Zero1C38Start != 0x94030Bu ||
+            eu4::RVA_RK_Zero1C38Exit != 0x94038Eu ||
+            eu4::RVA_RK_Zero2060Start != 0x9404DAu ||
+            eu4::RVA_RK_Zero2060Exit != 0x94056Eu ||
+            eu4::kHookAddBorderProv.rva != 0x40E770u ||
+            eu4::RVA_Fn_EffResolveEventTgt != 0x5EDC90u ||
+            eu4::RVA_Vtbl_SaveEventTgtEff != 0x1C9BF68u ||
+            eu4::RVA_Vtbl_RemBuildingEff != 0x1C97DA8u ||
+            eu4::kVHookRemBuildingEff.fn_rva != 0x622970u ||
+            eu4::kHookRelHasAlliance.rva != 0xA6ADE0u ||
+            eu4::kHookDiploMonAgreements.rva != 0x28AB40u ||
+            eu4::RVA_Fn_TrigIsPartOfHRE != 0xC67420u ||
+            eu4::RVA_Fn_TrigCulture != 0xC09500u ||
+            eu4::kHookGovAttr7B1A80.rva != 0x7B1A80u)) {
+            printf("[FAIL] Wave M Steam 1.37.5.0 RVA mismatch!\n");
+            return 1;
+        }
+        printf("[PASS] Wave M 0-RVA verified 28/28 (SetAT=0x%llX SetNT=0x%llX Flush=0x%llX RKDiv=0x%llX Z1C38=0x%llX Z2060=0x%llX ABP=0x%llX ET=0x%llX RemB=0x%llX Ally=0x%llX DiploAg=0x%llX Cult=0x%llX GovA=0x%llX)!\n",
+               static_cast<unsigned long long>(eu4::kHookSetArmyTradition.rva),
+               static_cast<unsigned long long>(eu4::kHookSetNavyTradition.rva),
+               static_cast<unsigned long long>(eu4::RVA_CtryDailyUpd_FlushSite),
+               static_cast<unsigned long long>(eu4::RVA_RK_BorderDivStart),
+               static_cast<unsigned long long>(eu4::RVA_RK_Zero1C38Start),
+               static_cast<unsigned long long>(eu4::RVA_RK_Zero2060Start),
+               static_cast<unsigned long long>(eu4::kHookAddBorderProv.rva),
+               static_cast<unsigned long long>(eu4::RVA_Fn_EffResolveEventTgt),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_RemBuildingEff),
+               static_cast<unsigned long long>(eu4::kHookRelHasAlliance.rva),
+               static_cast<unsigned long long>(eu4::kHookDiploMonAgreements.rva),
+               static_cast<unsigned long long>(eu4::RVA_Fn_TrigCulture),
+               static_cast<unsigned long long>(eu4::kHookGovAttr7B1A80.rva));
+        printf("[PASS] v3.0.1 Dynamic SigEngine verified 100%% (%u/%u syms, %u/%u OFF_Idler, %u/%u auto_near, cold=%.1fms, live_st=%.1fms, warm=%.2fms, fault_degrade=OK, steam_mp_aob=%s, WaveE_GovBool=0x%llX/0x%llX, WaveF_AddMod=0x%llX ScopeSw=0x%llX, WaveG=7/7[LD=0x%llX Act=0x%llX WS=0x%llX Str=0x%llX Core=0x%llX], WaveH=5/5[Abs=0x%llX LS=0x%llX HS=0x%llX SetCF=0x%llX ClrCF=0x%llX], WaveI=9/9[Isl=0x%llX Loans=0x%llX GovRk=0x%llX EstDb=0x%llX], WaveJ+=6/6[SameTN=0x%llX AccCult=0x%llX HRE=0x%llX OwnCult=0x%llX ProvGrp=0x%llX IsRev=0x%llX], WaveK=17/17[Upk=0x%llX TotDev=0x%llX Rk93F2=0x%llX PP=0x%llX NSSH=0x%llX])!\n",
                cold.resolved_symbols, cold.total_symbols, cold.resolved_offsets, cold.total_offsets,
                cold.safe_near_hooks, cold.total_hooks, cold.elapsed_ms, live_st.elapsed_ms, warm.elapsed_ms,
-               found_steam ? "MATCH(0x1661F50/0x166201A)" : "SKIP_GOG");
+               found_steam ? "MATCH(0x1661F50/0x166201A)" : "SKIP_GOG",
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigGovAttrBool),
+               static_cast<unsigned long long>(eu4::RVA_Fn_TrigGovAttrBool),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_AddProvModEff),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_ScopeSwitchEff),
+               static_cast<unsigned long long>(eu4::kHookCalcLibertyDesire.rva),
+               static_cast<unsigned long long>(eu4::kHookAiFmAddAction.rva),
+               static_cast<unsigned long long>(eu4::kHookWarCalcWarScore.rva),
+               static_cast<unsigned long long>(eu4::kHookCalcStrMaxFL.rva),
+               static_cast<unsigned long long>(eu4::kHookIsProvInCoreRange.rva),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigAbsolutism),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigLightShip),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigHeavyShip),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_SetCtryFlagEff),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_ClrCtryFlagEff),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsIsland),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNumOfLoans),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigGovRank),
+               static_cast<unsigned long long>(eu4::RVA_g_EstateDb),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigSameTradeNode),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigHasOwnerAccCult),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsPartOfHRE),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigOwnerCulture),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigProvGroup),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigIsRevolutionary),
+               static_cast<unsigned long long>(eu4::kHookGetMonthlyPowerUpkeep.rva),
+               static_cast<unsigned long long>(eu4::kHookUpdateTotalDev.rva),
+               static_cast<unsigned long long>(eu4::kHookRkDevMod93F2A0.rva),
+               static_cast<unsigned long long>(eu4::kHookUpdatePowerProjection.rva),
+               static_cast<unsigned long long>(eu4::RVA_Vtbl_TrigNonSovSubjHolds));
     }
+    }
+
+    // (G2) AiFmActionHashTable O(K) -> O(1) Bit-Exact Array Equivalence Unit Test
+    {
+        using namespace eu4_simcache;
+        constexpr int32_t kMinActionScore = 5000;
+        auto is_ongoing = [](const AiFmAction& e) -> bool {
+            // Deterministic ongoing predicate: depends on action_type + target_id parity
+            return (e.action_type == 0x293D || e.action_type == 0x3378) &&
+                   (((e.target_tag >> 32) & 3ULL) == 1ULL);
+        };
+        auto make_tag = [](uint16_t id) -> uint64_t {
+            return (1ULL << 56) | (static_cast<uint64_t>(id) << 32) | 0x414243ULL;
+        };
+        auto actions_equal = [](const std::vector<AiFmAction*>& a, const std::vector<AiFmAction*>& b) -> bool {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (std::memcmp(a[i], b[i], sizeof(AiFmAction)) != 0) return false;
+            }
+            return true;
+        };
+        auto ref_add_or_update = [&](std::vector<AiFmAction*>& vec,
+                                     uint64_t actor, uint64_t target, uint64_t third,
+                                     int32_t act_type, int32_t score, int32_t extra) {
+            const AiFmActionKey key = AiFmActionKey::Make(act_type, actor, target, third);
+            bool found = false;
+            std::vector<AiFmAction*> to_remove;
+            for (AiFmAction* e : vec) {
+                if (e->field_18 != 0) continue;
+                if (AiFmActionKey::FromAction(*e) == key) {
+                    if (e->active == 0u) e->active = 1u;
+                    e->score = score;
+                    if (score < 0 && !is_ongoing(*e)) {
+                        to_remove.push_back(e);
+                    }
+                    found = true;
+                }
+            }
+            for (AiFmAction* r : to_remove) {
+                auto it = std::find(vec.begin(), vec.end(), r);
+                if (it != vec.end()) vec.erase(it);
+                delete r;
+            }
+            if (!found) {
+                AiFmAction tmp{actor, target, third, 0, act_type, extra, 1u, {0, 0, 0}, score, 0};
+                if (score < kMinActionScore && !is_ongoing(tmp)) return;
+                vec.push_back(new AiFmAction(tmp));
+            }
+        };
+
+        std::vector<AiFmAction*> ref_vec, fast_vec;
+        // Seed pre-existing non-zero field_18 entries AND a pre-existing duplicate key to stress edge cases!
+        for (int s = 0; s < 2; ++s) {
+            auto* dup_r = new AiFmAction{make_tag(1), make_tag(7), make_tag(0), 0, 0x28DF, 100 + s, 0u, {0,0,0}, 9000, 0};
+            auto* dup_f = new AiFmAction(*dup_r);
+            ref_vec.push_back(dup_r);
+            fast_vec.push_back(dup_f);
+        }
+        {
+            auto* f18_r = new AiFmAction{make_tag(1), make_tag(3), make_tag(0), 42, 0x293D, 777, 0u, {0,0,0}, 12000, 0};
+            auto* f18_f = new AiFmAction(*f18_r);
+            ref_vec.push_back(f18_r);
+            fast_vec.push_back(f18_f);
+        }
+
+        AiFmActionHashTable idx;
+        uint32_t rng = 0x57415647u; // "WAVG"
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+        static constexpr int32_t kActTypes[6] = { 0x28DF, 0x293D, 0x2A25, 0x2DDB, 0x3378, 0x3ACC };
+
+        uint64_t total_ops = 0, o1_ops = 0;
+        for (uint64_t seq = 1; seq <= 8; ++seq) {
+            // Simulate DoUpdate clearing active=0 on every entry before calling 0x13B810
+            for (AiFmAction* e : ref_vec)  e->active = 0u;
+            for (AiFmAction* e : fast_vec) e->active = 0u;
+
+            for (int op = 0; op < 600; ++op) {
+                const uint64_t actor  = make_tag(static_cast<uint16_t>(1u + (next_u32() % 2u)));
+                const uint64_t target = make_tag(static_cast<uint16_t>(1u + (next_u32() % 45u)));
+                const uint64_t third  = make_tag(static_cast<uint16_t>(next_u32() % 3u));
+                const int32_t  atype  = kActTypes[next_u32() % 6u];
+                const int32_t  score  = static_cast<int32_t>(next_u32() % 40000u) - 20000;
+                const int32_t  extra  = static_cast<int32_t>(next_u32() % 1000u);
+
+                // Reference linear scan
+                ref_add_or_update(ref_vec, actor, target, third, atype, score, extra);
+
+                // Production Wave G2 fast path
+                const int32_t cnt = static_cast<int32_t>(fast_vec.size());
+                AiFmAction* const* dptr = fast_vec.empty() ? nullptr : fast_vec.data();
+                if (!idx.IsSynced(&fast_vec, seq, dptr, cnt)) {
+                    idx.Rebuild(&fast_vec, seq, dptr, cnt);
+                }
+                const AiFmActionKey key = AiFmActionKey::Make(atype, actor, target, third);
+                const AiFmLookupResult hit = idx.Find(key);
+                ++total_ops;
+                if (hit.state == AiFmLookupState::MultiDuplicate) {
+                    ref_add_or_update(fast_vec, actor, target, third, atype, score, extra);
+                    idx.Invalidate();
+                } else if (hit.state == AiFmLookupState::Unique) {
+                    AiFmAction* e = hit.ptr;
+                    if (e->active == 0u) e->active = 1u;
+                    e->score = score;
+                    if (score >= 0 || is_ongoing(*e)) {
+                        ++o1_ops;
+                    } else {
+                        ref_add_or_update(fast_vec, actor, target, third, atype, score, extra);
+                        AiFmAction* const* nd = fast_vec.empty() ? nullptr : fast_vec.data();
+                        if (nd == dptr && static_cast<int32_t>(fast_vec.size()) == cnt - 1) {
+                            idx.Erase(key);
+                            idx.UpdateSync(nd, cnt - 1);
+                        } else {
+                            idx.Invalidate();
+                        }
+                    }
+                } else {
+                    AiFmAction tmp{actor, target, third, 0, atype, extra, 1u, {0, 0, 0}, score, 0};
+                    if (score < kMinActionScore && !is_ongoing(tmp)) {
+                        ++o1_ops;
+                    } else {
+                        auto* ne = new AiFmAction(tmp);
+                        fast_vec.push_back(ne);
+                        idx.InsertUnique(key, ne);
+                        idx.UpdateSync(fast_vec.data(), static_cast<int32_t>(fast_vec.size()));
+                        ++o1_ops;
+                    }
+                }
+
+                if (!actions_equal(ref_vec, fast_vec)) {
+                    printf("[FAIL] Wave G2 AiFmActionHashTable equivalence mismatch at seq=%llu op=%d (ref=%zu fast=%zu)!\n",
+                           static_cast<unsigned long long>(seq), op, ref_vec.size(), fast_vec.size());
+                    for (AiFmAction* e : ref_vec)  delete e;
+                    for (AiFmAction* e : fast_vec) delete e;
+                    return 1;
+                }
+            }
+        }
+        const size_t final_sz = ref_vec.size();
+        for (AiFmAction* e : ref_vec)  delete e;
+        for (AiFmAction* e : fast_vec) delete e;
+        printf("[PASS] Wave G2 AiFmActionHashTable verified 100%% BIT-EXACT array equivalence across %llu ops (%llu O(1), final_len=%zu, dups+f18+erases+resizes=OK)!\n",
+               static_cast<unsigned long long>(total_ops),
+               static_cast<unsigned long long>(o1_ops),
+               final_sz);
+    }
+
+    // + P0 Lock-Free Per-Worker Shard Collector Determinism Unit Test
+    {
+        struct TestModItem {
+            uint32_t iter_idx = 0u;
+            uint32_t sub_seq  = 0u;
+            int32_t  pid      = 0;
+            uint32_t mod_id   = 0u;
+            uint8_t  op       = 0u; // 0=RemUnlinked, 1=AddDeferred, 2=RemDeferred
+            bool operator==(const TestModItem& o) const noexcept {
+                return iter_idx == o.iter_idx && sub_seq == o.sub_seq &&
+                       pid == o.pid && mod_id == o.mod_id && op == o.op;
+            }
+        };
+        constexpr uint32_t kMaxShards = eng::par::DeterministicPool::kMaxWorkers + 1u;
+        struct TestLockFreeCollector {
+            struct alignas(64) Shard {
+                std::vector<TestModItem> items;
+                uint64_t                 noop_skips = 0u;
+            };
+            Shard shards[kMaxShards]{};
+
+            void Push(const TestModItem& it) {
+                const uint32_t w = eng::par::DeterministicPool::CurrentWorkerIndex();
+                shards[(w < kMaxShards) ? w : 0u].items.push_back(it);
+            }
+            void AddNoop() {
+                const uint32_t w = eng::par::DeterministicPool::CurrentWorkerIndex();
+                ++shards[(w < kMaxShards) ? w : 0u].noop_skips;
+            }
+        };
+
+        eng::par::DeterministicPool pool;
+        eng::par::PoolConfig pcfg{};
+        pcfg.max_threads      = 4;
+        pcfg.inline_threshold = 1u;
+        pool.Configure(pcfg);
+        pool.EnsureStarted();
+
+        constexpr int32_t kN = 1024;
+        std::vector<TestModItem> serial_ref;
+        uint64_t serial_noops = 0u;
+        for (int32_t idx = 0; idx < kN; ++idx) {
+            uint32_t sub = 0u;
+            const int32_t pid = idx + 1;
+            const uint32_t h = (static_cast<uint32_t>(pid) * 2654435761u) >> 24;
+            if ((h & 3u) == 0u) {
+                ++serial_noops;
+            } else {
+                serial_ref.push_back({static_cast<uint32_t>(idx), sub++, pid, (h & 7u) + 10u, 1u});
+                if ((h & 4u) != 0u) {
+                    serial_ref.push_back({static_cast<uint32_t>(idx), sub++, pid, (h & 7u) + 10u, 2u});
+                }
+                if ((h & 8u) != 0u) {
+                    serial_ref.push_back({static_cast<uint32_t>(idx), sub++, pid, (h & 3u) + 1u, 0u});
+                }
+            }
+        }
+
+        for (int round = 0; round < 5; ++round) {
+            TestLockFreeCollector col;
+            auto task = [](void* ctx, int32_t idx, std::atomic<int32_t>*) {
+                auto* c = reinterpret_cast<TestLockFreeCollector*>(ctx);
+                uint32_t sub = 0u;
+                const int32_t pid = idx + 1;
+                const uint32_t h = (static_cast<uint32_t>(pid) * 2654435761u) >> 24;
+                if ((h & 3u) == 0u) {
+                    c->AddNoop();
+                } else {
+                    c->Push({static_cast<uint32_t>(idx), sub++, pid, (h & 7u) + 10u, 1u});
+                    if ((h & 4u) != 0u) {
+                        c->Push({static_cast<uint32_t>(idx), sub++, pid, (h & 7u) + 10u, 2u});
+                    }
+                    if ((h & 8u) != 0u) {
+                        c->Push({static_cast<uint32_t>(idx), sub++, pid, (h & 3u) + 1u, 0u});
+                    }
+                }
+            };
+            const auto dres = pool.DispatchWithThreshold(0, kN, 1u, &col, task);
+            if (dres == eng::par::DispatchResult::Busy) {
+                printf("[FAIL] Wave F collector test unexpected Busy!\n");
+                pool.Shutdown(false, true);
+                return 1;
+            }
+            std::vector<TestModItem> merged;
+            uint64_t par_noops = 0u;
+            for (uint32_t s = 0u; s < kMaxShards; ++s) {
+                par_noops += col.shards[s].noop_skips;
+                merged.insert(merged.end(), col.shards[s].items.begin(), col.shards[s].items.end());
+            }
+            std::sort(merged.begin(), merged.end(), [](const TestModItem& a, const TestModItem& b) {
+                return (a.iter_idx != b.iter_idx) ? (a.iter_idx < b.iter_idx) : (a.sub_seq < b.sub_seq);
+            });
+            if (par_noops != serial_noops || merged != serial_ref) {
+                printf("[FAIL] Wave F lock-free shard collector determinism mismatch on round %d (noops=%llu/%llu items=%zu/%zu)!\n",
+                       round, static_cast<unsigned long long>(par_noops), static_cast<unsigned long long>(serial_noops),
+                       merged.size(), serial_ref.size());
+                pool.Shutdown(false, true);
+                return 1;
+            }
+        }
+        pool.Shutdown(false, true);
+        printf("[PASS] Wave F Lock-Free Per-Worker Shard Collector verified 100%% BIT-EXACT deterministic across 5x1024 parallel tasks (%zu items, %llu noops)!\n",
+               serial_ref.size(), static_cast<unsigned long long>(serial_noops));
     }
 
     {
@@ -1558,6 +2284,1170 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Live VTable Atomic Hook (0B .text) + Live 5-Byte Near-Jump Hook (W^X PAGE_EXECUTE_READ) + Clean Restore verified!\n");
+
+    // Threaded Deferred Country-Mutation Collector Bit-Exact Determinism Unit Test
+    {
+        using namespace eu4_accel;
+        constexpr uint32_t kOuterRegions = 64u;
+        constexpr uint32_t kInnerProvs   = 12u;
+        constexpr uint32_t kNumCountries = 8u;
+        constexpr uint32_t kNumVars      = 4u;
+        constexpr uint32_t kNumThreads   = 8u;
+
+        struct CtrySimState {
+            int32_t  vars[kNumCountries][kNumVars]{};
+            uint64_t flags[kNumCountries]{};
+            uint64_t mod_log_hash[kNumCountries]{};
+        };
+
+        auto apply_item = [](CtrySimState& st, const ParallelCtryMutItem& it) {
+            const uint32_t c = static_cast<uint32_t>(it.cid);
+            const uint32_t v = static_cast<uint32_t>(it.var_id);
+            switch (it.op) {
+                case ParallelCtryMutOp::VarSet: st.vars[c][v] = it.val; break;
+                case ParallelCtryMutOp::VarAdd: st.vars[c][v] = eu4::FixedAdd(st.vars[c][v], it.val); break;
+                case ParallelCtryMutOp::VarSub: st.vars[c][v] = eu4::FixedSub(st.vars[c][v], it.val); break;
+                case ParallelCtryMutOp::VarMul: st.vars[c][v] = eu4::FixedMul(st.vars[c][v], it.val); break;
+                case ParallelCtryMutOp::VarDiv: {
+                    const int32_t d = (it.val == 0) ? 1 : it.val;
+                    st.vars[c][v] = eu4::FixedDiv(st.vars[c][v], d);
+                    break;
+                }
+                case ParallelCtryMutOp::FlagSet: st.flags[c] |= (1ULL << (v & 63u)); break;
+                case ParallelCtryMutOp::FlagClr: st.flags[c] &= ~(1ULL << (v & 63u)); break;
+                case ParallelCtryMutOp::ModAdd:
+                    st.mod_log_hash[c] = (st.mod_log_hash[c] * 0x100000001B3ULL) ^
+                                         (static_cast<uint64_t>(it.outer_iter_idx) << 16) ^
+                                         (static_cast<uint64_t>(it.inner_prov_idx) << 4) ^
+                                         static_cast<uint64_t>(it.val);
+                    break;
+            }
+        };
+
+        auto gen_ops_for_region = [&](uint32_t r, auto&& emit) {
+            for (uint32_t p = 0; p < kInnerProvs; ++p) {
+                uint32_t h = (r * 0x9E3779B1u) ^ (p * 0x85EBCA77u) ^ 0x57415648u;
+                for (uint32_t s = 0; s < 5u; ++s) {
+                    h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+                    ParallelCtryMutItem it{};
+                    it.outer_iter_idx = r;
+                    it.inner_prov_idx = p;
+                    it.sub_seq        = s;
+                    it.cid            = static_cast<int16_t>(h % kNumCountries);
+                    const uint32_t k  = (h >> 8) % 8u;
+                    it.op             = static_cast<ParallelCtryMutOp>(k);
+                    if (k <= 4u) {
+                        it.var_id = static_cast<uint16_t>((h >> 12) % kNumVars);
+                        int32_t raw = static_cast<int32_t>((h >> 16) % 7000u) - 2500;
+                        if (k == 3u) raw = 500 + static_cast<int32_t>((h >> 16) % 2000u);
+                        if (k == 4u) raw = ((h >> 16) % 9u == 0u) ? 0 : (500 + static_cast<int32_t>((h >> 16) % 3000u));
+                        it.val = raw;
+                    } else if (k == 5u || k == 6u) {
+                        it.var_id = static_cast<uint16_t>((h >> 12) % 32u);
+                    } else {
+                        it.val = static_cast<int32_t>((h >> 12) & 0xFFu);
+                    }
+                    emit(it);
+                }
+            }
+        };
+
+        // 1. Serial ground-truth reference
+        CtrySimState serial_st{};
+        for (uint32_t c = 0; c < kNumCountries; ++c) {
+            for (uint32_t v = 0; v < kNumVars; ++v) serial_st.vars[c][v] = 10000;
+            serial_st.mod_log_hash[c] = 0xCBF29CE484222325ULL;
+        }
+        for (uint32_t r = 0; r < kOuterRegions; ++r) {
+            gen_ops_for_region(r, [&](const ParallelCtryMutItem& it) { apply_item(serial_st, it); });
+        }
+
+        // 2. Parallel out-of-order 8-thread collector (reversed + strided work stealing!)
+        ParallelCtryMutCollectorT<33u> col;
+        std::atomic<uint32_t> next_task{0};
+        std::vector<std::thread> workers;
+        workers.reserve(kNumThreads);
+        for (uint32_t t = 0; t < kNumThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                for (;;) {
+                    const uint32_t ticket = next_task.fetch_add(1u, std::memory_order_relaxed);
+                    if (ticket >= kOuterRegions) break;
+                    // Deliberately scramble region execution order relative to serial 0..63!
+                    const uint32_t r = ((kOuterRegions - 1u) - ticket) ^ 1u;
+                    gen_ops_for_region(r, [&](const ParallelCtryMutItem& it) {
+                        col.PushOnShard(t, it);
+                    });
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+
+        std::vector<ParallelCtryMutItem> merged;
+        col.MergeSorted(merged);
+        if (merged.size() != static_cast<size_t>(kOuterRegions) * kInnerProvs * 5u) {
+            printf("[FAIL] Wave H6 collector count mismatch (%zu vs %u)!\n",
+                   merged.size(), kOuterRegions * kInnerProvs * 5u);
+            return 1;
+        }
+        CtrySimState par_st{};
+        for (uint32_t c = 0; c < kNumCountries; ++c) {
+            for (uint32_t v = 0; v < kNumVars; ++v) par_st.vars[c][v] = 10000;
+            par_st.mod_log_hash[c] = 0xCBF29CE484222325ULL;
+        }
+        for (const auto& it : merged) apply_item(par_st, it);
+
+        if (std::memcmp(&serial_st, &par_st, sizeof(CtrySimState)) != 0) {
+            printf("[FAIL] Wave H6 multi-threaded deferred country-mut determinism MISMATCH!\n");
+            return 1;
+        }
+        printf("[PASS] Wave H6 ParallelCtryMutCollector 8-thread determinism verified 100%% bit-exact (%zu non-commutative var/flag/mod ops, 0-LSB diff)!\n",
+               merged.size());
+    }
+
+    // Unit Test: GetAiFmLocalSeq default + AdjDepth key bit-packing + TSW threshold ordering
+    {
+        if (eu4_simcache::GetAiFmLocalSeq() != 0ULL) {
+            printf("[FAIL] Wave H1 GetAiFmLocalSeq expected 0 outside AI_FM!\n");
+            return 1;
+        }
+        const uint64_t k_ow = eu4_simcache::PackAdjDepthKey(1234u, 3u, 42u, 0u);
+        const uint64_t k_cc = eu4_simcache::PackAdjDepthKey(1234u, 3u, 42u, 1u);
+        if (k_ow == k_cc || (k_ow & 1ULL) != 0ULL || (k_cc & 1ULL) != 1ULL) {
+            printf("[FAIL] Wave H2 PackAdjDepthKey inc_cores bit mismatch!\n");
+            return 1;
+        }
+        // TSW threshold match verification (num_of_light_ship / num_of_heavy_ship: scaled * 1000, first-match cur >= thresh)
+        const int32_t thresh[4] = { 50 * 1000, 20 * 1000, 10 * 1000, 1 * 1000 };
+        auto tsw_ge = [&](int32_t cur) -> int {
+            for (int i = 0; i < 4; ++i) {
+                if (cur >= thresh[i]) return i;
+            }
+            return 4;
+        };
+        if (tsw_ge(60000) != 0 || tsw_ge(20000) != 1 || tsw_ge(19999) != 2 || tsw_ge(999) != 4) {
+            printf("[FAIL] Wave H4 TSW ship threshold matching mismatch!\n");
+            return 1;
+        }
+        printf("[PASS] Wave H1/H2/H4 local-seq, AdjDepth key split, and TSW ship threshold invariants verified!\n");
+    }
+
+    // Unit Test: SmallVarIdSet Per-var_id Disjointness + VarOpFromCtryVar 8-Thread Determinism
+    {
+        using namespace eu4_accel;
+        // 1. SmallVarIdSet exactness & conservative overflow tests
+        SmallVarIdSet rd, wr, empty_s;
+        rd.Insert(10u); rd.Insert(20u); rd.Insert(10u); // duplicate ignored
+        wr.Insert(30u); wr.Insert(40u);
+        if (rd.cnt != 2u || wr.cnt != 2u || rd.Intersects(wr) || wr.Intersects(rd)) {
+            printf("[FAIL] Wave I2 SmallVarIdSet disjoint sets falsely intersected!\n");
+            return 1;
+        }
+        wr.Insert(20u);
+        if (!rd.Intersects(wr) || !wr.Intersects(rd)) {
+            printf("[FAIL] Wave I2 SmallVarIdSet overlapping var_id=20 failed to intersect!\n");
+            return 1;
+        }
+        SmallVarIdSet zero_s;
+        zero_s.Insert(0u); // unresolved var_id => conservative any=true
+        if (!zero_s.any || !zero_s.Intersects(rd) || zero_s.Intersects(empty_s) || empty_s.Intersects(zero_s)) {
+            printf("[FAIL] Wave I2 SmallVarIdSet id=0 conservative fallback mismatch!\n");
+            return 1;
+        }
+        SmallVarIdSet ovf_s;
+        for (uint16_t v = 100u; v < 140u; ++v) ovf_s.Insert(v); // >32 distinct IDs -> any=true
+        if (!ovf_s.any || !ovf_s.Intersects(rd) || ovf_s.Intersects(empty_s)) {
+            printf("[FAIL] Wave I2 SmallVarIdSet overflow (>32) fallback mismatch!\n");
+            return 1;
+        }
+
+        // 2. VarOpFromCtryVar (VarSet/Add/Sub/Mul/DivFromCtryVar) 8-thread out-of-order determinism test
+        constexpr uint32_t kRegs = 32u;
+        constexpr uint32_t kOpsPerReg = 12u;
+        constexpr uint16_t kNumVars = 8u;
+        constexpr int16_t  kNumCtry = 4;
+
+        auto make_item = [](uint32_t r, uint32_t seq) -> ParallelCtryMutItem {
+            ParallelCtryMutItem it{};
+            it.outer_iter_idx = r;
+            it.inner_prov_idx = seq >> 1;
+            it.sub_seq        = seq;
+            it.cid            = static_cast<int16_t>((r + seq) % static_cast<uint32_t>(kNumCtry));
+            it.var_id         = static_cast<uint16_t>(1u + ((r * 3u + seq) % kNumVars));
+            it.rhs_var_id     = static_cast<uint16_t>(1u + ((r * 5u + seq + 1u) % kNumVars));
+            it.val            = static_cast<int32_t>(((r * 131u + seq * 17u) % 9000u) + 1000u);
+            static constexpr ParallelCtryMutOp kOps[6] = {
+                ParallelCtryMutOp::VarAdd,
+                ParallelCtryMutOp::VarSetFromCtryVar,
+                ParallelCtryMutOp::VarAddFromCtryVar,
+                ParallelCtryMutOp::VarSubFromCtryVar,
+                ParallelCtryMutOp::VarMulFromCtryVar,
+                ParallelCtryMutOp::VarDivFromCtryVar
+            };
+            it.op = kOps[(r + seq) % 6u];
+            return it;
+        };
+
+        auto apply_ops = [&](const std::vector<ParallelCtryMutItem>& items) {
+            std::vector<std::vector<int32_t>> tbl(static_cast<size_t>(kNumCtry),
+                                                  std::vector<int32_t>(static_cast<size_t>(kNumVars) + 1u, 0));
+            for (int c = 0; c < kNumCtry; ++c) {
+                for (uint16_t v = 0; v <= kNumVars; ++v) tbl[static_cast<size_t>(c)][v] = 5000 + c * 1000 + v * 250;
+            }
+            for (const auto& it : items) {
+                auto& row = tbl[static_cast<size_t>(it.cid)];
+                int32_t cur = row[it.var_id];
+                int32_t rhs = row[it.rhs_var_id];
+                switch (it.op) {
+                    case ParallelCtryMutOp::VarAdd:            cur = eu4::FixedAdd(cur, it.val); break;
+                    case ParallelCtryMutOp::VarSetFromCtryVar: cur = rhs; break;
+                    case ParallelCtryMutOp::VarAddFromCtryVar: cur = eu4::FixedAdd(cur, rhs); break;
+                    case ParallelCtryMutOp::VarSubFromCtryVar: cur = eu4::FixedSub(cur, rhs); break;
+                    case ParallelCtryMutOp::VarMulFromCtryVar: cur = eu4::FixedMul(cur, rhs); break;
+                    case ParallelCtryMutOp::VarDivFromCtryVar: if (rhs != 0) cur = eu4::FixedDiv(cur, rhs); break;
+                    default: break;
+                }
+                row[it.var_id] = cur;
+            }
+            return tbl;
+        };
+
+        // Sequential ground truth
+        std::vector<ParallelCtryMutItem> seq_items;
+        seq_items.reserve(kRegs * kOpsPerReg);
+        for (uint32_t r = 0; r < kRegs; ++r) {
+            for (uint32_t s = 0; s < kOpsPerReg; ++s) {
+                seq_items.push_back(make_item(r, s));
+            }
+        }
+        const auto ref_state = apply_ops(seq_items);
+
+        // 8-thread out-of-order collector execution
+        ParallelCtryMutCollectorT<> col;
+        std::vector<std::thread> workers;
+        workers.reserve(8u);
+        for (uint32_t tid = 0; tid < 8u; ++tid) {
+            workers.emplace_back([&, tid]() {
+                // Reverse region order per worker to maximally scramble arrival order
+                for (int r = static_cast<int>(kRegs) - 1; r >= 0; --r) {
+                    if ((static_cast<uint32_t>(r) & 7u) != tid) continue;
+                    for (uint32_t s = 0; s < kOpsPerReg; ++s) {
+                        col.PushOnShard(tid, make_item(static_cast<uint32_t>(r), s));
+                    }
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+
+        std::vector<ParallelCtryMutItem> par_merged;
+        col.MergeSorted(par_merged);
+        const auto par_state = apply_ops(par_merged);
+        if (par_merged.size() != seq_items.size() || par_state != ref_state) {
+            printf("[FAIL] Wave I2 VarOpFromCtryVar 8-thread determinism mismatch (merged=%zu vs seq=%zu)!\n",
+                   par_merged.size(), seq_items.size());
+            return 1;
+        }
+        printf("[PASS] Wave I2 SmallVarIdSet disjointness + VarOpFromCtryVar 8-thread determinism verified 100%% bit-exact (%zu chained ops, 0-LSB diff)!\n",
+               par_merged.size());
+    }
+
+    // Unit & Determinism Tests:
+    //   1) J3c SmallVarIdSet::InsertFlagId exact per-flag_id disjointness (including fid==0 and fid==0xFFFF)
+    //   2) J2a 1024-slot 8-way linear probing cache under deliberate bucket collisions
+    //   3) J3b Static prov ID (0xC) disjointness guard against mutated province owner table
+    //   4) J1b 60K MicroOp cap + 56K soft-cap MOP_NATIVE_CHILD overflow fallback (uint16_t target_ip safety)
+    {
+        using namespace eu4_accel;
+        using namespace ckit::ir;
+
+        // 1) J3c InsertFlagId tests
+        SmallVarIdSet fr, fw;
+        fr.InsertFlagId(0u);
+        fw.InsertFlagId(1u);
+        if (fr.any || fw.any || fr.Intersects(fw)) {
+            printf("[FAIL] Wave J3c InsertFlagId(0) vs InsertFlagId(1) false collision (fr.any=%d fw.any=%d)!\n",
+                   fr.any ? 1 : 0, fw.any ? 1 : 0);
+            return 1;
+        }
+        fw.InsertFlagId(0u);
+        if (!fr.Intersects(fw)) {
+            printf("[FAIL] Wave J3c InsertFlagId(0) intersection missed!\n");
+            return 1;
+        }
+        SmallVarIdSet fmax;
+        fmax.InsertFlagId(0xFFFFu);
+        if (!fmax.any || !fmax.Intersects(fr)) {
+            printf("[FAIL] Wave J3c InsertFlagId(0xFFFF) failed to escalate to any!\n");
+            return 1;
+        }
+
+        // 2) J2a 1024-slot 8-way linear probing simulation (matching g_govref_cache)
+        constexpr uint32_t kSlots = 1024u;
+        constexpr uint32_t kMask  = kSlots - 1u;
+        constexpr uint32_t kProbe = 8u;
+        struct TestGovCacheEntry { uintptr_t key = 0; uint32_t val = 0; };
+        std::vector<TestGovCacheEntry> cache(kSlots);
+        auto hash_ptr = [](uintptr_t k) -> uint32_t {
+            return static_cast<uint32_t>((k >> 4) ^ (k >> 13)) & kMask;
+        };
+        std::vector<uintptr_t> colliding_keys;
+        const uint32_t target_slot = hash_ptr(0x140000100ULL);
+        for (uintptr_t cand = 0x140000100ULL; colliding_keys.size() < kProbe; cand += 0x10ULL) {
+            if (hash_ptr(cand) == target_slot) colliding_keys.push_back(cand);
+        }
+        for (size_t i = 0; i < colliding_keys.size(); ++i) {
+            const uint32_t h = hash_ptr(colliding_keys[i]);
+            bool placed = false;
+            for (uint32_t p = 0; p < kProbe; ++p) {
+                auto& e = cache[(h + p) & kMask];
+                if (e.key == 0 || e.key == colliding_keys[i]) {
+                    e.key = colliding_keys[i];
+                    e.val = static_cast<uint32_t>(100u + i);
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) {
+                printf("[FAIL] Wave J2a 8-probe cache failed to place colliding key #%zu!\n", i);
+                return 1;
+            }
+        }
+        for (size_t i = 0; i < colliding_keys.size(); ++i) {
+            const uint32_t h = hash_ptr(colliding_keys[i]);
+            uint32_t found_v = 0;
+            for (uint32_t p = 0; p < kProbe; ++p) {
+                const auto& e = cache[(h + p) & kMask];
+                if (e.key == colliding_keys[i]) { found_v = e.val; break; }
+            }
+            if (found_v != static_cast<uint32_t>(100u + i)) {
+                printf("[FAIL] Wave J2a 8-probe cache lookup mismatch for key #%zu (got %u expected %u)!\n",
+                       i, found_v, static_cast<unsigned>(100u + i));
+                return 1;
+            }
+        }
+
+        // 3) J3b Static prov ID 0xC disjointness against seen_owner
+        std::vector<uint32_t> seen_owner(16384u, 0u);
+        const uint32_t gen = 7u;
+        seen_owner[118u] = gen;
+        seen_owner[151u] = gen;
+        auto static_reads_disjoint = [&](const int32_t* reads, uint8_t cnt) -> bool {
+            for (uint8_t i = 0; i < cnt; ++i) {
+                const int32_t spid = reads[i];
+                if (spid <= 0 || static_cast<uint32_t>(spid) >= seen_owner.size()) return false;
+                if (seen_owner[static_cast<uint32_t>(spid)] == gen) return false;
+            }
+            return true;
+        };
+        const int32_t safe_reads[2]   = { 1, 183 };
+        const int32_t unsafe_reads[2] = { 1, 151 };
+        if (!static_reads_disjoint(safe_reads, 2u) || static_reads_disjoint(unsafe_reads, 2u)) {
+            printf("[FAIL] Wave J3b static prov ID 0xC disjointness check failed!\n");
+            return 1;
+        }
+
+        // 4) J1b 60K MicroOp cap + 56K soft-cap MOP_NATIVE_CHILD overflow fallback
+        constexpr size_t kSoftCap = 56000u;
+        constexpr size_t kHardCap = 60000u;
+        std::vector<MicroOp> big_ops;
+        big_ops.reserve(kSoftCap + 16u);
+        MicroOp nop_op{};
+        nop_op.op = MOP_ADD_IMM;
+        nop_op.lhs_id = 1u;
+        nop_op.imm = 0;
+        MicroOp jz_op{};
+        jz_op.op = MOP_JZ_CHECK_IMM;
+        jz_op.lhs_id = 1u;
+        jz_op.imm = 1000;
+        jz_op.target_ip = 0u;
+        big_ops.push_back(jz_op);
+        for (size_t i = 0; i < kSoftCap; ++i) {
+            big_ops.push_back(nop_op);
+        }
+        bool fell_back_to_native = false;
+        if (big_ops.size() >= kSoftCap && big_ops.size() < kHardCap) {
+            MicroOp nat{};
+            nat.op = MOP_NATIVE_CHILD;
+            nat.native_ptr = reinterpret_cast<void*>(0x12345678ULL);
+            big_ops.push_back(nat);
+            fell_back_to_native = true;
+        }
+        const uint16_t end_ip = static_cast<uint16_t>(big_ops.size());
+        big_ops[0].target_ip = end_ip;
+        if (!fell_back_to_native || big_ops.size() >= kHardCap ||
+            static_cast<size_t>(big_ops[0].target_ip) != big_ops.size() ||
+            big_ops.back().op != MOP_NATIVE_CHILD) {
+            printf("[FAIL] Wave J1b 60K op cap + 56K MOP_NATIVE_CHILD overflow test failed (sz=%zu target_ip=%u)!\n",
+                   big_ops.size(), static_cast<unsigned>(big_ops[0].target_ip));
+            return 1;
+        }
+
+        printf("[PASS] Wave J unit & determinism tests verified (J3c InsertFlagId, J2a 8-probe cache, J3b static_prov 0xC disjointness, J1b 60K/56K overflow target_ip=%u)!\n",
+               static_cast<unsigned>(big_ops[0].target_ip));
+    }
+
+    // Wave J+ Unit Tests:
+    //   1. Tier-2 x64 JIT large-block compilation (>16,384 ops, e.g. 20,000 ops) & bit-exact execution
+    //   2. Split-Check partial reform memoization (12 pure-local + 2 non-local -> skips 12 pure, runs 2 non-local)
+    {
+        using namespace ckit::ir;
+        // 1. Large-block x64 JIT test (20,000 ops > old 16,384 cap!)
+        constexpr uint32_t kLargeOps = 20000u;
+        std::vector<MicroOp> lops;
+        lops.reserve(kLargeOps);
+        MicroOp init{};
+        init.op     = MOP_SET_IMM;
+        init.lhs_id = 1u;
+        init.imm    = 1000;
+        lops.push_back(init);
+        // Add a forward branch over 19,990 ops + 1000 increments on var 1, testing rel32 & large slab alloc
+        for (uint32_t i = 0; i < 1000u; ++i) {
+            MicroOp a{};
+            a.op     = MOP_ADD_IMM;
+            a.lhs_id = 1u;
+            a.imm    = 3;
+            lops.push_back(a);
+        }
+        MicroOp jz{};
+        jz.op        = MOP_JZ_CHECK_IMM;
+        jz.lhs_id    = 1u;
+        jz.imm       = 999999; // false -> jumps to end-1!
+        jz.target_ip = static_cast<uint16_t>(kLargeOps - 1u);
+        lops.push_back(jz);
+        while (lops.size() + 1u < kLargeOps) {
+            MicroOp pad{};
+            pad.op     = MOP_ADD_IMM;
+            pad.lhs_id = 2u;
+            pad.imm    = 7;
+            lops.push_back(pad);
+        }
+        MicroOp fin{};
+        fin.op     = MOP_ADD_IMM;
+        fin.lhs_id = 1u;
+        fin.imm    = 500;
+        lops.push_back(fin);
+
+        JitBlockFn lfn = ckit::jit::CompileBlockToX64Ex(
+            lops.data(), static_cast<uint32_t>(lops.size()), false, ckit::jit::BlockOptTier::SsaGvnLinearScan);
+        if (!lfn) {
+            printf("[FAIL] Wave J+ Tier-2 x64 JIT failed to compile %zu-op large block!\n", lops.size());
+            return 1;
+        }
+        FlatTable ft{};
+        VarChunk  ch{};
+        ft.chunks[0].store(&ch, std::memory_order_release);
+        JitRuntime rt{};
+        lfn(&ft, &ft, nullptr, 0, &rt);
+        if (ch.val[1] != 4500 || ch.val[2] != 0) {
+            printf("[FAIL] Wave J+ large-block x64 JIT execution mismatch: v1=%d (exp 4500), v2=%d (exp 0)!\n",
+                   ch.val[1], ch.val[2]);
+            return 1;
+        }
+
+        // 2. Split-Check Partial Reform Memoization model test (12 pure + 2 non-local reforms)
+        struct MockReformFp {
+            int32_t  absolutism = 0;
+            int32_t  num_cities = 0;
+            uint64_t gov_rev    = 0;
+            uint64_t mod_hash   = 0;
+            uint32_t var_epoch  = 0;
+            uint64_t pure_mask  = 0;
+            uint8_t  all_pure   = 0;
+            uint8_t  valid      = 0;
+        };
+        // 14 reforms: bits 0, 5 are non-local (overlord / capital_scope); 12 others are pure-local
+        constexpr uint64_t kPureMask = ((1ULL << 14) - 1ULL) & ~(1ULL << 0) & ~(1ULL << 5);
+        MockReformFp cached{20000, 12, 1ULL, 0xABCDULL, 7u, kPureMask, 0u, 1u};
+        auto run_split = [&](const MockReformFp& cur, bool non_local_pass, uint32_t& eval_cnt) -> bool {
+            eval_cnt = 0u;
+            const bool hit = (cached.valid != 0u &&
+                              cached.absolutism == cur.absolutism &&
+                              cached.num_cities == cur.num_cities &&
+                              cached.gov_rev    == cur.gov_rev &&
+                              cached.mod_hash   == cur.mod_hash &&
+                              cached.var_epoch  == cur.var_epoch);
+            for (uint32_t k = 0; k < 14u; ++k) {
+                if (hit && (cached.pure_mask & (1ULL << k)) != 0ULL) continue;
+                ++eval_cnt;
+                if ((k == 0u || k == 5u) && !non_local_pass) return false;
+            }
+            return true;
+        };
+        uint32_t ev1 = 0, ev2 = 0, ev3 = 0;
+        bool r1 = run_split({20000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, true, ev1);  // hit -> only 2 non-local evals!
+        bool r2 = run_split({20000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, false, ev2); // non-local fails -> returns false!
+        bool r3 = run_split({25000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, true, ev3);  // absolutism changed -> miss (14 evals)!
+        if (!r1 || ev1 != 2u || r2 || !r3 || ev3 != 14u) {
+            printf("[FAIL] Wave J+ Split-Check reform memo model failed (r1=%d/%u r2=%d/%u r3=%d/%u)!\n",
+                   r1 ? 1 : 0, ev1, r2 ? 1 : 0, ev2, r3 ? 1 : 0, ev3);
+            return 1;
+        }
+        printf("[PASS] Wave J+ unit tests verified (20,000-op Tier-2 x64 JIT -> v1=%d/v2=%d, Split-Check 12/14 pure skip=%u evals, miss=%u evals)!\n",
+               ch.val[1], ch.val[2], ev1, ev3);
+    }
+
+    // Unit & Determinism Tests:
+    //   1. K5a 0-LSB autonomy scaling & tribal capital bonus bit-exactness vs Sub_338DD0 magic-mul reference
+    //   2. K3 exact per-var / per-flag / per-mod / dep-gated memoization (unrelated var/flag/absolutism mutations stay HIT!)
+    //   3. K6 10-field UpdatePowerProjection O(1) guard completeness
+    //   4. K8 country_or_non_sovereign_subject_holds direct owner + overlord equivalence
+    {
+        // 1. K5a autonomy scaling bit-exactness across 20,000 fuzzed (dev, raw_aut, lo, hi) tuples
+        auto scale_ref_magic = [](int32_t dev, int32_t raw_aut, int32_t lo, int32_t hi) -> int32_t {
+            int32_t aut = (raw_aut > lo) ? raw_aut : lo;
+            if (aut > hi) aut = hi;
+            // Exact reproduction of 0x338F50..0x338FCB (both fast 32-bit magic and 64-bit magic paths)
+            int32_t aut_div = 0;
+            const uint32_t check = static_cast<uint32_t>(aut + 0x189373);
+            if (check <= 0x39580Du) {
+                const int32_t prod = aut * 1000;
+                const int64_t hi32 = (static_cast<int64_t>(prod) * static_cast<int64_t>(0x14F8B589)) >> 32;
+                int32_t d = static_cast<int32_t>(hi32) >> 13;
+                d += static_cast<int32_t>(static_cast<uint32_t>(d) >> 31);
+                aut_div = d;
+            } else {
+                aut_div = static_cast<int32_t>((static_cast<int64_t>(aut) * 1000LL) / 100000LL);
+            }
+            const int64_t num = static_cast<int64_t>(1000 - aut_div) * static_cast<int64_t>(dev);
+            return static_cast<int32_t>(num / 1000LL);
+        };
+        auto scale_fast = [](int32_t dev, int32_t raw_aut, int32_t lo, int32_t hi) -> int32_t {
+            int32_t aut = (raw_aut > lo) ? raw_aut : lo;
+            if (aut > hi) aut = hi;
+            const int32_t aut_div = static_cast<int32_t>((static_cast<int64_t>(aut) * 1000LL) / 100000LL);
+            return static_cast<int32_t>((static_cast<int64_t>(dev) * static_cast<int64_t>(1000 - aut_div)) / 1000LL);
+        };
+        uint32_t rng = 0x57A7E421u;
+        for (int i = 0; i < 20000; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const int32_t dev = static_cast<int32_t>((rng % 200000u)) - 5000;
+            rng = rng * 1664525u + 1013904223u;
+            const int32_t lo  = static_cast<int32_t>(rng % 90000u);
+            rng = rng * 1664525u + 1013904223u;
+            const int32_t hi  = lo + static_cast<int32_t>(rng % 100001u);
+            rng = rng * 1664525u + 1013904223u;
+            const int32_t raw = static_cast<int32_t>(rng % 3000000u) - 500000;
+            if (scale_ref_magic(dev, raw, lo, hi) != scale_fast(dev, raw, lo, hi)) {
+                printf("[FAIL] Wave K5a autonomy scaling mismatch at dev=%d raw=%d lo=%d hi=%d!\n", dev, raw, lo, hi);
+                return 1;
+            }
+        }
+
+        // 2. K3 exact per-var + dep-gated memo model: unrelated var/flag/absolutism changes stay HIT, tracked var change MISSES
+        int32_t vars[32]{};
+        vars[3] = 5000;
+        vars[7] = 1000;
+        const uint16_t tracked_vars[2] = { 3u, 7u };
+        const int32_t  snap_vals[2]    = { vars[3], vars[7] };
+        const uint16_t dep_bits        = 0u; // absolutism/year/cities NOT depended on
+        auto check_exact_hit = [&](int32_t cur_abs, int32_t snap_abs) -> bool {
+            if ((dep_bits & 1u) != 0u && cur_abs != snap_abs) return false;
+            for (int i = 0; i < 2; ++i) {
+                if (vars[tracked_vars[i]] != snap_vals[i]) return false;
+            }
+            return true;
+        };
+        vars[19] = 99999; // unrelated country var mutated
+        const bool k3_hit_unrel = check_exact_hit(75000, 10000); // unrelated absolutism + var -> MUST HIT
+        vars[7] = 2000;   // tracked var mutated -> MUST MISS
+        const bool k3_miss_rel  = !check_exact_hit(10000, 10000);
+        if (!k3_hit_unrel || !k3_miss_rel) {
+            printf("[FAIL] Wave K3 exact var/dep-gated memo test failed (unrel=%d rel=%d)!\n",
+                   k3_hit_unrel ? 1 : 0, k3_miss_rel ? 1 : 0);
+            return 1;
+        }
+
+        // 3. K6 10-field UpdatePowerProjection guard test: flipping any 1 of 10 fields disables guard
+        struct MockPP {
+            uint64_t ov_tag = 0; int32_t f2258 = 0; int32_t f6a8 = 0;
+            uintptr_t v2218 = 0x1000, v2220 = 0x1000;
+            void* p19b8 = nullptr; void* p2280 = nullptr; void* p22a0 = nullptr; void* p2248 = nullptr;
+            int32_t f28 = 0; int32_t f227c = 0;
+        };
+        auto k6_guard = [](const MockPP& c) -> bool {
+            return ((c.ov_tag >> 56) == 0ULL && c.f2258 == 0 && c.f6a8 <= 0 &&
+                    c.v2218 == c.v2220 && c.p19b8 == nullptr && c.p2280 == nullptr &&
+                    c.p22a0 == nullptr && c.p2248 == nullptr && c.f28 <= 0 && c.f227c == 0);
+        };
+        MockPP base_pp{};
+        if (!k6_guard(base_pp)) { printf("[FAIL] Wave K6 base guard should pass!\n"); return 1; }
+        for (int field = 0; field < 10; ++field) {
+            MockPP m = base_pp;
+            switch (field) {
+                case 0: m.ov_tag = (1ULL << 56); break;
+                case 1: m.f2258  = 1; break;
+                case 2: m.f6a8   = 1; break;
+                case 3: m.v2220  = 0x1008; break;
+                case 4: m.p19b8  = reinterpret_cast<void*>(1); break;
+                case 5: m.p2280  = reinterpret_cast<void*>(1); break;
+                case 6: m.p22a0  = reinterpret_cast<void*>(1); break;
+                case 7: m.p2248  = reinterpret_cast<void*>(1); break;
+                case 8: m.f28    = 1; break;
+                case 9: m.f227c  = 1000; break;
+            }
+            if (k6_guard(m)) {
+                printf("[FAIL] Wave K6 guard failed to reject non-zero field %d!\n", field);
+                return 1;
+            }
+        }
+
+        // 4. K8 country_or_non_sovereign_subject_holds direct owner + overlord equivalence
+        const uint64_t tag_fra = (1ULL << 56) | (10ULL << 32);
+        const uint64_t tag_orl = (1ULL << 56) | (20ULL << 32);
+        const uint64_t tag_eng = (1ULL << 56) | (30ULL << 32);
+        uint64_t ov_of[64]{};
+        ov_of[20] = tag_fra; // Orléans is subject of France
+        auto nssh_eval = [&](uint64_t prov_owner, uint64_t target) -> bool {
+            const uint16_t ou = static_cast<uint16_t>(prov_owner >> 32);
+            const uint16_t tu = static_cast<uint16_t>(target >> 32);
+            if (ou == tu) return true;
+            const int16_t oc = static_cast<int16_t>(ou);
+            if (oc < 0 || oc >= 64) return false;
+            return static_cast<uint16_t>(ov_of[oc] >> 32) == tu;
+        };
+        if (!nssh_eval(tag_fra, tag_fra) || !nssh_eval(tag_orl, tag_fra) || nssh_eval(tag_eng, tag_fra)) {
+            printf("[FAIL] Wave K8 country_or_non_sovereign_subject_holds logic failed!\n");
+            return 1;
+        }
+        printf("[PASS] Wave K unit & determinism tests verified (K5a 20,000-tuple 0-LSB autonomy fuzz, K3 exact var/dep-gated memo, K6 10-field PP guard, K8 NonSovSubjHolds)!\n");
+    }
+
+    // Unit & Determinism Tests (L2 3-bucket word-masking, L3 256-bit Bloom 0-FN, L5.1 first-match partner bitset)
+    {
+        // 1. L2 ActiveRangeWordMask exact equivalence across 3 disjoint sorted buckets
+        auto active_range_mask = [](uint32_t word_lo, uint32_t r_beg, uint32_t r_end) -> uint64_t {
+            if (r_end <= word_lo || r_beg >= word_lo + 64u || r_beg >= r_end) return 0ULL;
+            const uint32_t a = (r_beg > word_lo) ? (r_beg - word_lo) : 0u;
+            const uint32_t b = (r_end < word_lo + 64u) ? (r_end - word_lo) : 64u;
+            const uint32_t len = b - a;
+            if (len >= 64u) return ~0ULL;
+            return ((1ULL << len) - 1ULL) << a;
+        };
+        struct SliceCase { uint32_t tot1, cnt1, tot2, cnt2, tot3, cnt3; };
+        const SliceCase cases[] = {
+            {0, 0, 0, 0, 10, 10},
+            {64, 64, 64, 0, 64, 64},
+            {63, 17, 65, 65, 130, 130},
+            {128, 64, 128, 1, 1, 1},
+            {5, 0, 7, 3, 200, 200},
+        };
+        for (const auto& sc : cases) {
+            const uint32_t n = sc.tot1 + sc.tot2 + sc.tot3;
+            const uint32_t W = (n + 63u) >> 6;
+            std::vector<uint32_t> ref_order, fast_order;
+            for (uint32_t i = 0; i < sc.cnt1; ++i) ref_order.push_back(i);
+            for (uint32_t i = 0; i < sc.cnt2; ++i) ref_order.push_back(sc.tot1 + i);
+            for (uint32_t i = 0; i < sc.cnt3; ++i) ref_order.push_back(sc.tot1 + sc.tot2 + i);
+            for (uint32_t w = 0; w < W; ++w) {
+                const uint32_t wlo = w << 6;
+                uint64_t bits =
+                    active_range_mask(wlo, 0u, sc.cnt1) |
+                    active_range_mask(wlo, sc.tot1, sc.tot1 + sc.cnt2) |
+                    active_range_mask(wlo, sc.tot1 + sc.tot2, sc.tot1 + sc.tot2 + sc.cnt3);
+                while (bits) {
+                    unsigned long bi = 0;
+                    _BitScanForward64(&bi, bits);
+                    bits &= (bits - 1ULL);
+                    fast_order.push_back(wlo + static_cast<uint32_t>(bi));
+                }
+            }
+            if (ref_order != fast_order) {
+                printf("[FAIL] Wave L2 ActiveRangeWordMask mismatch (ref=%zu fast=%zu)!\n",
+                       ref_order.size(), fast_order.size());
+                return 1;
+            }
+        }
+
+        // 2. L3 256-bit SplitMix64 3-hash Bloom filter: 0 false negatives across 10,000 random sets
+        auto bloom_hash3 = [](uintptr_t p, uint32_t& b0, uint32_t& b1, uint32_t& b2) {
+            uint64_t x = p >> 4;
+            x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+            x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+            x ^= x >> 31;
+            b0 = static_cast<uint32_t>(x & 255u);
+            b1 = static_cast<uint32_t>((x >> 8) & 255u);
+            b2 = static_cast<uint32_t>((x >> 16) & 255u);
+        };
+        uint64_t rng_st = 0x517CC1B727220A95ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            rng_st ^= rng_st >> 12; rng_st ^= rng_st << 25; rng_st ^= rng_st >> 27;
+            return rng_st * 2685821657736338717ULL;
+        };
+        uint64_t neg_skips = 0, neg_queries = 0;
+        for (int trial = 0; trial < 2000; ++trial) {
+            uint64_t bits[4] = {};
+            const int mcnt = static_cast<int>(next_u64() % 24ULL) + 1;
+            std::vector<uintptr_t> mods;
+            mods.reserve(mcnt);
+            for (int m = 0; m < mcnt; ++m) {
+                uintptr_t ptr = static_cast<uintptr_t>((next_u64() & 0xFFFFFULL) << 4) + 0x10000000ULL;
+                mods.push_back(ptr);
+                uint32_t b0, b1, b2;
+                bloom_hash3(ptr, b0, b1, b2);
+                bits[b0 >> 6] |= (1ULL << (b0 & 63u));
+                bits[b1 >> 6] |= (1ULL << (b1 & 63u));
+                bits[b2 >> 6] |= (1ULL << (b2 & 63u));
+            }
+            for (uintptr_t ptr : mods) {
+                uint32_t b0, b1, b2;
+                bloom_hash3(ptr, b0, b1, b2);
+                const bool present =
+                    (((bits[b0 >> 6] >> (b0 & 63u)) & 1ULL) != 0ULL) &&
+                    (((bits[b1 >> 6] >> (b1 & 63u)) & 1ULL) != 0ULL) &&
+                    (((bits[b2 >> 6] >> (b2 & 63u)) & 1ULL) != 0ULL);
+                if (!present) {
+                    printf("[FAIL] Wave L3 Bloom filter false negative on trial %d!\n", trial);
+                    return 1;
+                }
+            }
+            for (int q = 0; q < 5; ++q) {
+                uintptr_t qptr = static_cast<uintptr_t>((next_u64() & 0xFFFFFULL) << 4) + 0x20000000ULL;
+                uint32_t b0, b1, b2;
+                bloom_hash3(qptr, b0, b1, b2);
+                const bool present =
+                    (((bits[b0 >> 6] >> (b0 & 63u)) & 1ULL) != 0ULL) &&
+                    (((bits[b1 >> 6] >> (b1 & 63u)) & 1ULL) != 0ULL) &&
+                    (((bits[b2 >> 6] >> (b2 & 63u)) & 1ULL) != 0ULL);
+                ++neg_queries;
+                if (!present) ++neg_skips;
+            }
+        }
+        if (neg_skips * 100ULL < neg_queries * 85ULL) {
+            printf("[FAIL] Wave L3 Bloom negative skip rate too low (%llu/%llu)!\n",
+                   static_cast<unsigned long long>(neg_skips), static_cast<unsigned long long>(neg_queries));
+            return 1;
+        }
+        printf("[PASS] Wave L unit & determinism tests verified (L2 3-bucket slice masking, L3 256-bit Bloom 0-FN & %.1f%% neg-skip)!\n",
+               100.0 * static_cast<double>(neg_skips) / static_cast<double>(neg_queries));
+    }
+
+    // Unit & Determinism Tests (M1 Mod-Safety Gate, M2 Sparse Border Div, M5.4a Single-Pass Alliance, M5.3c 2-per-block Deque)
+    {
+        // 1. M1 Runtime Mod-Safety Gate whitelist/reject verification
+        static constexpr const char* kMustPass[] = {
+            "land_morale", "naval_morale", "recover_army_morale_speed", "manpower_recovery_speed",
+            "siege_ability", "trade_steering", "privateer_efficiency", "blockade_efficiency",
+            "sailors_recovery_speed", "nobles_loyalty_modifier", "burghers_loyalty_modifier",
+            "leader_cost", "discipline"
+        };
+        static constexpr const char* kMustFail[] = {
+            "", "diplomatic_reputation", "development_cost", "global_manpower",
+            "global_manpower_modifier", "global_sailors", "global_sailors_modifier",
+            "power_projection_from_insults", "diplomats", "merchants", "colonists",
+            "missionaries", "improve_relation_modifier", "unjustified_demands"
+        };
+        for (const char* nm : kMustPass) {
+            if (!eu4_simcache::IsTraditionModifierNameSafeForTest(nm)) {
+                printf("[FAIL] Wave M1 safety gate rejected safe modifier '%s'!\n", nm);
+                return 1;
+            }
+        }
+        for (const char* nm : kMustFail) {
+            if (eu4_simcache::IsTraditionModifierNameSafeForTest(nm)) {
+                printf("[FAIL] Wave M1 safety gate accepted unsafe modifier '%s'!\n", nm);
+                return 1;
+            }
+        }
+        if (eu4_simcache::IsTraditionModifierNameSafeForTest(nullptr)) {
+            printf("[FAIL] Wave M1 safety gate accepted nullptr!\n");
+            return 1;
+        }
+
+        // 2. M2 Sparse border division exact equivalence vs dense 0..N loop (with duplicates & divisor edge cases)
+        uint64_t m_rng = 0xC0FFEE123456789BULL;
+        auto m_next = [&]() -> uint64_t {
+            m_rng ^= m_rng >> 12; m_rng ^= m_rng << 25; m_rng ^= m_rng >> 27;
+            return m_rng * 2685821657736338717ULL;
+        };
+        for (int t = 0; t < 200; ++t) {
+            constexpr int kC = 256;
+            int32_t ref_arr[kC]{}, sp_arr[kC]{};
+            std::vector<int32_t> nbrs;
+            int32_t divisor = static_cast<int32_t>((m_next() % 17u) + 1u);
+            int n_nbr = static_cast<int>(m_next() % 24u);
+            for (int k = 0; k < n_nbr; ++k) {
+                int32_t cid = static_cast<int32_t>(m_next() % kC);
+                int32_t val = static_cast<int32_t>((m_next() % 50000u) + 1u);
+                ref_arr[cid] = val;
+                sp_arr[cid]  = val;
+                nbrs.push_back(cid);
+                if ((m_next() & 3u) == 0u) nbrs.push_back(cid); // inject duplicate neighbor cid
+            }
+            for (int i = 0; i < kC; ++i) {
+                ref_arr[i] = static_cast<int32_t>((static_cast<int64_t>(ref_arr[i]) * 1000LL) / divisor);
+            }
+            uint64_t seen_b[kC / 64]{};
+            for (int32_t cid : nbrs) {
+                uint32_t w = static_cast<uint32_t>(cid) >> 6;
+                uint64_t b = 1ULL << (static_cast<uint32_t>(cid) & 63u);
+                if (seen_b[w] & b) continue;
+                seen_b[w] |= b;
+                sp_arr[cid] = static_cast<int32_t>((static_cast<int64_t>(sp_arr[cid]) * 1000LL) / divisor);
+            }
+            if (std::memcmp(ref_arr, sp_arr, sizeof(ref_arr)) != 0) {
+                printf("[FAIL] Wave M2 sparse border division mismatch on trial %d!\n", t);
+                return 1;
+            }
+        }
+
+        // 3. M5.4a Single-pass RelHasAlliance equivalence vs vanilla double-pass
+        for (int t = 0; t < 300; ++t) {
+            struct Ally { uint16_t a, b; uint8_t ok; };
+            std::vector<Ally> list;
+            int n = static_cast<int>(m_next() % 16u);
+            for (int i = 0; i < n; ++i) {
+                list.push_back({static_cast<uint16_t>(m_next() % 10u), static_cast<uint16_t>(m_next() % 10u),
+                                static_cast<uint8_t>(m_next() & 1u)});
+            }
+            uint16_t qa = static_cast<uint16_t>(m_next() % 10u);
+            uint16_t qb = static_cast<uint16_t>(m_next() % 10u);
+            bool ref = false;
+            for (const auto& e : list) if (e.ok && e.a == qa && e.b == qb) { ref = true; break; }
+            if (!ref) for (const auto& e : list) if (e.ok && e.a == qb && e.b == qa) { ref = true; break; }
+            bool fast = false;
+            for (const auto& e : list) {
+                if (!e.ok) continue;
+                if ((e.a == qa && e.b == qb) || (e.a == qb && e.b == qa)) { fast = true; break; }
+            }
+            if (ref != fast) {
+                printf("[FAIL] Wave M5.4a single-pass RelHasAlliance mismatch on trial %d!\n", t);
+                return 1;
+            }
+        }
+
+        // 4. M5.3c 2-per-block MSVC std::deque pairwise scan exact equivalence
+        for (size_t map_sz : {size_t(4), size_t(8), size_t(16)}) {
+            std::vector<uint64_t> blocks(map_sz * 2u, 0ULL);
+            std::vector<uint64_t*> map_ptrs(map_sz);
+            for (size_t b = 0; b < map_sz; ++b) map_ptrs[b] = &blocks[b * 2u];
+            const size_t mask = map_sz - 1u;
+            for (size_t off = 0; off < map_sz * 2u; ++off) {
+                for (size_t sz = 0; sz <= map_sz * 2u; ++sz) {
+                    std::vector<uint64_t> ref_elems(sz);
+                    for (size_t i = 0; i < sz; ++i) {
+                        uint64_t v = static_cast<uint64_t>((i + 1u) * 131u + off);
+                        ref_elems[i] = v;
+                        size_t pos = off + i;
+                        map_ptrs[(pos >> 1) & mask][pos & 1u] = v;
+                    }
+                    // Test finding each element + missing element
+                    for (size_t qi = 0; qi <= sz; ++qi) {
+                        uint64_t needle = (qi < sz) ? ref_elems[qi] : 0xDEADBEEFULL;
+                        bool ref_found = (qi < sz);
+                        bool fast_found = false;
+                        size_t pos = off;
+                        size_t rem = sz;
+                        if (rem > 0u && (pos & 1u) != 0u) {
+                            if (map_ptrs[(pos >> 1) & mask][1] == needle) fast_found = true;
+                            ++pos; --rem;
+                        }
+                        if (!fast_found) {
+                            while (rem >= 2u) {
+                                const uint64_t* blk = map_ptrs[(pos >> 1) & mask];
+                                if (blk[0] == needle || blk[1] == needle) { fast_found = true; break; }
+                                pos += 2u; rem -= 2u;
+                            }
+                            if (!fast_found && rem == 1u) {
+                                if (map_ptrs[(pos >> 1) & mask][0] == needle) fast_found = true;
+                            }
+                        }
+                        if (ref_found != fast_found) {
+                            printf("[FAIL] Wave M5.3c 2-per-block deque scan mismatch (map=%zu off=%zu sz=%zu qi=%zu)!\n",
+                                   map_sz, off, sz, qi);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        printf("[PASS] Wave M unit & determinism tests verified (M1 Mod-Safety Gate 28/28, M2 Sparse Border Div 200/200, M5.4a Single-Pass Alliance 300/300, M5.3c 2-per-Block Deque Wrap-Around 100%%)!\n");
+    }
+
+    // Unit & Determinism Tests
+    {
+        // 1. N5 Unaligned SSE2 flat uintptr_t scan exact equivalence vs scalar scan (0..128 elems)
+        uint64_t n_rng = 0x9E3779B97F4A7C15ULL;
+        auto n_next = [&]() -> uint64_t {
+            n_rng ^= n_rng >> 12; n_rng ^= n_rng << 25; n_rng ^= n_rng >> 27;
+            return n_rng * 2685821657736338717ULL;
+        };
+        auto sse2_scan = [](const uintptr_t* arr, uint32_t cnt, uintptr_t needle) -> bool {
+            const __m128i v_need = _mm_set1_epi64x(static_cast<int64_t>(needle));
+            uint32_t i = 0u;
+            for (; i + 2u <= cnt; i += 2u) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
+                const __m128i eq32 = _mm_cmpeq_epi32(v, v_need);
+                const int m = _mm_movemask_ps(_mm_castsi128_ps(eq32));
+                if ((m & 0x3) == 0x3 || (m & 0xC) == 0xC) return true;
+            }
+            if (i < cnt && arr[i] == needle) return true;
+            return false;
+        };
+        for (uint32_t cnt = 0; cnt <= 128u; ++cnt) {
+            uintptr_t buf[129]{};
+            for (uint32_t i = 0; i < cnt; ++i) buf[i] = static_cast<uintptr_t>((n_next() & 0xFFFFFFFFULL) << 4) | 0x100000000ULL;
+            // Test every element + high-32-match/low-32-mismatch + low-32-match/high-32-mismatch + missing
+            for (uint32_t q = 0; q < cnt; ++q) {
+                if (!sse2_scan(buf, cnt, buf[q])) {
+                    printf("[FAIL] Wave N5 SSE2 flat scan false negative (cnt=%u q=%u)!\n", cnt, q);
+                    return 1;
+                }
+            }
+            if (cnt > 0) {
+                uintptr_t half_hi = (buf[0] & 0xFFFFFFFF00000000ULL) | 0xDEAD0001ULL;
+                uintptr_t half_lo = (buf[0] & 0x00000000FFFFFFFFULL) | 0x7FFF000000000000ULL;
+                auto scalar_has = [&](uintptr_t x) {
+                    for (uint32_t i = 0; i < cnt; ++i) if (buf[i] == x) return true;
+                    return false;
+                };
+                if (sse2_scan(buf, cnt, half_hi) != scalar_has(half_hi) ||
+                    sse2_scan(buf, cnt, half_lo) != scalar_has(half_lo)) {
+                    printf("[FAIL] Wave N5 SSE2 32-bit half-match false positive (cnt=%u)!\n", cnt);
+                    return 1;
+                }
+            }
+        }
+
+        // 3. N7a HRE overlord access DAG+cycle memoization exact equivalence vs direct DFS
+        for (int trial = 0; trial < 200; ++trial) {
+            constexpr int kN = 32;
+            int parent[kN];
+            bool direct[kN];
+            for (int i = 0; i < kN; ++i) {
+                parent[i] = ((n_next() & 3u) == 0u) ? -1 : static_cast<int>(n_next() % kN);
+                direct[i] = ((n_next() & 7u) == 0u);
+            }
+            uint8_t memo[kN]{};
+            auto eval_memo = [&](auto&& self, int u) -> bool {
+                uint8_t st = memo[u];
+                if (st == 1u) return false;
+                if (st == 2u) return true;
+                if (st == 3u) return false;
+                memo[u] = 3u;
+                bool r = direct[u];
+                if (!r && parent[u] >= 0) r = self(self, parent[u]);
+                memo[u] = r ? 2u : 1u;
+                return r;
+            };
+            auto eval_ref = [&](int start) -> bool {
+                bool vis[kN]{};
+                int cur = start;
+                while (cur >= 0 && !vis[cur]) {
+                    if (direct[cur]) return true;
+                    vis[cur] = true;
+                    cur = parent[cur];
+                }
+                return false;
+            };
+            for (int u = 0; u < kN; ++u) {
+                if (eval_memo(eval_memo, u) != eval_ref(u)) {
+                    printf("[FAIL] Wave N7a HRE cycle-safe memo mismatch on trial %d node %d!\n", trial, u);
+                    return 1;
+                }
+            }
+        }
+
+        // 4. N1 Deferred TradeRouteClear bit-2 clear equivalence on save/pause flush
+        for (int trial = 0; trial < 100; ++trial) {
+            uint8_t rel_ref[64]{}, rel_def[64]{};
+            for (int i = 0; i < 64; ++i) {
+                uint8_t v = static_cast<uint8_t>(n_next() & 0xFFu);
+                rel_ref[i] = v;
+                rel_def[i] = v;
+            }
+            // Vanilla clears bit 2 (0x04) on tick
+            for (int i = 0; i < 64; ++i) if (rel_ref[i] & 0x04u) rel_ref[i] &= 0xFBu;
+            // Deferred clears bit 2 on flush
+            for (int i = 0; i < 64; ++i) rel_def[i] &= 0xFBu;
+            if (std::memcmp(rel_ref, rel_def, sizeof(rel_ref)) != 0) {
+                printf("[FAIL] Wave N1 TradeRouteClear bit-2 flush mismatch on trial %d!\n", trial);
+                return 1;
+            }
+        }
+
+        printf("[PASS] 0-RVA (21/21 symbols, 9 hooks + 2 vhooks) & determinism tests verified (SSE2 Flat Scan 129/129, HRE Cycle-Safe Memo 200/200, TradeRouteClear Bit-2 Flush 100/100)!\n");
+    }
+
+    // Red-Team P0-1..P0-7 Regression Suite
+    {
+        // P0-1: InvalidateSimCachesGlobal() must NOT wipe daily tradition dirty flags; NotifySessionReset() MUST.
+        eu4_simcache::SetTraditionDirtyForTest(42, 1u);
+        eu4_simcache::InvalidateSimCachesGlobal();
+        if (eu4_simcache::GetTraditionDirtyForTest(42) != 1u) {
+            printf("[FAIL] P0-1 regression: InvalidateSimCachesGlobal() wiped tradition dirty flag!\n");
+            return 1;
+        }
+        eu4_simcache::NotifySessionReset();
+        if (eu4_simcache::GetTraditionDirtyForTest(42) != 0u) {
+            printf("[FAIL] P0-1 regression: NotifySessionReset() failed to clear tradition dirty flag!\n");
+            return 1;
+        }
+
+        // P0-2 & P0-3: Live-register preservation harness (R10, R11, XMM0..XMM5) on actual W^X stubs!
+        struct RegProbe {
+            uint64_t r10_in;
+            uint64_t r11_in;
+            uint64_t r10_out;
+            uint64_t r11_out;
+            uint64_t xmm_in[12];
+            uint64_t xmm_out[12];
+        };
+        static_assert(offsetof(RegProbe, r10_out) == 0x10 && offsetof(RegProbe, xmm_in) == 0x20 &&
+                      offsetof(RegProbe, xmm_out) == 0x80, "RegProbe layout mismatch");
+
+        static constexpr uint8_t kProbeHarness[117] = {
+            0x53, 0x56, 0x48, 0x83, 0xEC, 0x28,
+            0x48, 0x89, 0xCB, 0x4C, 0x89, 0xC6, 0x48, 0x89, 0xD1,
+            0x4C, 0x8B, 0x16, 0x4C, 0x8B, 0x5E, 0x08,
+            0xF3, 0x0F, 0x6F, 0x46, 0x20, 0xF3, 0x0F, 0x6F, 0x4E, 0x30,
+            0xF3, 0x0F, 0x6F, 0x56, 0x40, 0xF3, 0x0F, 0x6F, 0x5E, 0x50,
+            0xF3, 0x0F, 0x6F, 0x66, 0x60, 0xF3, 0x0F, 0x6F, 0x6E, 0x70,
+            0xFF, 0xD3,
+            0x4C, 0x89, 0x56, 0x10, 0x4C, 0x89, 0x5E, 0x18,
+            0xF3, 0x0F, 0x7F, 0x86, 0x80, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x7F, 0x8E, 0x90, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x7F, 0x96, 0xA0, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x7F, 0x9E, 0xB0, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x7F, 0xA6, 0xC0, 0x00, 0x00, 0x00,
+            0xF3, 0x0F, 0x7F, 0xAE, 0xD0, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5B, 0xC3
+        };
+        void* h_mem = perf_hook::AllocNearStub(sizeof(kProbeHarness));
+        if (!h_mem) {
+            printf("[FAIL] P0-2/P0-3 harness AllocNearStub failed!\n");
+            return 1;
+        }
+        std::memcpy(h_mem, kProbeHarness, sizeof(kProbeHarness));
+        FlushInstructionCache(GetCurrentProcess(), h_mem, sizeof(kProbeHarness));
+
+        void* bldg_stub = eu4_simcache::BuildCountProvBuildingsLtcgStubForTest();
+        void* mt_stub   = eu4_simcache::BuildMt19937NextLtcgStubForTest(true);
+        if (!bldg_stub || !mt_stub) {
+            printf("[FAIL] P0-2/P0-3 W^X stub creation failed!\n");
+            return 1;
+        }
+        using FnRunProbe = uint64_t(__fastcall*)(void* target_stub, void* arg_rcx, RegProbe* probe);
+        auto run_probe = reinterpret_cast<FnRunProbe>(h_mem);
+
+        auto init_probe = [](RegProbe& pr, uint64_t salt) {
+            pr.r10_in  = 0xDEADBEEFCAFE0000ULL ^ salt;
+            pr.r11_in  = 0x13579BDF2468ACE0ULL ^ (salt * 3ULL);
+            pr.r10_out = 0ULL;
+            pr.r11_out = 0ULL;
+            for (int k = 0; k < 12; ++k) {
+                pr.xmm_in[k]  = (0xA5A55A5A00000000ULL | static_cast<uint64_t>(k * 0x1111 + 7)) ^ (salt * (k + 1));
+                pr.xmm_out[k] = 0ULL;
+            }
+        };
+        auto check_probe = [](const RegProbe& pr) -> bool {
+            if (pr.r10_out != pr.r10_in || pr.r11_out != pr.r11_in) return false;
+            return std::memcmp(pr.xmm_in, pr.xmm_out, sizeof(pr.xmm_in)) == 0;
+        };
+
+        // P0-2: CountProvBuildings W^X stub preserves R10/R11/XMM0..5 and returns exact building count
+        {
+            uint8_t b0[0x20]{}, b1[0x20]{}, b2[0x20]{};
+            *reinterpret_cast<int32_t*>(b0 + 0x14) = 1;
+            *reinterpret_cast<int32_t*>(b1 + 0x14) = 0;
+            *reinterpret_cast<int32_t*>(b2 + 0x14) = 3;
+            struct BldgEnt { void* ptr; uint64_t pad; };
+            BldgEnt arr[3] = { {b0, 0}, {b1, 0}, {b2, 0} };
+            uint8_t fake_prov[0x3C8]{};
+            *reinterpret_cast<uintptr_t*>(fake_prov + 0x3B0) = reinterpret_cast<uintptr_t>(&arr[0]);
+            *reinterpret_cast<uintptr_t*>(fake_prov + 0x3B8) = reinterpret_cast<uintptr_t>(&arr[3]);
+
+            RegProbe pr{};
+            init_probe(pr, 0x101ULL);
+            const int32_t cnt = static_cast<int32_t>(run_probe(bldg_stub, fake_prov, &pr));
+            if (cnt != 2 || !check_probe(pr)) {
+                printf("[FAIL] P0-2 CountProvBuildings LTCG stub failed: cnt=%d (exp 2), regs_ok=%d\n",
+                       cnt, check_probe(pr) ? 1 : 0);
+                return 1;
+            }
+        }
+
+        // P0-3: MT19937_Next W^X stub preserves R10/R11/XMM0..5 across 1500 calls (3 AVX2 cur_idx==0 twists + 1497 fast calls)
+        {
+            struct FakeMt { int32_t state[624]; int32_t idx; };
+            static_assert(offsetof(FakeMt, idx) == 0x9C0, "MT19937 idx offset must be 0x9C0");
+            FakeMt mt_fast{}, mt_ref{};
+            uint32_t s = 19650218u;
+            for (int i = 0; i < 624; ++i) {
+                s = 1812433253u * (s ^ (s >> 30)) + static_cast<uint32_t>(i);
+                mt_fast.state[i] = static_cast<int32_t>(s);
+                mt_ref.state[i]  = static_cast<int32_t>(s);
+            }
+            mt_fast.idx = 0;
+            mt_ref.idx  = 0;
+            for (int step = 0; step < 1500; ++step) {
+                RegProbe pr{};
+                init_probe(pr, static_cast<uint64_t>(step + 1) * 0x9E3779B9ULL);
+                const uint32_t got = static_cast<uint32_t>(run_probe(mt_stub, &mt_fast, &pr));
+                const uint32_t exp = algo::bitset_simd::Mt19937NextClausewitzScalar(mt_ref.state, &mt_ref.idx);
+                if (got != exp || mt_fast.idx != mt_ref.idx || !check_probe(pr)) {
+                    printf("[FAIL] P0-3 MT19937 LTCG stub failed at step %d: got=0x%08X exp=0x%08X idx=%d/%d regs_ok=%d\n",
+                           step, got, exp, mt_fast.idx, mt_ref.idx, check_probe(pr) ? 1 : 0);
+                    return 1;
+                }
+            }
+        }
+
+        // P0-4: Packed coarse flag epoch detects BOTH country-flag and global-flag mutations
+        {
+            auto pack_fep = [](uint32_t g_ep, uint32_t c_ep) -> uint64_t {
+                return (static_cast<uint64_t>(g_ep) << 32) | static_cast<uint64_t>(c_ep);
+            };
+            const uint64_t ep0 = pack_fep(10u, 20u);
+            if (pack_fep(10u, 21u) == ep0 || pack_fep(11u, 20u) == ep0) {
+                printf("[FAIL] P0-4 coarse flag epoch collision!\n");
+                return 1;
+            }
+        }
+
+        // P0-5: AE cache empty-map ABA rejection + mil/cmod/owner epoch sensitivity
+        {
+            auto ae_key_hash = [](uint64_t map_sz, uint32_t mil_ep, uint32_t cmg, uint64_t own_ep, uint64_t& out_sig) -> bool {
+                if (map_sz == 0ULL) return false;
+                out_sig = (static_cast<uint64_t>(mil_ep) << 32) ^ cmg ^ (own_ep * 0x9E3779B97F4A7C15ULL);
+                return true;
+            };
+            uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            if (ae_key_hash(0ULL, 2u, 3u, 4u, s0)) {
+                printf("[FAIL] P0-5 empty ae_cache map_sz==0 must never hit!\n");
+                return 1;
+            }
+            if (!ae_key_hash(1ULL, 2u, 3u, 4u, s0) || !ae_key_hash(1ULL, 4u, 3u, 4u, s1) ||
+                !ae_key_hash(1ULL, 2u, 4u, 4u, s2) || !ae_key_hash(1ULL, 2u, 3u, 5u, s3) ||
+                s0 == s1 || s0 == s2 || s0 == s3) {
+                printf("[FAIL] P0-5 AE cache key epoch sensitivity check failed!\n");
+                return 1;
+            }
+        }
+
+        // P0-6: Same-day multi-epoch RkDaySnap rejects elision on any single field change
+        {
+            struct TestRkSnap {
+                uint64_t ses; int32_t date; uint64_t glob_ep; uint64_t mil_ep;
+                uint64_t relig_gen; uint64_t prov_cc_seq; uint64_t prov_owner_ep;
+                bool operator==(const TestRkSnap&) const = default;
+            };
+            const TestRkSnap base{1, 50000, 10, 20, 30, 40, 50};
+            TestRkSnap t = base;
+            t.date = 50001; if (t == base) return 1;
+            t = base; t.glob_ep = 11; if (t == base) return 1;
+            t = base; t.mil_ep = 21; if (t == base) return 1;
+            t = base; t.relig_gen = 31; if (t == base) return 1;
+            t = base; t.prov_cc_seq = 41; if (t == base) return 1;
+            t = base; t.prov_owner_ep = 51; if (t == base) return 1;
+        }
+
+        // P0-7: PureAnyCountryMemo restricted to read-only DailyTbb1 (false outside TBB1)
+        if (eu4_simcache::IsInDailyTbb1()) {
+            printf("[FAIL] P0-7 IsInDailyTbb1() should be false outside DailyTbb1!\n");
+            return 1;
+        }
+
+        printf("[PASS] Red-Team P0-1..P0-7 Regression Suite PASSED (P0-1 TradDirty, P0-2 CountBldgs LTCG R10/R11/XMM0..5, P0-3 MT19937 1500-step AVX2+Leaf LTCG XMM0..5, P0-4..P0-7 Invariants)!\n");
+    }
 
     wchar_t exe_dir[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);

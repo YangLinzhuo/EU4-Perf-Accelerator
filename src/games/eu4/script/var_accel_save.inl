@@ -282,22 +282,25 @@ uint64_t __fastcall DetourProvWriteMembers(uint64_t prov, uint64_t a2, uint64_t 
 
 uint64_t __fastcall DetourCountryWriteMembers(uint64_t country, uint64_t a2, uint64_t a3, uint64_t a4) {
     if (country) {
-        void* cv = reinterpret_cast<void*>(country + eu4::OFF_Country_Variables);
-        FlatTable* tbl = LookupTableForCVariables(cv);
-        if (tbl) {
-            bool can_skip_flush = g_cfg.fast_save_load && !g_cfg.verify_mode && a2 != 0 &&
-                                  (*reinterpret_cast<const uint8_t*>(a2 + 0x18) == 0) &&
-                                  IsFlatTableBoundToCv(tbl, cv);
-            if (can_skip_flush) {
-                bool has_any = FlatHasAnyPresent(tbl);
-                bool native_nonempty = (*reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(cv) + 0x20) != 0);
-                if (has_any == native_nonempty) {
-                    ++g_fast_savewrite_flushes_avoided;
+        eu4_simcache::FlushDeferredTradeRouteClearForCountry(reinterpret_cast<void*>(country));
+        if (g_cfg.fast_variables) {
+            void* cv = reinterpret_cast<void*>(country + eu4::OFF_Country_Variables);
+            FlatTable* tbl = LookupTableForCVariables(cv);
+            if (tbl) {
+                bool can_skip_flush = g_cfg.fast_save_load && !g_cfg.verify_mode && a2 != 0 &&
+                                      (*reinterpret_cast<const uint8_t*>(a2 + 0x18) == 0) &&
+                                      IsFlatTableBoundToCv(tbl, cv);
+                if (can_skip_flush) {
+                    bool has_any = FlatHasAnyPresent(tbl);
+                    bool native_nonempty = (*reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(cv) + 0x20) != 0);
+                    if (has_any == native_nonempty) {
+                        ++g_fast_savewrite_flushes_avoided;
+                    } else {
+                        FlushTableToNative(tbl, cv);
+                    }
                 } else {
                     FlushTableToNative(tbl, cv);
                 }
-            } else {
-                FlushTableToNative(tbl, cv);
             }
         }
     }
@@ -361,6 +364,7 @@ uint64_t __fastcall DetourProvReset(uint64_t prov, uint64_t a2, uint64_t a3, uin
         : nullptr;
     if (prov_tbl) InvalidateTable(prov_tbl);
     uint64_t r = g_orig_prov_reset(prov, a2, a3, a4);
+    eu4_simcache::NotifyProvOwnerMutated();
     eu4_simcache::InvalidateSimCachesGlobal();
     if (prov && *reinterpret_cast<const int32_t*>(prov + 0x20) == 1) {
         eu4_simcache::NotifySessionReset();

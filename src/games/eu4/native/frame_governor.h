@@ -13,7 +13,7 @@ struct FrameGovernorConfig {
     char     log_path[512] = {};
 
     bool     fg_speed5_decouple = true;
-    double   fg_speed5_render_ms = 66.0;
+    double   fg_speed5_render_ms = 33.0;
     uint32_t fg_idle_grace_ms = 400u;
 
     bool     speed5_multi_tick = false;

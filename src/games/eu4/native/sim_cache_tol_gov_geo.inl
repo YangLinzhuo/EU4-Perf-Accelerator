@@ -323,6 +323,12 @@ bool __fastcall Hook_ProvGroupTrig(const void* trig_void, const void* scope_void
     return res;
 }
 
+__declspec(noinline) bool Hook_IsInSameFederation_Verify(const void* self_void, uint64_t other_tag, bool res) {
+    const bool orig_r = g_orig_is_same_fed(self_void, other_tag);
+    if (orig_r != res) { g_w2_mismatches.fetch_add(1u, std::memory_order_relaxed); return orig_r; }
+    return res;
+}
+
 bool __fastcall Hook_IsInSameFederation(const void* self_void, uint64_t other_tag) {
     if (!self_void) return g_orig_is_same_fed(self_void, other_tag);
     if (g_cfg.log_bench) SC_HOT_INC(g_w2_fed_calls);
@@ -346,8 +352,7 @@ bool __fastcall Hook_IsInSameFederation(const void* self_void, uint64_t other_ta
     }
 
     if (g_cfg.verify_mode) {
-        const bool orig_r = g_orig_is_same_fed(self_void, other_tag);
-        if (orig_r != res) { g_w2_mismatches.fetch_add(1u, std::memory_order_relaxed); res = orig_r; }
+        return Hook_IsInSameFederation_Verify(self_void, other_tag, res);
     }
     return res;
 }

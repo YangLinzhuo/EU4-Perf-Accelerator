@@ -127,6 +127,7 @@ add_library(version_proxy SHARED
     "${VERSION_THUNKS_OBJ}"
 )
 target_include_directories(version_proxy PRIVATE "${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader")
+target_compile_definitions(version_proxy PRIVATE ENG_PROXY_TARGET_EXE=L"eu4.exe")
 target_compile_options(version_proxy PRIVATE /nologo /O2 /W4 /utf-8)
 target_link_options(version_proxy PRIVATE /NOIMPLIB /NOEXP "/DEF:${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader/version_proxy.def")
 target_link_libraries(version_proxy PRIVATE kernel32)

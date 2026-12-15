@@ -165,7 +165,7 @@ bool ShouldSkipForegroundVisuals(void* idler, double now_ms) {
         return false;
     }
     const uint32_t idle_ms = static_cast<uint32_t>(g_cfg.fg_speed5_render_ms);
-    const uint32_t max_ms  = (idle_ms < 125u) ? 125u : idle_ms;
+    const uint32_t max_ms  = idle_ms;
     const uint32_t target_ms = g_gov.ComputeAdaptiveIntervalMs(
         now_us, idle_ms, max_ms, 16u);
     const uint64_t last_us = g_last_render_done_us.load(std::memory_order_relaxed);
@@ -293,6 +293,7 @@ void __fastcall Hook_AppUpdateOneFrame(void* app, uint8_t unfocused) {
         uintptr_t cur_gs = 0;
         if (eu4::SafeReadPod(g_eu4_base + eu4::RVA_g_GameState, cur_gs) && cur_gs != 0) {
             eu4_simcache::PollWorldInstanceChange(cur_gs);
+            eu4_simcache::FlushDeferredTradeRouteClearAllIfPaused(cur_gs);
         }
     }
 

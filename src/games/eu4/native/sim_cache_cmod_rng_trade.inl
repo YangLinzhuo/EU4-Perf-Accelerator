@@ -225,6 +225,41 @@ void* __fastcall Hook_CModAdd(void* dst_void, const void* src_void) {
     return dst_void;
 }
 
+__declspec(noinline) int32_t* Hook_CModGetVal_Verify(const void* mod_void, int32_t* out_val, int32_t mod_id) {
+    int32_t orig_v = 0;
+    g_orig_cmod_getval(mod_void, &orig_v, mod_id);
+    if (orig_v != *out_val) {
+        LogSimVerifyMismatch(g_w1_mismatches, 1u,
+            "W1_CModGet mod_id=%d fast=%d orig=%d", mod_id, *out_val, orig_v);
+        *out_val = orig_v;
+    }
+    return out_val;
+}
+
+alignas(64) uint8_t     g_mod_has_clamp[88]{};
+std::atomic<uintptr_t>  g_mod_clamp_tbl{0};
+std::atomic<uint8_t>    g_mod_clamp_build_lock{0};
+
+__declspec(noinline) void BuildModClampBitmask(uintptr_t def_tbl) noexcept {
+    if (!def_tbl) return;
+    uint8_t exp = 0u;
+    if (!g_mod_clamp_build_lock.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (g_mod_clamp_tbl.load(std::memory_order_relaxed) != def_tbl) {
+        uint8_t local[88]{};
+        for (uint32_t id = 0u; id < 0x286u; ++id) {
+            void* clamp_obj = *reinterpret_cast<void* const*>(def_tbl + static_cast<uint64_t>(id) * 96ULL + 0x40ULL);
+            if (clamp_obj != nullptr) {
+                local[id >> 3] |= static_cast<uint8_t>(1u << (id & 7u));
+            }
+        }
+        std::memcpy(g_mod_has_clamp, local, sizeof(local));
+        g_mod_clamp_tbl.store(def_tbl, std::memory_order_release);
+    }
+    g_mod_clamp_build_lock.store(0u, std::memory_order_release);
+}
+
 int32_t* __fastcall Hook_CModGetVal(const void* mod_void, int32_t* out_val, int32_t mod_id) {
     if (!mod_void || !out_val || mod_id < 0) {
         return g_orig_cmod_getval(mod_void, out_val, mod_id);
@@ -244,6 +279,19 @@ int32_t* __fastcall Hook_CModGetVal(const void* mod_void, int32_t* out_val, int3
     }
 
     const uintptr_t def_tbl = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_ModDefTable);
+    if (static_cast<uint32_t>(mod_id) < 0x286u && def_tbl != 0u) {
+        if (g_mod_clamp_tbl.load(std::memory_order_acquire) != def_tbl) {
+            BuildModClampBitmask(def_tbl);
+        }
+        if (g_mod_clamp_tbl.load(std::memory_order_acquire) == def_tbl &&
+            (g_mod_has_clamp[static_cast<uint32_t>(mod_id) >> 3] & (1u << (mod_id & 7))) == 0u) {
+            *out_val = raw;
+            if (g_cfg.verify_mode) {
+                return Hook_CModGetVal_Verify(mod_void, out_val, mod_id);
+            }
+            return out_val;
+        }
+    }
     void* clamp_obj = def_tbl
         ? *reinterpret_cast<void* const*>(def_tbl + static_cast<uint64_t>(static_cast<uint32_t>(mod_id)) * 96ULL + 0x40ULL)
         : nullptr;
@@ -256,27 +304,97 @@ int32_t* __fastcall Hook_CModGetVal(const void* mod_void, int32_t* out_val, int3
     }
 
     if (g_cfg.verify_mode) {
-        int32_t orig_v = 0;
-        g_orig_cmod_getval(mod_void, &orig_v, mod_id);
-        if (orig_v != *out_val) {
-            LogSimVerifyMismatch(g_w1_mismatches, 1u,
-                "W1_CModGet mod_id=%d fast=%d orig=%d", mod_id, *out_val, orig_v);
-            *out_val = orig_v;
-        }
+        return Hook_CModGetVal_Verify(mod_void, out_val, mod_id);
     }
     return out_val;
 }
 
-uint32_t __fastcall Hook_Mt19937Next(void* mt_void) {
-    if (!mt_void) return g_orig_mt19937(mt_void);
+uint32_t __fastcall Hook_Mt19937Next_Cold(void* mt_void) {
+    if (!mt_void) return g_orig_mt19937 ? g_orig_mt19937(mt_void) : 0u;
     auto* state = reinterpret_cast<int32_t*>(mt_void);
     auto* idx   = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(mt_void) + 0x9C0);
     const int32_t cur_idx = *idx;
     if (static_cast<uint32_t>(cur_idx) >= 624u) {
-        return g_orig_mt19937(mt_void);
+        return g_orig_mt19937 ? g_orig_mt19937(mt_void) : 0u;
     }
-    if (g_cfg.log_bench) SC_HOT_INC(g_w1_mt19937_calls);
+    if (g_cfg.log_bench) g_w1_mt19937_calls.fetch_add(624u, std::memory_order_relaxed);
     return eng::cw::Mt19937NextFast(state, idx, g_w1_has_avx2);
+}
+
+// LTCG-safe W^X stub for MT19937_Next (+0x14C71B0):
+// Callers in eu4.exe (+0xBC9E7, +0xBF6D0, +0x12DD37, +0x12E2A0) keep XMM0/XMM1 live across call 0x14C71B0.
+// Fast path (623/624 calls, 1 <= cur_idx < 624): pure GPR leaf (0 XMM regs, 0 stack ops, clobbers only {RAX,RDX,R8,R9}).
+// Cold path (1/624 twist or null/oob): saves R10, R11, XMM0..XMM5 with 16B stack alignment + 0x20 shadow space
+// around calling Hook_Mt19937Next_Cold (which runs AVX2 twist + vzeroupper).
+void* EmitMt19937NextStub() {
+    auto* buf = reinterpret_cast<uint8_t*>(perf_hook::AllocNearStub(224));
+    if (!buf) return nullptr;
+    size_t n = 0;
+    auto b   = [&](uint8_t v)  { buf[n++] = v; };
+    auto u32 = [&](uint32_t v) { std::memcpy(buf + n, &v, 4); n += 4; };
+    auto u64 = [&](uint64_t v) { std::memcpy(buf + n, &v, 8); n += 8; };
+
+    b(0x48); b(0x85); b(0xC9);                      // test rcx, rcx
+    const size_t jz1 = n; b(0x74); b(0x00);         // je cold_path
+    b(0x8B); b(0x91); u32(0x9C0u);                  // mov edx, dword ptr [rcx + 0x9C0]
+    b(0x85); b(0xD2);                               // test edx, edx
+    const size_t jz2 = n; b(0x74); b(0x00);         // je cold_path (cur_idx == 0 -> twist)
+    b(0x81); b(0xFA); u32(624u);                    // cmp edx, 624
+    const size_t jae = n; b(0x73); b(0x00);         // jae cold_path
+
+    // Fast path (623/624 calls): bit-exact Clausewitz MT19937 tempering (signed sar >> 11, >> 18)
+    b(0x8B); b(0x04); b(0x91);                      // mov eax, dword ptr [rcx + rdx*4]
+    b(0x41); b(0x89); b(0xC0);                      // mov r8d, eax
+    b(0x41); b(0xC1); b(0xF8); b(0x0B);             // sar r8d, 11
+    b(0x44); b(0x31); b(0xC0);                      // xor eax, r8d
+    b(0x41); b(0x89); b(0xC0);                      // mov r8d, eax
+    b(0x41); b(0x81); b(0xE0); u32(0xFF3A58ADu);    // and r8d, 0xFF3A58AD
+    b(0x41); b(0xC1); b(0xE0); b(0x07);             // shl r8d, 7
+    b(0x44); b(0x31); b(0xC0);                      // xor eax, r8d
+    b(0x41); b(0x89); b(0xC0);                      // mov r8d, eax
+    b(0x41); b(0x81); b(0xE0); u32(0xFFFFDF8Cu);    // and r8d, 0xFFFFDF8C
+    b(0x41); b(0xC1); b(0xE0); b(0x0F);             // shl r8d, 15
+    b(0x44); b(0x31); b(0xC0);                      // xor eax, r8d
+    b(0x41); b(0x89); b(0xC0);                      // mov r8d, eax
+    b(0x41); b(0xC1); b(0xF8); b(0x12);             // sar r8d, 18
+    b(0x44); b(0x31); b(0xC0);                      // xor eax, r8d
+    b(0xFF); b(0xC2);                               // inc edx
+    b(0x45); b(0x31); b(0xC9);                      // xor r9d, r9d
+    b(0x81); b(0xFA); u32(624u);                    // cmp edx, 624
+    b(0x41); b(0x0F); b(0x44); b(0xD1);             // cmove edx, r9d
+    b(0x89); b(0x91); u32(0x9C0u);                  // mov dword ptr [rcx + 0x9C0], edx
+    b(0xC3);                                        // ret
+
+    const size_t cold = n;
+    buf[jz1 + 1] = static_cast<uint8_t>(cold - (jz1 + 2));
+    buf[jz2 + 1] = static_cast<uint8_t>(cold - (jz2 + 2));
+    buf[jae + 1] = static_cast<uint8_t>(cold - (jae + 2));
+
+    // Cold path: preserve R10, R11, XMM0..XMM5; maintain 16B stack alignment + 0x20 shadow space
+    b(0x41); b(0x52);                               // push r10
+    b(0x41); b(0x53);                               // push r11
+    b(0x48); b(0x81); b(0xEC); u32(0x88u);          // sub rsp, 0x88
+    b(0xF3); b(0x0F); b(0x7F); b(0x44); b(0x24); b(0x20); // movdqu [rsp+0x20], xmm0
+    b(0xF3); b(0x0F); b(0x7F); b(0x4C); b(0x24); b(0x30); // movdqu [rsp+0x30], xmm1
+    b(0xF3); b(0x0F); b(0x7F); b(0x54); b(0x24); b(0x40); // movdqu [rsp+0x40], xmm2
+    b(0xF3); b(0x0F); b(0x7F); b(0x5C); b(0x24); b(0x50); // movdqu [rsp+0x50], xmm3
+    b(0xF3); b(0x0F); b(0x7F); b(0x64); b(0x24); b(0x60); // movdqu [rsp+0x60], xmm4
+    b(0xF3); b(0x0F); b(0x7F); b(0x6C); b(0x24); b(0x70); // movdqu [rsp+0x70], xmm5
+    b(0x48); b(0xB8); u64(reinterpret_cast<uint64_t>(&Hook_Mt19937Next_Cold));
+    b(0xFF); b(0xD0);                               // call rax
+    b(0xF3); b(0x0F); b(0x6F); b(0x44); b(0x24); b(0x20); // movdqu xmm0, [rsp+0x20]
+    b(0xF3); b(0x0F); b(0x6F); b(0x4C); b(0x24); b(0x30); // movdqu xmm1, [rsp+0x30]
+    b(0xF3); b(0x0F); b(0x6F); b(0x54); b(0x24); b(0x40); // movdqu xmm2, [rsp+0x40]
+    b(0xF3); b(0x0F); b(0x6F); b(0x5C); b(0x24); b(0x50); // movdqu xmm3, [rsp+0x50]
+    b(0xF3); b(0x0F); b(0x6F); b(0x64); b(0x24); b(0x60); // movdqu xmm4, [rsp+0x60]
+    b(0xF3); b(0x0F); b(0x6F); b(0x6C); b(0x24); b(0x70); // movdqu xmm5, [rsp+0x70]
+    b(0x48); b(0x81); b(0xC4); u32(0x88u);          // add rsp, 0x88
+    b(0x41); b(0x5B);                               // pop r11
+    b(0x41); b(0x5A);                               // pop r10
+    b(0xC3);                                        // ret
+
+    FlushInstructionCache(GetCurrentProcess(), buf, n);
+    return buf;
 }
 
 constexpr int32_t kMaxTradeDagNodes = 512;
@@ -430,7 +548,9 @@ __forceinline void DestroyMsvcStdFunction(void* fn_obj) {
 
 void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
     if (!ctry_void || !std_fn_pred || g_cfg.verify_mode) {
+        NotifyCtryModRemovedCallbacks(ctry_void);
         g_orig_ctry_rm_mods(ctry_void, std_fn_pred);
+        NotifyCtryModRemovedCallbacks(ctry_void);
         return;
     }
     auto* cb = reinterpret_cast<const uint8_t*>(ctry_void);
@@ -445,14 +565,18 @@ void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
     void* impl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(std_fn_pred) + 0x38u);
     const uintptr_t expected_vtbl = g_eu4_base + eu4::RVA_Vtbl_CountryModExpPred;
     if (!impl || *reinterpret_cast<const uintptr_t*>(impl) != expected_vtbl) {
+        NotifyCtryModRemovedCallbacks(ctry_void);
         g_orig_ctry_rm_mods(ctry_void, std_fn_pred);
+        NotifyCtryModRemovedCallbacks(ctry_void);
         return;
     }
 
     SC_HOT_INC(g_w1_ctry_prune_calls);
     const int32_t* p_cur_date = *reinterpret_cast<const int32_t* const*>(reinterpret_cast<const uint8_t*>(impl) + 0x08u);
     if (!p_cur_date) {
+        NotifyCtryModRemovedCallbacks(ctry_void);
         g_orig_ctry_rm_mods(ctry_void, std_fn_pred);
+        NotifyCtryModRemovedCallbacks(ctry_void);
         return;
     }
     const int32_t cur_date = *p_cur_date;
@@ -524,7 +648,9 @@ void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
         }
     }
 
+    NotifyCtryModRemovedCallbacks(ctry_void);
     g_orig_ctry_rm_mods(ctry_void, std_fn_pred);
+    NotifyCtryModRemovedCallbacks(ctry_void);
 }
 
 void __fastcall Hook_UpdateTrust(void* self_void, uint64_t other_tag) {
@@ -787,6 +913,28 @@ __forceinline OpinionProvCacheEntry* GetOrBuildOpinionBuckets(const void* list_p
 }
 
 template <bool IsSubj>
+__declspec(noinline) void Hook_OpinionProvScan_Verify(
+    FnOpinionProvScan orig_fn, int32_t* out_pids, const void* list_ptr,
+    int32_t* out_sum, int32_t* out_extra, int32_t* out_cnt,
+    uint64_t unused_arg6, uint64_t target_tag, int32_t target_cid) {
+    int32_t vpids[10]{}, vsum = 0, vext = 0, vcnt = 0;
+    orig_fn(vpids, list_ptr, &vsum, &vext, &vcnt, unused_arg6, target_tag);
+    bool eq = (vsum == *out_sum && vext == *out_extra && vcnt == *out_cnt);
+    for (int32_t i = 0; eq && i < vcnt; ++i) {
+        if (vpids[i] != out_pids[i]) eq = false;
+    }
+    if (!eq) {
+        LogSimVerifyMismatch(g_w1_mismatches, 1u,
+            "W1_OpinionProv(subj=%d) cid=%d sum=%d/%d cnt=%d/%d ext=%d/%d",
+            IsSubj ? 1 : 0, target_cid, *out_sum, vsum, *out_cnt, vcnt, *out_extra, vext);
+        *out_sum   = vsum;
+        *out_cnt   = vcnt;
+        *out_extra = vext;
+        for (int32_t i = 0; i < vcnt; ++i) out_pids[i] = vpids[i];
+    }
+}
+
+template <bool IsSubj>
 void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
                                      int32_t* out_sum, int32_t* out_extra,
                                      int32_t* out_cnt, uint64_t unused_arg6, uint64_t target_tag) {
@@ -796,9 +944,9 @@ void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
         orig_fn(out_pids, list_ptr, out_sum, out_extra, out_cnt, unused_arg6, target_tag);
         return;
     }
-    SC_HOT_INC(g_w1_opinion_calls);
+    if (g_cfg.log_bench) SC_HOT_INC(g_w1_opinion_calls);
     if (*reinterpret_cast<const uintptr_t*>(list_ptr) == 0ULL) {
-        SC_HOT_INC(g_w1_opinion_hits);
+        if (g_cfg.log_bench) SC_HOT_INC(g_w1_opinion_hits);
         return;
     }
     OpinionProvCacheEntry* ce = GetOrBuildOpinionBuckets(list_ptr);
@@ -815,24 +963,11 @@ void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
         *out_extra = b->extra;
         for (int32_t i = 0; i < b->cnt; ++i) out_pids[i] = b->pids[i];
     }
-    SC_HOT_INC(g_w1_opinion_hits);
+    if (g_cfg.log_bench) SC_HOT_INC(g_w1_opinion_hits);
 
     if (g_cfg.verify_mode) {
-        int32_t vpids[10]{}, vsum = 0, vext = 0, vcnt = 0;
-        orig_fn(vpids, list_ptr, &vsum, &vext, &vcnt, unused_arg6, target_tag);
-        bool eq = (vsum == *out_sum && vext == *out_extra && vcnt == *out_cnt);
-        for (int32_t i = 0; eq && i < vcnt; ++i) {
-            if (vpids[i] != out_pids[i]) eq = false;
-        }
-        if (!eq) {
-            LogSimVerifyMismatch(g_w1_mismatches, 1u,
-                "W1_OpinionProv(subj=%d) cid=%d sum=%d/%d cnt=%d/%d ext=%d/%d",
-                IsSubj ? 1 : 0, target_cid, *out_sum, vsum, *out_cnt, vcnt, *out_extra, vext);
-            *out_sum   = vsum;
-            *out_cnt   = vcnt;
-            *out_extra = vext;
-            for (int32_t i = 0; i < vcnt; ++i) out_pids[i] = vpids[i];
-        }
+        Hook_OpinionProvScan_Verify<IsSubj>(orig_fn, out_pids, list_ptr, out_sum, out_extra, out_cnt,
+                                            unused_arg6, target_tag, target_cid);
     }
 }
 
@@ -855,7 +990,13 @@ void InitWave1Hooks(uintptr_t eu4_base) {
         g_w1_cmod_get_installed = InstallHookSpec(eu4::kHookCModGetVal, &Hook_CModGetVal, &g_orig_cmod_getval);
     }
     if (eu4::kHookMt19937Next.rva != 0) {
-        g_w1_mt19937_installed = InstallHookSpec(eu4::kHookMt19937Next, &Hook_Mt19937Next, &g_orig_mt19937);
+        void* stub = EmitMt19937NextStub();
+        if (stub) {
+            g_w1_mt19937_installed = InstallHookSpec(
+                eu4::kHookMt19937Next,
+                reinterpret_cast<FnMt19937Next>(stub),
+                &g_orig_mt19937);
+        }
     }
     if (eu4::kHookIsTradeNodeDownstream.rva != 0) {
         g_w1_trade_dag_installed = InstallHookSpec(eu4::kHookIsTradeNodeDownstream, &Hook_IsTradeNodeDownstream, &g_orig_trade_downstream);
@@ -874,7 +1015,7 @@ void InitWave1Hooks(uintptr_t eu4_base) {
 
     if (g_cfg.log_path[0]) {
         char buf[380];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [Wave1-7Mod] CModAdd=%s CModGet=%s MT19937=%s (avx2=%d) TradeDAG=%s CtryPrune=%s UpdateTrust=%s OpinionProv=%s",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [CModRngTrade] CModAdd=%s CModGet=%s MT19937=%s (avx2=%d) TradeDAG=%s CtryPrune=%s UpdateTrust=%s OpinionProv=%s",
                   g_w1_cmod_add_installed   ? "OK" : "OFF",
                   g_w1_cmod_get_installed   ? "OK" : "OFF",
                   g_w1_mt19937_installed    ? "OK" : "OFF",

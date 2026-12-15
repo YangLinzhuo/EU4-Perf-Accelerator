@@ -37,10 +37,13 @@ using W3WarScoreCache = eng::algo::SeqlockRing<W3WarScoreKey, int32_t, kW3WsSlot
 static_assert(sizeof(W3WarScoreCache::Slot) == 64, "W3WarScoreCache::Slot must fit in one 64B cache line");
 W3WarScoreCache* g_w3_ws_cache = nullptr;
 
-constexpr uint32_t kW3AdjTableBits = 18u;
-constexpr uint32_t kW3AdjKeyBits   = 37u;
+constexpr uint32_t kW3AdjTableBits      = 18u;
+constexpr uint32_t kW3AdjCoresTableBits = 18u;
+constexpr uint32_t kW3AdjKeyBits        = 37u;
 using W3AdjDepthCache = eng::algo::AtomicEpochBitCache<kW3AdjTableBits, kW3AdjKeyBits>;
-W3AdjDepthCache* g_w3_adj_cache = nullptr;
+using W3AdjCoresCache = eng::algo::AtomicEpochBitCache<kW3AdjCoresTableBits, kW3AdjKeyBits>;
+W3AdjDepthCache* g_w3_adj_cache       = nullptr;
+W3AdjCoresCache* g_w3_adj_cores_cache = nullptr;
 
 struct W3AiProvWeightKey {
     uint64_t  state_ep    = 0;
@@ -69,11 +72,23 @@ __forceinline uint64_t PackAdjDepthKeyImpl(uint16_t prov_id, uint8_t rem_depth, 
            static_cast<uint64_t>(inc_cores != 0u ? 1u : 0u);
 }
 
-__forceinline uint64_t ComputeW3AdjRawEpoch(const std::atomic<uint64_t>* ow_ext,
-                                            const std::atomic<uint64_t>* cc_ext) noexcept {
+// Proven from eu4.exe +0xA22140 disassembly:
+//   - include_cores == 0 reads ONLY static map adjacency/flags + prov+0x468 (owner).
+//     Exact epoch: session + strict owner mutations (ProvSetOwner1/2/3 + ChangeTags + ProvReset).
+//     Never invalidated by daily/monthly ticks, mil access, diplo, or core/claim edits!
+//   - include_cores != 0 also reads cores (+0x490), claims (+0x4C0), and perm-claims (+0x4A8).
+//     Keep g_global_epoch + cc_ext for 0-stale guarantee on perm-claims, while dropping g_mil_epoch.
+__forceinline uint64_t ComputeW3AdjOwnerOnlyEpoch(const std::atomic<uint64_t>* ow_ext) noexcept {
+    return g_session_epoch.load(std::memory_order_acquire)
+         + g_prov_owner_strict_epoch.load(std::memory_order_acquire)
+         + (ow_ext ? ow_ext->load(std::memory_order_acquire) : 0ULL);
+}
+
+__forceinline uint64_t ComputeW3AdjWithCoresEpoch(const std::atomic<uint64_t>* ow_ext,
+                                                  const std::atomic<uint64_t>* cc_ext) noexcept {
     return static_cast<uint64_t>(g_global_epoch.load(std::memory_order_acquire))
-         + static_cast<uint64_t>(g_mil_epoch.load(std::memory_order_acquire))
-         + g_prov_owner_local_epoch.load(std::memory_order_acquire)
+         + g_session_epoch.load(std::memory_order_acquire)
+         + g_prov_owner_strict_epoch.load(std::memory_order_acquire)
          + (ow_ext ? ow_ext->load(std::memory_order_acquire) : 0ULL)
          + (cc_ext ? cc_ext->load(std::memory_order_acquire) : 0ULL);
 }
@@ -257,7 +272,8 @@ uint8_t __fastcall Hook_IsWithinAdjDepth(const void* prov, int32_t cur_depth, in
     const int64_t rem64 = (cur_depth < max_depth)
         ? (static_cast<int64_t>(max_depth) - static_cast<int64_t>(cur_depth))
         : 0LL;
-    if (pid < 0 || pid >= 65536 || rem64 < 0LL || rem64 >= 16LL) {
+    // Bypass cache for recursive rem64 == 0 leaf calls (cheap direct check; avoids thrashing expensive rem >= 1 sea-BFS entries!).
+    if (pid < 0 || pid >= 65536 || rem64 <= 0LL || rem64 >= 16LL) {
         return g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
     }
 
@@ -265,12 +281,51 @@ uint8_t __fastcall Hook_IsWithinAdjDepth(const void* prov, int32_t cur_depth, in
         return g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
     }
 
-    const uint64_t raw_ep = ComputeW3AdjRawEpoch(ow_ext, cc_ext);
     const uint16_t cid    = static_cast<uint16_t>(country_tag >> 32);
     const uint8_t  inc    = (include_cores != 0u) ? 1u : 0u;
     const uint64_t key37  = PackAdjDepthKeyImpl(static_cast<uint16_t>(pid), static_cast<uint8_t>(rem64), cid, inc);
 
-    const W3AdjDepthCache::Snapshot snap = g_w3_adj_cache->Prepare(raw_ep, key37);
+    if (inc == 0u) {
+        const uint64_t raw_ep = ComputeW3AdjOwnerOnlyEpoch(ow_ext);
+        const W3AdjDepthCache::Snapshot snap = g_w3_adj_cache->Prepare(raw_ep, key37);
+        if (!snap.valid) {
+            return g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
+        }
+        if (g_cfg.log_bench) SC_HOT_INC(g_w3_adj_calls);
+
+        uint8_t cached = 0;
+        if (g_w3_adj_cache->TryLookup(snap, cached) &&
+            g_mil_mut_depth.load(std::memory_order_acquire) == 0 &&
+            ComputeW3AdjOwnerOnlyEpoch(ow_ext) == raw_ep) {
+            if (g_cfg.log_bench) SC_HOT_INC(g_w3_adj_hits);
+            if (g_cfg.verify_mode) {
+                ++tl_w3_verifying;
+                const uint8_t orig_r = g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
+                --tl_w3_verifying;
+                if (orig_r != cached) {
+                    LogSimVerifyMismatch(g_w3_mismatches, 1u,
+                        "W3_AdjDepth pid=%d rem=%lld cid=%u inc=0 cached=%u orig=%u",
+                        pid, static_cast<long long>(rem64), static_cast<unsigned>(cid),
+                        static_cast<unsigned>(cached), static_cast<unsigned>(orig_r));
+                }
+                return orig_r;
+            }
+            return cached;
+        }
+
+        const uint8_t res = g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
+        if (g_mil_mut_depth.load(std::memory_order_acquire) == 0 &&
+            ComputeW3AdjOwnerOnlyEpoch(ow_ext) == raw_ep) {
+            g_w3_adj_cache->Store(snap, res);
+        }
+        return res;
+    }
+
+    if (!g_w3_adj_cores_cache) {
+        return g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
+    }
+    const uint64_t raw_ep = ComputeW3AdjWithCoresEpoch(ow_ext, cc_ext);
+    const W3AdjCoresCache::Snapshot snap = g_w3_adj_cores_cache->Prepare(raw_ep, key37);
     if (!snap.valid) {
         return g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
     }
@@ -278,9 +333,9 @@ uint8_t __fastcall Hook_IsWithinAdjDepth(const void* prov, int32_t cur_depth, in
     if (g_cfg.log_bench) SC_HOT_INC(g_w3_adj_calls);
 
     uint8_t cached = 0;
-    if (g_w3_adj_cache->TryLookup(snap, cached) &&
+    if (g_w3_adj_cores_cache->TryLookup(snap, cached) &&
         g_mil_mut_depth.load(std::memory_order_acquire) == 0 &&
-        ComputeW3AdjRawEpoch(ow_ext, cc_ext) == raw_ep) {
+        ComputeW3AdjWithCoresEpoch(ow_ext, cc_ext) == raw_ep) {
         if (g_cfg.log_bench) SC_HOT_INC(g_w3_adj_hits);
         if (g_cfg.verify_mode) {
             ++tl_w3_verifying;
@@ -288,8 +343,8 @@ uint8_t __fastcall Hook_IsWithinAdjDepth(const void* prov, int32_t cur_depth, in
             --tl_w3_verifying;
             if (orig_r != cached) {
                 LogSimVerifyMismatch(g_w3_mismatches, 1u,
-                    "W3_AdjDepth pid=%d rem=%lld cid=%u inc=%u cached=%u orig=%u",
-                    pid, static_cast<long long>(rem64), static_cast<unsigned>(cid), static_cast<unsigned>(inc),
+                    "W3_AdjDepth pid=%d rem=%lld cid=%u inc=1 cached=%u orig=%u",
+                    pid, static_cast<long long>(rem64), static_cast<unsigned>(cid),
                     static_cast<unsigned>(cached), static_cast<unsigned>(orig_r));
             }
             return orig_r;
@@ -299,8 +354,8 @@ uint8_t __fastcall Hook_IsWithinAdjDepth(const void* prov, int32_t cur_depth, in
 
     const uint8_t res = g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
     if (g_mil_mut_depth.load(std::memory_order_acquire) == 0 &&
-        ComputeW3AdjRawEpoch(ow_ext, cc_ext) == raw_ep) {
-        g_w3_adj_cache->Store(snap, res);
+        ComputeW3AdjWithCoresEpoch(ow_ext, cc_ext) == raw_ep) {
+        g_w3_adj_cores_cache->Store(snap, res);
     }
     return res;
 }
@@ -409,10 +464,13 @@ int64_t* __fastcall Hook_CalcAiProvWeight(const void* prov, int64_t* out_val, ui
 
 void OnWave3SessionReset() {
     g_ai_prov_desire_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    const std::atomic<uint64_t>* ow_ext = g_ext_prov_owner_dirty.load(std::memory_order_acquire);
+    const std::atomic<uint64_t>* cc_ext = g_ext_prov_cc_dirty.load(std::memory_order_acquire);
     if (g_w3_adj_cache) {
-        const std::atomic<uint64_t>* ow_ext = g_ext_prov_owner_dirty.load(std::memory_order_acquire);
-        const std::atomic<uint64_t>* cc_ext = g_ext_prov_cc_dirty.load(std::memory_order_acquire);
-        g_w3_adj_cache->Reset(ComputeW3AdjRawEpoch(ow_ext, cc_ext));
+        g_w3_adj_cache->Reset(ComputeW3AdjOwnerOnlyEpoch(ow_ext));
+    }
+    if (g_w3_adj_cores_cache) {
+        g_w3_adj_cores_cache->Reset(ComputeW3AdjWithCoresEpoch(ow_ext, cc_ext));
     }
 }
 
@@ -433,12 +491,13 @@ void InitWave3Hooks(uintptr_t eu4_base) {
         }
     }
     if (eu4::kHookIsWithinAdjDepth.rva != 0) {
-        g_w3_adj_cache = new W3AdjDepthCache();
+        g_w3_adj_cache       = new W3AdjDepthCache();
+        g_w3_adj_cores_cache = new W3AdjCoresCache();
         OnWave3SessionReset();
         g_w3_adj_installed = InstallHookSpec(eu4::kHookIsWithinAdjDepth, &Hook_IsWithinAdjDepth, &g_orig_w3_is_within_adj);
         if (!g_w3_adj_installed) {
-            delete g_w3_adj_cache;
-            g_w3_adj_cache = nullptr;
+            delete g_w3_adj_cache;       g_w3_adj_cache       = nullptr;
+            delete g_w3_adj_cores_cache; g_w3_adj_cores_cache = nullptr;
         }
     }
     if (eu4::kHookCalcAiProvWeight.rva != 0 && g_prov_dev_slots != nullptr) {
@@ -465,8 +524,9 @@ void ShutdownWave3Hooks(bool process_terminating) {
     g_w3_adj_installed = false;
     g_w3_aiw_installed = false;
     if (!process_terminating) {
-        delete g_w3_ws_cache;  g_w3_ws_cache  = nullptr;
-        delete g_w3_adj_cache; g_w3_adj_cache = nullptr;
-        delete g_w3_aiw_cache; g_w3_aiw_cache = nullptr;
+        delete g_w3_ws_cache;        g_w3_ws_cache        = nullptr;
+        delete g_w3_adj_cache;       g_w3_adj_cache       = nullptr;
+        delete g_w3_adj_cores_cache; g_w3_adj_cores_cache = nullptr;
+        delete g_w3_aiw_cache;       g_w3_aiw_cache       = nullptr;
     }
 }

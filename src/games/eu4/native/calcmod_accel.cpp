@@ -52,7 +52,11 @@ bool               g_dispatcher_installed = false;
 FnSlot   g_orig_slots[kNumSlots]{};
 FnSlot   g_active_slots[kNumSlots]{};
 
-std::atomic<uint64_t> g_pass2_calls{0};
+// Read-hot daily epoch isolated onto its own 64B cache line (written once/day, read on every CalcMod call).
+alignas(64) std::atomic<uint32_t> g_day_epoch{1};
+
+// Write-hot telemetry counters isolated from read-mostly state.
+alignas(64) std::atomic<uint64_t> g_pass2_calls{0};
 std::atomic<uint64_t> g_slot4_fast{0};
 std::atomic<uint64_t> g_slot7_fast{0};
 std::atomic<uint64_t> g_slot17_fast{0};
@@ -60,14 +64,21 @@ std::atomic<uint64_t> g_slot18_fast{0};
 std::atomic<uint64_t> g_slot28_fast{0};
 std::atomic<uint64_t> g_slot38_fast{0};
 std::atomic<uint64_t> g_slot38_atwar{0};
-std::atomic<uint64_t> g_slot48_fast{0};
+alignas(64) std::atomic<uint64_t> g_slot48_fast{0};
 std::atomic<uint64_t> g_slot80_fast{0};
 std::atomic<uint64_t> g_slot82_fast{0};
 std::atomic<uint64_t> g_slot111_fast{0};
 std::atomic<uint64_t> g_slot18_hidden_hits{0};
+std::atomic<uint64_t> g_wn_s27_skips{0};
 std::atomic<uint64_t> g_verify_mismatches{0};
 std::atomic<uint32_t> g_verify_logged{0};
-std::atomic<uint32_t> g_day_epoch{1};
+
+#define CM_HOT_INC(atom_var) do { \
+    if (g_cfg.log_bench) { \
+        thread_local uint32_t tl_cm_ = 0; \
+        if ((++tl_cm_ & 63u) == 0u) (atom_var).fetch_add(64u, std::memory_order_relaxed); \
+    } \
+} while (0)
 
 // Thread-local per-(session, day) 22-DLC disabled modifier kind bitmask (for Slot 17 0x43F000 bypass).
 // Re-queried cleanly on every session/day change so SP->MP host DLC overrides & TLS state can never go stale.
@@ -411,7 +422,7 @@ void __fastcall FastSlot4_PatriarchAuth(SModContext* ctx) {
 
     const uint8_t* rel = *reinterpret_cast<const uint8_t* const*>(country + 0xF30);
     if (!rel || rel[0x113] == 0) {
-        g_slot4_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot4_fast);
         return;
     }
 
@@ -435,7 +446,7 @@ void __fastcall FastSlot4_PatriarchAuth(SModContext* ctx) {
             }
         }
     }
-    g_slot4_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot4_fast);
 
     if (g_cfg.verify_mode) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[4], "Slot4");
 }
@@ -470,7 +481,7 @@ void __fastcall FastSlot17_CountryFlagsMods(SModContext* ctx) {
 
     const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(country + 0x1F0);
     if (!node) {
-        g_slot17_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot17_fast);
         return;
     }
 
@@ -506,7 +517,7 @@ void __fastcall FastSlot17_CountryFlagsMods(SModContext* ctx) {
         }
         node = next;
     }
-    g_slot17_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot17_fast);
 
     if (g_cfg.verify_mode && use_direct) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[17], "Slot17");
 }
@@ -534,7 +545,7 @@ void __fastcall FastSlot80_TradingIn(SModContext* ctx) {
     const uintptr_t end_addr = *reinterpret_cast<const uintptr_t*>(db + 0x18);
     int64_t cnt = static_cast<int32_t>((end_addr - beg_addr) >> 3);
     if (cnt <= 1) {
-        g_slot80_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot80_fast);
         return;
     }
 
@@ -560,7 +571,7 @@ void __fastcall FastSlot80_TradingIn(SModContext* ctx) {
             fn_cmod_add(dst_mod, good + 0xB8);
         }
     }
-    g_slot80_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot80_fast);
 
     if (g_cfg.verify_mode && use_direct) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[80], "Slot80");
 }
@@ -581,7 +592,7 @@ void __fastcall FastSlot48_PowerProj(SModContext* ctx) {
 
     int32_t pp = *reinterpret_cast<const int32_t*>(country + 0x227C);
     if (pp == 0) {
-        g_slot48_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot48_fast);
         return;
     }
 
@@ -607,7 +618,7 @@ void __fastcall FastSlot48_PowerProj(SModContext* ctx) {
             }
         }
     }
-    g_slot48_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot48_fast);
 
     if (g_cfg.verify_mode) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[48], "Slot48");
 }
@@ -656,7 +667,7 @@ void __fastcall FastSlot82_Prof(SModContext* ctx) {
     auto fn_has_lo = reinterpret_cast<uint8_t(__fastcall*)(const void*)>(vt_lo[0x90 / sizeof(void*)]);
     auto fn_has_hi = reinterpret_cast<uint8_t(__fastcall*)(const void*)>(vt_hi[0x90 / sizeof(void*)]);
     if (!fn_has_lo(low_mod) || !fn_has_hi(high_mod)) {
-        g_slot82_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot82_fast);
         return;
     }
 
@@ -719,7 +730,7 @@ void __fastcall FastSlot82_Prof(SModContext* ctx) {
     if (scope_ready) {
         fn_scope_dtor(scope_buf);
     }
-    g_slot82_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot82_fast);
 
     if (g_cfg.verify_mode) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[82], "Slot82");
 }
@@ -849,7 +860,7 @@ void __fastcall FastSlot28_TechIdeas(SModContext* ctx) {
             }
         }
     }
-    g_slot28_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot28_fast);
 
     if (g_cfg.verify_mode) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[28], "Slot28");
 }
@@ -860,7 +871,7 @@ void __fastcall FastSlot111_Subjects(SModContext* ctx) {
         const uint64_t beg = *reinterpret_cast<const uint64_t*>(country + 0x1A18);
         const uint64_t end = *reinterpret_cast<const uint64_t*>(country + 0x1A20);
         if (beg == end) {
-            g_slot111_fast.fetch_add(1u, std::memory_order_relaxed);
+            CM_HOT_INC(g_slot111_fast);
             return;
         }
     }
@@ -877,7 +888,7 @@ void __fastcall FastSlot7_TimedMods(SModContext* ctx) {
 
     int32_t cnt = *reinterpret_cast<const int32_t*>(country + 0x9AD4);
     if (cnt <= 0) {
-        g_slot7_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot7_fast);
         return;
     }
 
@@ -902,7 +913,7 @@ void __fastcall FastSlot7_TimedMods(SModContext* ctx) {
             DirectAddCModToDense(dst_mod, src_mod);
         }
     }
-    g_slot7_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot7_fast);
 
     if (g_cfg.verify_mode) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[7], "Slot7");
 }
@@ -1161,7 +1172,7 @@ void __fastcall FastSlot18_Estates(SModContext* ctx) {
     ++tl_slot18_depth;
     RunFastSlot18Body(ctx);
     --tl_slot18_depth;
-    g_slot18_fast.fetch_add(1u, std::memory_order_relaxed);
+    CM_HOT_INC(g_slot18_fast);
 
     if (g_cfg.verify_mode) vsnap.VerifyAgainstOrig(ctx, dst_mod, g_orig_slots[18], "Slot18");
 }
@@ -1224,7 +1235,7 @@ void __fastcall FastSlot38_OwnedProv(SModContext* ctx) {
                 DirectAddCModToDense(dst_mod, pm);
             }
         }
-        g_slot38_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot38_fast);
     } else {
         int32_t total_eff = 0;
         int32_t blk_eff   = 0;
@@ -1299,7 +1310,7 @@ void __fastcall FastSlot38_OwnedProv(SModContext* ctx) {
                 }
             }
         }
-        g_slot38_fast.fetch_add(1u, std::memory_order_relaxed);
+        CM_HOT_INC(g_slot38_fast);
         g_slot38_atwar.fetch_add(1u, std::memory_order_relaxed);
     }
 
@@ -1307,9 +1318,47 @@ void __fastcall FastSlot38_OwnedProv(SModContext* ctx) {
 }
 
 void __fastcall Run120Slots_Hook(SModContext* ctx) {
-    g_pass2_calls.fetch_add(1u, std::memory_order_relaxed);
-    for (uint32_t i = 0; i < kNumSlots; ++i) {
-        g_active_slots[i](ctx);
+    CM_HOT_INC(g_pass2_calls);
+    const uint8_t* c = (ctx && !g_cfg.verify_mode) ? ctx->country : nullptr;
+    if (!c) {
+        for (uint32_t i = 0; i < kNumSlots; ++i) {
+            g_active_slots[i](ctx);
+        }
+        return;
+    }
+
+    // Exact proven-noop skip bitmask for 120-slot CalcModifiers dispatcher.
+    // Every skipped slot's first instructions in eu4.exe return immediately under these exact guards!
+    uint64_t skip_lo = 0ULL;
+    uint64_t skip_hi = 0ULL;
+    const int32_t owned = *reinterpret_cast<const int32_t*>(c + 0x1344u);
+    const bool is_dead  = (owned == 0 && c[0x26u] != 7u);
+    const uint8_t f2883 = c[0x2883u];
+    const uint8_t atwar = c[0x289Bu];
+
+    if (f2883 == 0u)                                                 skip_lo |= (1ULL << 14); // 0x92EB90
+    if (*reinterpret_cast<const int32_t*>(c + 0x21A8u) == 0)         skip_lo |= (1ULL << 23); // 0x9304D0
+    if (is_dead || c[0x2891u] == 0u)                                 skip_lo |= (1ULL << 32); // 0x932990
+    if (c[0xD08u] == 0u || atwar == 0u)                              skip_lo |= (1ULL << 41); // 0x9338D0
+    if (owned <= 0)                                                  skip_lo |= (1ULL << 46); // 0x933B00
+    if (f2883 != 0u || atwar == 0u)                                  skip_lo |= (1ULL << 54); // 0x934590
+
+    const auto* tribal = *reinterpret_cast<const uint8_t* const*>(c + 0x9A78u);
+    if (!tribal || *reinterpret_cast<void* const*>(tribal + 0x48u) == nullptr) {
+        skip_hi |= (1ULL << (70 - 64)); // 0x935FF0 -> 0x373BC0 (avoids shared_ptr atomic refcount!)
+    }
+    if (*reinterpret_cast<void* const*>(c + 0x24C8u) == nullptr) {
+        skip_hi |= (1ULL << (105 - 64)); // 0x930510
+    }
+    if (*reinterpret_cast<const uint64_t*>(c + 0x1A18u) == *reinterpret_cast<const uint64_t*>(c + 0x1A20u)) {
+        skip_hi |= (1ULL << (111 - 64)); // FastSlot111_Subjects
+    }
+
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if ((skip_lo & (1ULL << i)) == 0ULL) g_active_slots[i](ctx);
+    }
+    for (uint32_t i = 64u; i < kNumSlots; ++i) {
+        if ((skip_hi & (1ULL << (i - 64u))) == 0ULL) g_active_slots[i](ctx);
     }
 }
 
@@ -1335,6 +1384,10 @@ FnProvCalcSlot  g_orig_prov_s12   = nullptr;
 FnProvCalcSlot  g_orig_prov_s15   = nullptr;
 FnProvCalcSlot  g_orig_prov_s21   = nullptr;
 FnProvCalcSlot  g_orig_prov_s22   = nullptr;
+FnProvCalcSlot  g_orig_prov_s26   = nullptr;
+FnProvCalcSlot  g_orig_prov_s33   = nullptr;
+using FnS33_A07320 = int32_t*(__fastcall*)(const void* prov, int32_t* out, const int32_t* mod_val);
+FnS33_A07320    fn_s33_a07320     = nullptr;
 FnGetStaticMods fn_get_static_mod = nullptr;
 FnCtryCheckU8   fn_s15_ctry_40d2b0 = nullptr;
 const uint8_t*  g_s22_dlc_en_ptr   = nullptr;
@@ -1343,6 +1396,8 @@ bool            g_prov_s12_installed = false;
 bool            g_prov_s15_installed = false;
 bool            g_prov_s21_installed = false;
 bool            g_prov_s22_installed = false;
+bool            g_prov_s26_installed = false;
+bool            g_prov_s33_installed = false;
 
 constexpr uint32_t kSnapRingSz   = 32;
 constexpr uint32_t kSnapRingMask = kSnapRingSz - 1u;
@@ -2315,6 +2370,92 @@ void __fastcall Hook_ProvCalcS22(ProvCalcCtx* ctx) {
     }
 }
 
+// ProvCalcS26 (+0x95FD00, slot 26 in ProvCalc36) — check owner_c+0x17C4 <= 0 FIRST,
+// bypassing DLC/TLS check + GetStaticModifiers() + virtual call [sm+0x410]->vtable+0x90!
+void __fastcall Hook_ProvCalcS26(ProvCalcCtx* ctx) {
+    if (!ctx || !ctx->owner_c) {
+        g_orig_prov_s26(ctx);
+        return;
+    }
+    const auto* oc = reinterpret_cast<const uint8_t*>(ctx->owner_c);
+    if (*reinterpret_cast<const int32_t*>(oc + 0x17C4u) <= 0) {
+        if (g_cfg.verify_mode && ctx->pm) {
+            ProvSlotVerifySnapshot vsnap{};
+            auto* pm_cmod = reinterpret_cast<uint8_t*>(ctx->pm) + 0x10;
+            vsnap.CaptureBefore(pm_cmod);
+            const int32_t pid = ctx->prov ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(ctx->prov) + 0x20) : 0;
+            vsnap.VerifyAgainstOrig(pm_cmod, ctx, g_orig_prov_s26, "ProvCalcS26", pid);
+        }
+        return;
+    }
+    g_orig_prov_s26(ctx);
+}
+
+// ProvCalcS33 (+0x95F9A0, slot 33 in ProvCalc36) — read mod_id 0x0A directly
+// from ctx->pm+0x10 flat table (avoiding 0x8E6BD0 call) and early-out when val <= 0!
+void __fastcall Hook_ProvCalcS33(ProvCalcCtx* ctx) {
+    if (!ctx || !ctx->pm || !ctx->prov || !fn_s33_a07320 || !eu4::RVA_g_ModDefTable) {
+        g_orig_prov_s33(ctx);
+        return;
+    }
+    auto* pm_cmod = reinterpret_cast<uint8_t*>(ctx->pm) + 0x10;
+    const auto* pairs = *reinterpret_cast<const int32_t* const*>(pm_cmod + 0x58u);
+    int32_t raw = 0;
+    if (pm_cmod[0x10u] != 0u) {
+        if (pairs) raw = pairs[0x0A * 2 + 1];
+    } else {
+        const int32_t sz = *reinterpret_cast<const int32_t*>(pm_cmod + 0x64u);
+        if (sz > 0 && pairs) {
+            for (int32_t i = 0; i < sz; ++i) {
+                if (pairs[static_cast<int64_t>(i) * 2] == 0x0A) {
+                    raw = pairs[static_cast<int64_t>(i) * 2 + 1];
+                    break;
+                }
+            }
+        }
+    }
+    int32_t mod_val = raw;
+    const uintptr_t def_tbl = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_ModDefTable);
+    void* clamp_obj = def_tbl
+        ? *reinterpret_cast<void* const*>(def_tbl + static_cast<uint64_t>(0x0Au) * 96ULL + 0x40ULL)
+        : nullptr;
+    if (clamp_obj) {
+        using FnClamp = void(__fastcall*)(void*, int32_t*, const void*, const int32_t*);
+        auto* vt = *reinterpret_cast<void* const* const*>(clamp_obj);
+        reinterpret_cast<FnClamp>(vt[1])(clamp_obj, &mod_val, pm_cmod, &raw);
+    }
+
+    int32_t val = 0;
+    fn_s33_a07320(ctx->prov, &val, &mod_val);
+    if (val <= 0) {
+        if (g_cfg.verify_mode) {
+            ProvSlotVerifySnapshot vsnap{};
+            vsnap.CaptureBefore(pm_cmod);
+            const int32_t pid = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(ctx->prov) + 0x20);
+            vsnap.VerifyAgainstOrig(pm_cmod, ctx, g_orig_prov_s33, "ProvCalcS33", pid);
+        }
+        return;
+    }
+    g_orig_prov_s33(ctx);
+}
+
+// ProvCalc36[27] (+0x95FE20 -> +0xB44F50) — skip std::unordered_set heap alloc/free
+// when the small array count *(int32_t*)(rcx + 0x14) == 0 (proven 100% no-op in 0xB44F50!).
+using FnProvCalcS27 = void(__fastcall*)(void* list_obj, void* a2, void* a3, void* a4);
+FnProvCalcS27 g_orig_prov_s27      = nullptr;
+bool          g_prov_s27_installed = false;
+
+void __fastcall Hook_ProvCalcS27(void* list_obj, void* a2, void* a3, void* a4) {
+    if (list_obj && *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(list_obj) + 0x14u) == 0) {
+        g_wn_s27_skips.fetch_add(1u, std::memory_order_relaxed);
+        if (g_cfg.verify_mode) {
+            g_orig_prov_s27(list_obj, a2, a3, a4);
+        }
+        return;
+    }
+    g_orig_prov_s27(list_obj, a2, a3, a4);
+}
+
 }
 
 void NotifyCalcModDayTick() {
@@ -2424,17 +2565,35 @@ bool InitCalcModAccel(uintptr_t eu4_base, const CalcModAccelConfig& cfg) {
                 g_prov_s22_installed = eu4::InstallNear5Typed(eu4_base, eu4::kHookProvCalcS22, &Hook_ProvCalcS22, &g_orig_prov_s22);
             }
         }
+        if (eu4::kHookProvCalcS26.rva && eu4::kHookProvCalcS26.near_len >= 5u &&
+            perf_hook::CheckPrologue(eu4_base + eu4::kHookProvCalcS26.rva,
+                                     eu4::kHookProvCalcS26.prologue, eu4::kHookProvCalcS26.len)) {
+            g_prov_s26_installed = eu4::InstallNear5Typed(eu4_base, eu4::kHookProvCalcS26, &Hook_ProvCalcS26, &g_orig_prov_s26);
+        }
+        if (eu4::kHookProvCalcS33.rva && eu4::kHookProvCalcS33.near_len >= 5u && eu4::RVA_Fn_S33_A07320 &&
+            perf_hook::CheckPrologue(eu4_base + eu4::kHookProvCalcS33.rva,
+                                     eu4::kHookProvCalcS33.prologue, eu4::kHookProvCalcS33.len)) {
+            fn_s33_a07320 = reinterpret_cast<FnS33_A07320>(eu4_base + eu4::RVA_Fn_S33_A07320);
+            g_prov_s33_installed = eu4::InstallNear5Typed(eu4_base, eu4::kHookProvCalcS33, &Hook_ProvCalcS33, &g_orig_prov_s33);
+        }
+        if (eu4::kHookProvCalcS27.rva && eu4::kHookProvCalcS27.near_len >= 5u &&
+            perf_hook::CheckPrologue(eu4_base + eu4::kHookProvCalcS27.rva,
+                                     eu4::kHookProvCalcS27.prologue, eu4::kHookProvCalcS27.len)) {
+            g_prov_s27_installed = eu4::InstallNear5Typed(eu4_base, eu4::kHookProvCalcS27, &Hook_ProvCalcS27, &g_orig_prov_s27);
+        }
     }
 
     if (cfg.log_path[0]) {
-        char buf[480];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [CalcModAccel] 120-Slot Dispatcher=OK (S4=%d S7=%d S17=%d S18=%d S28=%d S38=%d S48=%d S80=%d S82=%d S111=%d, ProvS12=%s S15=%s S21=%s S22=%s, ver=%d)",
+        char buf[512];
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [CalcModAccel] 120-Slot Dispatcher=OK (S4=%d S7=%d S17=%d S18=%d S28=%d S38=%d S48=%d S80=%d S82=%d S111=%d, ProvS12=%s S15=%s S21=%s S22=%s S26=%s S27=%s S33=%s, ver=%d)",
                   cfg.fast_slot4_ai ? 1 : 0, cfg.fast_slot7_ai ? 1 : 0, cfg.fast_slot17 ? 1 : 0,
                   cfg.fast_slot18_ai ? 1 : 0, cfg.fast_slot28_ai ? 1 : 0, cfg.fast_slot38 ? 1 : 0,
                   cfg.fast_slot48_ai ? 1 : 0, cfg.fast_slot80 ? 1 : 0, cfg.fast_slot82_ai ? 1 : 0,
                   cfg.fast_slot111 ? 1 : 0,
                   g_prov_s12_installed ? "OK" : "OFF", g_prov_s15_installed ? "OK" : "OFF",
                   g_prov_s21_installed ? "OK" : "OFF", g_prov_s22_installed ? "OK" : "OFF",
+                  g_prov_s26_installed ? "OK" : "OFF", g_prov_s27_installed ? "OK" : "OFF",
+                  g_prov_s33_installed ? "OK" : "OFF",
                   cfg.verify_mode ? 1 : 0);
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
@@ -2448,6 +2607,9 @@ void ShutdownCalcModAccel(bool process_terminating) {
     g_prov_s15_installed   = false;
     g_prov_s21_installed   = false;
     g_prov_s22_installed   = false;
+    g_prov_s26_installed   = false;
+    g_prov_s27_installed   = false;
+    g_prov_s33_installed   = false;
 }
 
 CalcModAccelStats GetCalcModAccelStats() {
@@ -2465,6 +2627,7 @@ CalcModAccelStats GetCalcModAccelStats() {
     s.slot82_fast_calls  = g_slot82_fast.load(std::memory_order_relaxed);
     s.slot111_fast_calls = g_slot111_fast.load(std::memory_order_relaxed);
     s.slot18_hidden_hits = g_slot18_hidden_hits.load(std::memory_order_relaxed);
+    s.wn_s27_skips       = g_wn_s27_skips.load(std::memory_order_relaxed);
     s.verify_mismatches  = g_verify_mismatches.load(std::memory_order_relaxed);
     return s;
 }

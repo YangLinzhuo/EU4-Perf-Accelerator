@@ -231,8 +231,14 @@ struct GovNameExtractAcc {
     int8_t   req_is_eoc = -1;
     int8_t   req_rev_target = -1;
     int8_t   req_at_war = -1;
+    int8_t   req_uses_doom = -1;
+    void*    req_relig_enabled = nullptr;
+    int8_t   req_relig_enabled_want = -1;
     uint16_t req_cflag_id = 0xFFFFu;
     uint16_t req_gflag_id = 0xFFFFu;
+    uint16_t forb_cflag_id = 0xFFFFu;
+    uint16_t forb_gflag_id = 0xFFFFu;
+    int8_t   req_ai = -1;
 };
 
 inline bool TryReadStaticGovCat(const uint8_t* tb, int32_t& out_cat) {
@@ -559,6 +565,40 @@ void ExtractGovNameConjunction(void* node, bool force_and, int depth, void* live
         else acc.req_at_war = want;
         return;
     }
+    if (vt == g_vtbl_trig_ai) {
+        int8_t want = tb[0x68] ? 1 : 0;
+        if (acc.req_ai != -1 && acc.req_ai != want) acc.perm_false = true;
+        else acc.req_ai = want;
+        return;
+    }
+    if (g_vtbl_trig_normal_hist && vt == g_vtbl_trig_normal_hist) {
+        if (live_scope) {
+            auto* v = *reinterpret_cast<void* const* const*>(node);
+            if (!reinterpret_cast<FnTrigEval>(v[0x30 / 8])(node, live_scope, 0, 0)) {
+                acc.perm_false = true;
+            }
+        }
+        return;
+    }
+    if (g_vtbl_trig_is_relig_enabled && vt == g_vtbl_trig_is_relig_enabled) {
+        if (live_scope && g_fn_resolve_cult && !acc.req_relig_enabled) {
+            uint8_t* s = tb + 0x68;
+            if (s[0x18] == 0 && s[0x1A] == 0 && s[0x1B] == 0 && s[0x1C] == 0) {
+                void* r = g_fn_resolve_cult(s, live_scope);
+                if (r) {
+                    acc.req_relig_enabled = r;
+                    acc.req_relig_enabled_want = 1;
+                }
+            }
+        }
+        return;
+    }
+    if (g_vtbl_trig_uses_doom && vt == g_vtbl_trig_uses_doom) {
+        int8_t want = tb[0x68] ? 1 : 0;
+        if (acc.req_uses_doom != -1 && acc.req_uses_doom != want) acc.perm_false = true;
+        else acc.req_uses_doom = want;
+        return;
+    }
     if (vt == g_vtbl_not) {
         auto* arr = *reinterpret_cast<void* const* const*>(tb + 0x08);
         int32_t cnt = *reinterpret_cast<const int32_t*>(tb + 0x14);
@@ -585,6 +625,42 @@ void ExtractGovNameConjunction(void* node, bool force_and, int depth, void* live
                 int8_t want = ctb[0x68] ? 0 : 1;
                 if (acc.req_at_war != -1 && acc.req_at_war != want) acc.perm_false = true;
                 else acc.req_at_war = want;
+            } else if (cvt == g_vtbl_trig_ai) {
+                int8_t want = ctb[0x68] ? 0 : 1;
+                if (acc.req_ai != -1 && acc.req_ai != want) acc.perm_false = true;
+                else acc.req_ai = want;
+            } else if (cvt == g_vtbl_has_glob_flag) {
+                if (acc.forb_gflag_id == 0xFFFFu && *reinterpret_cast<const uint64_t*>(ctb + 0x80) == 0ULL) {
+                    const uint16_t fid = *reinterpret_cast<const uint16_t*>(ctb + 0x68);
+                    if (fid != 0xFFFFu) acc.forb_gflag_id = fid;
+                }
+            } else if (cvt == g_vtbl_ctry_flag) {
+                if (acc.forb_cflag_id == 0xFFFFu && *reinterpret_cast<const uint64_t*>(ctb + 0x80) == 0ULL) {
+                    const uint16_t fid = *reinterpret_cast<const uint16_t*>(ctb + 0x68);
+                    if (fid != 0xFFFFu) acc.forb_cflag_id = fid;
+                }
+            } else if (g_vtbl_trig_uses_doom && cvt == g_vtbl_trig_uses_doom) {
+                int8_t want = ctb[0x68] ? 0 : 1;
+                if (acc.req_uses_doom != -1 && acc.req_uses_doom != want) acc.perm_false = true;
+                else acc.req_uses_doom = want;
+            } else if (g_vtbl_trig_normal_hist && cvt == g_vtbl_trig_normal_hist) {
+                if (live_scope) {
+                    auto* cv = *reinterpret_cast<void* const* const*>(arr[0]);
+                    if (reinterpret_cast<FnTrigEval>(cv[0x30 / 8])(arr[0], live_scope, 0, 0)) {
+                        acc.perm_false = true;
+                    }
+                }
+            } else if (g_vtbl_trig_is_relig_enabled && cvt == g_vtbl_trig_is_relig_enabled) {
+                if (live_scope && g_fn_resolve_cult && !acc.req_relig_enabled) {
+                    uint8_t* s = reinterpret_cast<uint8_t*>(arr[0]) + 0x68;
+                    if (s[0x18] == 0 && s[0x1A] == 0 && s[0x1B] == 0 && s[0x1C] == 0) {
+                        void* r = g_fn_resolve_cult(s, live_scope);
+                        if (r) {
+                            acc.req_relig_enabled = r;
+                            acc.req_relig_enabled_want = 0;
+                        }
+                    }
+                }
             }
         }
         return;
@@ -815,7 +891,7 @@ void* __fastcall GovNameFastSelect(void* self_c_void, void* scope) {
     const uint32_t n = static_cast<uint32_t>(end - beg);
 
     if (t_force_native_trig || !g_cfg.fast_event_triggers || !g_cfg.bytecode_triggers ||
-        g_cfg.verify_mode || !self_c_void || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0 ||
+        g_cfg.verify_mode || !self_c_void || AnyFlatBypass() || FastGetLocalVarDepth() > 0 ||
         !EnsureGovNameIndex(beg, n, scope)) {
         return EvalGovNameBruteForce(beg, n, scope);
     }
@@ -1015,6 +1091,19 @@ struct DisasterEntry {
     uint8_t          c_stop   = 0;
     uint8_t          c_end    = 0;
     uint16_t         req_cflag_id = 0xFFFFu;
+    uint16_t         req_gflag_id = 0xFFFFu;
+    void*            req_relig_enabled = nullptr;
+    int8_t           req_relig_enabled_want = -1;
+    int32_t          min_year = -1000000;
+    int32_t          max_year =  1000000;
+    int32_t          min_cities = 0;
+    uint16_t         start_req_cflag_id = 0xFFFFu;
+    uint16_t         start_req_gflag_id = 0xFFFFu;
+    void*            start_req_relig_enabled = nullptr;
+    int8_t           start_req_relig_enabled_want = -1;
+    int32_t          start_min_year = -1000000;
+    int32_t          start_max_year =  1000000;
+    int32_t          start_min_cities = 0;
     std::atomic<uint8_t> comp_state{0};
     std::atomic<uint8_t> mods_state{0};
     std::vector<DisasterModEntry> prog_mods;
@@ -1032,6 +1121,10 @@ struct DisasterBitsetIndex {
     std::vector<uint64_t> mask_any_tag;
     std::vector<uint64_t> mask_subj_0;
     std::vector<uint64_t> mask_subj_1;
+    std::vector<uint64_t> mask_doom_0;
+    std::vector<uint64_t> mask_doom_1;
+    std::vector<uint64_t> mask_war_0;
+    std::vector<uint64_t> mask_war_1;
     std::vector<uint64_t> mask_any_subj_type;
     std::vector<uint64_t> mask_no_reform;
     std::vector<uint64_t> mask_any_gov;
@@ -1047,6 +1140,29 @@ struct DisasterBitsetIndex {
     std::unordered_map<uintptr_t, std::vector<uint64_t>> rg_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> cult_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> cg_masks;
+
+    // Parallel can_start (+0xB0) K-SWI masks (applied strictly when proging[i] == 0).
+    std::vector<uint64_t> start_mask_valid;
+    std::vector<uint64_t> start_mask_any_tag;
+    std::vector<uint64_t> start_mask_subj_0;
+    std::vector<uint64_t> start_mask_subj_1;
+    std::vector<uint64_t> start_mask_doom_0;
+    std::vector<uint64_t> start_mask_doom_1;
+    std::vector<uint64_t> start_mask_war_0;
+    std::vector<uint64_t> start_mask_war_1;
+    std::vector<uint64_t> start_mask_no_reform;
+    std::vector<uint64_t> start_mask_any_gov;
+    std::vector<uint64_t> start_mask_any_relig;
+    std::vector<uint64_t> start_mask_any_rg;
+    std::vector<uint64_t> start_mask_any_cult;
+    std::vector<uint64_t> start_mask_any_cg;
+    std::unordered_map<int32_t, std::vector<uint64_t>>   start_tag_masks;
+    std::unordered_map<int32_t, std::vector<uint64_t>>   start_gov_cat_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> start_reform_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> start_relig_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> start_rg_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> start_cult_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> start_cg_masks;
 };
 
 DisasterBitsetIndex g_dis_idx;
@@ -1146,6 +1262,10 @@ bool EnsureDisasterIndex(void* const* beg, uint32_t n, void* live_scope) {
     g_dis_idx.mask_any_tag.assign(W, 0ULL);
     g_dis_idx.mask_subj_0.assign(W, 0ULL);
     g_dis_idx.mask_subj_1.assign(W, 0ULL);
+    g_dis_idx.mask_doom_0.assign(W, 0ULL);
+    g_dis_idx.mask_doom_1.assign(W, 0ULL);
+    g_dis_idx.mask_war_0.assign(W, 0ULL);
+    g_dis_idx.mask_war_1.assign(W, 0ULL);
     g_dis_idx.mask_any_subj_type.assign(W, 0ULL);
     g_dis_idx.mask_no_reform.assign(W, 0ULL);
     g_dis_idx.mask_any_gov.assign(W, 0ULL);
@@ -1162,13 +1282,38 @@ bool EnsureDisasterIndex(void* const* beg, uint32_t n, void* live_scope) {
     g_dis_idx.cult_masks.clear();
     g_dis_idx.cg_masks.clear();
 
+    g_dis_idx.start_mask_valid.assign(W, 0ULL);
+    g_dis_idx.start_mask_any_tag.assign(W, 0ULL);
+    g_dis_idx.start_mask_subj_0.assign(W, 0ULL);
+    g_dis_idx.start_mask_subj_1.assign(W, 0ULL);
+    g_dis_idx.start_mask_doom_0.assign(W, 0ULL);
+    g_dis_idx.start_mask_doom_1.assign(W, 0ULL);
+    g_dis_idx.start_mask_war_0.assign(W, 0ULL);
+    g_dis_idx.start_mask_war_1.assign(W, 0ULL);
+    g_dis_idx.start_mask_no_reform.assign(W, 0ULL);
+    g_dis_idx.start_mask_any_gov.assign(W, 0ULL);
+    g_dis_idx.start_mask_any_relig.assign(W, 0ULL);
+    g_dis_idx.start_mask_any_rg.assign(W, 0ULL);
+    g_dis_idx.start_mask_any_cult.assign(W, 0ULL);
+    g_dis_idx.start_mask_any_cg.assign(W, 0ULL);
+    g_dis_idx.start_tag_masks.clear();
+    g_dis_idx.start_gov_cat_masks.clear();
+    g_dis_idx.start_reform_masks.clear();
+    g_dis_idx.start_relig_masks.clear();
+    g_dis_idx.start_rg_masks.clear();
+    g_dis_idx.start_cult_masks.clear();
+    g_dis_idx.start_cg_masks.clear();
+
     std::unordered_map<uintptr_t, uint32_t> unindexed_vtbls;
+    std::unordered_map<uintptr_t, uint32_t> start_unindexed_vtbls;
     uint32_t cnt_valid = 0, cnt_tag = 0, cnt_gov = 0, cnt_ref = 0, cnt_subj = 0;
     uint32_t cnt_rel = 0, cnt_rg = 0, cnt_cult = 0, cnt_cg = 0, cnt_cf = 0;
+    uint32_t cnt_doom = 0, cnt_relen = 0, cnt_start_idx = 0;
 
     for (uint32_t i = 0; i < n; ++i) {
         void* obj = beg[i];
-        g_dis_idx.entries[i].obj = obj;
+        DisasterEntry& ent = g_dis_idx.entries[i];
+        ent.obj = obj;
         if (!obj) continue;
         g_dis_idx.ptr_to_idx[obj] = i;
 
@@ -1182,16 +1327,16 @@ bool EnsureDisasterIndex(void* const* beg, uint32_t n, void* live_scope) {
         IndexMaskKeys(acc.has_tag_req, acc.tag_cids, W, i, g_dis_idx.tag_masks, g_dis_idx.mask_any_tag, &cnt_tag);
         IndexMaskKeys(acc.has_gov_req, acc.gov_cats, W, i, g_dis_idx.gov_cat_masks, g_dis_idx.mask_any_gov, &cnt_gov);
 
-        if (acc.req_subj == 0) {
-            ++cnt_subj;
-            SetBit64(g_dis_idx.mask_subj_0, i);
-        } else if (acc.req_subj == 1) {
-            ++cnt_subj;
-            SetBit64(g_dis_idx.mask_subj_1, i);
-        } else {
-            SetBit64(g_dis_idx.mask_subj_0, i);
-            SetBit64(g_dis_idx.mask_subj_1, i);
-        }
+        if (acc.req_subj == 0) { ++cnt_subj; SetBit64(g_dis_idx.mask_subj_0, i); }
+        else if (acc.req_subj == 1) { ++cnt_subj; SetBit64(g_dis_idx.mask_subj_1, i); }
+        else { SetBit64(g_dis_idx.mask_subj_0, i); SetBit64(g_dis_idx.mask_subj_1, i); }
+
+        if (acc.req_uses_doom == 0) { ++cnt_doom; SetBit64(g_dis_idx.mask_doom_0, i); }
+        else if (acc.req_uses_doom == 1) { ++cnt_doom; SetBit64(g_dis_idx.mask_doom_1, i); }
+        else { SetBit64(g_dis_idx.mask_doom_0, i); SetBit64(g_dis_idx.mask_doom_1, i); }
+
+        if (acc.req_at_war != 1) SetBit64(g_dis_idx.mask_war_0, i);
+        if (acc.req_at_war != 0) SetBit64(g_dis_idx.mask_war_1, i);
 
         IndexMaskKeys(acc.has_st_req,    acc.st_ptrs,    W, i, g_dis_idx.subj_type_masks, g_dis_idx.mask_any_subj_type);
         IndexMaskKeys(acc.has_ref_req,   acc.ref_ptrs,   W, i, g_dis_idx.reform_masks,    g_dis_idx.mask_no_reform,     &cnt_ref);
@@ -1200,9 +1345,51 @@ bool EnsureDisasterIndex(void* const* beg, uint32_t n, void* live_scope) {
         IndexMaskKeys(acc.has_cult_req,  acc.cult_ptrs,  W, i, g_dis_idx.cult_masks,      g_dis_idx.mask_any_cult,      &cnt_cult);
         IndexMaskKeys(acc.has_cg_req,    acc.cg_ptrs,    W, i, g_dis_idx.cg_masks,        g_dis_idx.mask_any_cg,        &cnt_cg);
 
-        if (acc.req_cflag_id != 0xFFFFu) {
-            ++cnt_cf;
-            g_dis_idx.entries[i].req_cflag_id = acc.req_cflag_id;
+        if (acc.req_cflag_id != 0xFFFFu) { ++cnt_cf; ent.req_cflag_id = acc.req_cflag_id; }
+        ent.req_gflag_id = acc.req_gflag_id;
+        if (acc.req_relig_enabled) {
+            ++cnt_relen;
+            ent.req_relig_enabled = acc.req_relig_enabled;
+            ent.req_relig_enabled_want = acc.req_relig_enabled_want;
+        }
+        ent.min_year = acc.min_year;
+        ent.max_year = acc.max_year;
+        ent.min_cities = acc.min_cities;
+
+        // Also index can_start (+0xB0) for fast rejection when proging[i] == 0.
+        GovNameExtractAcc sacc{};
+        ExtractGovNameConjunction(reinterpret_cast<uint8_t*>(obj) + 0xB0, true, 0, live_scope, sacc, start_unindexed_vtbls);
+        if (!sacc.perm_false) {
+            SetBit64(g_dis_idx.start_mask_valid, i);
+            IndexMaskKeys(sacc.has_tag_req, sacc.tag_cids, W, i, g_dis_idx.start_tag_masks, g_dis_idx.start_mask_any_tag);
+            IndexMaskKeys(sacc.has_gov_req, sacc.gov_cats, W, i, g_dis_idx.start_gov_cat_masks, g_dis_idx.start_mask_any_gov);
+            if (sacc.req_subj != 1) SetBit64(g_dis_idx.start_mask_subj_0, i);
+            if (sacc.req_subj != 0) SetBit64(g_dis_idx.start_mask_subj_1, i);
+            if (sacc.req_uses_doom != 1) SetBit64(g_dis_idx.start_mask_doom_0, i);
+            if (sacc.req_uses_doom != 0) SetBit64(g_dis_idx.start_mask_doom_1, i);
+            if (sacc.req_at_war != 1) SetBit64(g_dis_idx.start_mask_war_0, i);
+            if (sacc.req_at_war != 0) SetBit64(g_dis_idx.start_mask_war_1, i);
+            IndexMaskKeys(sacc.has_ref_req,   sacc.ref_ptrs,   W, i, g_dis_idx.start_reform_masks, g_dis_idx.start_mask_no_reform);
+            IndexMaskKeys(sacc.has_relig_req, sacc.relig_ptrs, W, i, g_dis_idx.start_relig_masks,  g_dis_idx.start_mask_any_relig);
+            IndexMaskKeys(sacc.has_rg_req,    sacc.rg_ptrs,    W, i, g_dis_idx.start_rg_masks,     g_dis_idx.start_mask_any_rg);
+            IndexMaskKeys(sacc.has_cult_req,  sacc.cult_ptrs,  W, i, g_dis_idx.start_cult_masks,   g_dis_idx.start_mask_any_cult);
+            IndexMaskKeys(sacc.has_cg_req,    sacc.cg_ptrs,    W, i, g_dis_idx.start_cg_masks,     g_dis_idx.start_mask_any_cg);
+            ent.start_req_cflag_id = sacc.req_cflag_id;
+            ent.start_req_gflag_id = sacc.req_gflag_id;
+            ent.start_req_relig_enabled = sacc.req_relig_enabled;
+            ent.start_req_relig_enabled_want = sacc.req_relig_enabled_want;
+            ent.start_min_year = sacc.min_year;
+            ent.start_max_year = sacc.max_year;
+            ent.start_min_cities = sacc.min_cities;
+            if (sacc.has_tag_req || sacc.has_gov_req || sacc.req_subj != -1 || sacc.req_uses_doom != -1 ||
+                sacc.req_at_war != -1 || sacc.has_ref_req || sacc.has_relig_req || sacc.has_rg_req ||
+                sacc.has_cult_req || sacc.has_cg_req || sacc.req_cflag_id != 0xFFFFu ||
+                sacc.req_gflag_id != 0xFFFFu || sacc.req_relig_enabled != nullptr ||
+                sacc.min_year > -1000000 || sacc.max_year < 1000000 || sacc.min_cities > 0) {
+                ++cnt_start_idx;
+            }
+        } else {
+            ++cnt_start_idx;
         }
     }
 
@@ -1214,8 +1401,8 @@ bool EnsureDisasterIndex(void* const* beg, uint32_t n, void* live_scope) {
         char extra[256];
         FormatTopUnindexedVtbls(unindexed_vtbls, extra, sizeof(extra));
         char buf[512];
-        _snprintf_s(buf, sizeof(buf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [Disaster K-SWI 10D] N=%u (valid=%u, tag=%u, gov=%u, ref=%u, subj=%u, rel=%u, rg=%u, cult=%u, cg=%u, cf=%u) | other=[%s]",
-                    n, cnt_valid, cnt_tag, cnt_gov, cnt_ref, cnt_subj, cnt_rel, cnt_rg, cnt_cult, cnt_cg, cnt_cf, extra);
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [Disaster K-SWI 14D+Start] N=%u (valid=%u, tag=%u, gov=%u, ref=%u, subj=%u, doom=%u, rel=%u, relen=%u, rg=%u, cult=%u, cg=%u, cf=%u, start=%u) | other=[%s]",
+                    n, cnt_valid, cnt_tag, cnt_gov, cnt_ref, cnt_subj, cnt_doom, cnt_rel, cnt_relen, cnt_rg, cnt_cult, cnt_cg, cnt_cf, cnt_start_idx, extra);
         LogLine(g_cfg.log_path, buf);
     }
     return true;
@@ -1234,7 +1421,7 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
     auto* act_beg = *reinterpret_cast<void* const* const*>(ctry + 0xC98);
     auto* act_end = *reinterpret_cast<void* const* const*>(ctry + 0xCA0);
     if (t_force_native_trig || !g_cfg.fast_event_triggers || !g_cfg.bytecode_triggers ||
-        g_cfg.verify_mode || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0 ||
+        g_cfg.verify_mode || AnyFlatBypass() || FastGetLocalVarDepth() > 0 ||
         (act_beg != act_end && *reinterpret_cast<void* const*>(g_eu4_base + eu4::RVA_g_FireOnEndMgr) == nullptr)) {
         if (!g_cfg.log_bench) {
             g_orig_update_disasters(ctry_void);
@@ -1252,6 +1439,8 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
     }
 
     LARGE_INTEGER q0{}, q1{};
+    int64_t on_end_qpc = 0;
+    int64_t on_monthly_qpc = 0;
     if (g_cfg.log_bench) QueryPerformanceCounter(&q0);
 
     using FnRngSeed      = uint32_t(__fastcall*)(const char*, uint32_t);
@@ -1323,7 +1512,13 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
         }
         if (!still_active) {
             void* mgr = *reinterpret_cast<void* const*>(g_eu4_base + eu4::RVA_g_FireOnEndMgr);
+            LARGE_INTEGER eq0{}, eq1{};
+            if (g_cfg.log_bench) QueryPerformanceCounter(&eq0);
             fn_on_end(mgr, reinterpret_cast<uint8_t*>(d_obj) + 0x218, sc);
+            if (g_cfg.log_bench) {
+                QueryPerformanceCounter(&eq1);
+                on_end_qpc += (eq1.QuadPart - eq0.QuadPart);
+            }
             g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
             auto* ab2 = *reinterpret_cast<void* const* const*>(ctry + 0xC98);
             auto* ae2 = *reinterpret_cast<void* const* const*>(ctry + 0xCA0);
@@ -1334,6 +1529,14 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
     }
 
     const bool is_subj = (ctry[0x18F7] != 0);
+    const bool is_at_war = (ctry[0x289B] != 0);
+    const bool has_doom_fn = (g_fn_ctry_uses_doom != nullptr);
+    const bool uses_doom = has_doom_fn ? (g_fn_ctry_uses_doom(ctry_void) != 0) : false;
+    const int32_t my_cities = *reinterpret_cast<const int32_t*>(ctry + 0x1FC8);
+    const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    const int32_t cur_year = gs ? GetCurrentYearCached(gs) : 0;
+    const uint16_t* gf_beg = gs ? *reinterpret_cast<const uint16_t* const*>(gs + 0xB48) : nullptr;
+    const uint16_t* gf_end = gs ? *reinterpret_cast<const uint16_t* const*>(gs + 0xB50) : nullptr;
     const uintptr_t subj_type = is_subj ? reinterpret_cast<uintptr_t>(g_fn_get_overlord(ctry_void)) : 0;
     void* ctry_gov = g_fn_get_country_gov(ctry_void);
     const int32_t my_gov_cat = ctry_gov ? g_fn_get_gov_cat(ctry_gov) : -1;
@@ -1343,28 +1546,51 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
     const uintptr_t my_cg    = my_cult  ? *reinterpret_cast<const uintptr_t*>(my_cult + 0xD8) : 0;
 
     const uint64_t* ref_bits[32];
+    const uint64_t* sref_bits[32];
     uint32_t nref_hit = 0;
+    uint32_t nsref_hit = 0;
     const bool ref_overflow = !ForEachCountryReform(ctry, [&](uintptr_t rp) {
         if (const uint64_t* rb = FindMaskPtr(g_dis_idx.reform_masks, rp)) {
             ref_bits[nref_hit++] = rb;
         }
+        if (const uint64_t* srb = FindMaskPtr(g_dis_idx.start_reform_masks, rp)) {
+            sref_bits[nsref_hit++] = srb;
+        }
         return true;
     });
 
-    const uint64_t* tag_bits  = FindMaskI32(g_dis_idx.tag_masks, this_cid);
-    const uint64_t* gov_bits  = FindMaskI32(g_dis_idx.gov_cat_masks, my_gov_cat);
-    const uint64_t* st_bits   = is_subj ? FindMaskPtr(g_dis_idx.subj_type_masks, subj_type) : nullptr;
-    const uint64_t* rel_bits  = FindMaskPtr(g_dis_idx.relig_masks, my_relig);
-    const uint64_t* rg_bits   = FindMaskPtr(g_dis_idx.rg_masks, my_rg);
-    const uint64_t* cult_bits = FindMaskPtr(g_dis_idx.cult_masks, my_cult);
-    const uint64_t* cg_bits   = FindMaskPtr(g_dis_idx.cg_masks, my_cg);
+    const uint64_t* tag_bits   = FindMaskI32(g_dis_idx.tag_masks, this_cid);
+    const uint64_t* gov_bits   = FindMaskI32(g_dis_idx.gov_cat_masks, my_gov_cat);
+    const uint64_t* st_bits    = is_subj ? FindMaskPtr(g_dis_idx.subj_type_masks, subj_type) : nullptr;
+    const uint64_t* rel_bits   = FindMaskPtr(g_dis_idx.relig_masks, my_relig);
+    const uint64_t* rg_bits    = FindMaskPtr(g_dis_idx.rg_masks, my_rg);
+    const uint64_t* cult_bits  = FindMaskPtr(g_dis_idx.cult_masks, my_cult);
+    const uint64_t* cg_bits    = FindMaskPtr(g_dis_idx.cg_masks, my_cg);
+
+    const uint64_t* stag_bits  = FindMaskI32(g_dis_idx.start_tag_masks, this_cid);
+    const uint64_t* sgov_bits  = FindMaskI32(g_dis_idx.start_gov_cat_masks, my_gov_cat);
+    const uint64_t* srel_bits  = FindMaskPtr(g_dis_idx.start_relig_masks, my_relig);
+    const uint64_t* srg_bits   = FindMaskPtr(g_dis_idx.start_rg_masks, my_rg);
+    const uint64_t* scult_bits = FindMaskPtr(g_dis_idx.start_cult_masks, my_cult);
+    const uint64_t* scg_bits   = FindMaskPtr(g_dis_idx.start_cg_masks, my_cg);
 
     const uint32_t W = g_dis_idx.w;
     uint64_t cand_words[64];
+    uint64_t cand_start_words[64];
     for (uint32_t w = 0; w < W; ++w) {
-        uint64_t bits = g_dis_idx.mask_any_tag[w];
-        if (tag_bits) bits |= tag_bits[w];
+        uint64_t bits = g_dis_idx.mask_valid[w];
+        if (bits) {
+            uint64_t tb = g_dis_idx.mask_any_tag[w];
+            if (tag_bits) tb |= tag_bits[w];
+            bits &= tb;
+        }
         bits &= (is_subj ? g_dis_idx.mask_subj_1[w] : g_dis_idx.mask_subj_0[w]);
+        if (bits && has_doom_fn) {
+            bits &= (uses_doom ? g_dis_idx.mask_doom_1[w] : g_dis_idx.mask_doom_0[w]);
+        }
+        if (bits) {
+            bits &= (is_at_war ? g_dis_idx.mask_war_1[w] : g_dis_idx.mask_war_0[w]);
+        }
         if (bits) {
             uint64_t gb = g_dis_idx.mask_any_gov[w];
             if (gov_bits) gb |= gov_bits[w];
@@ -1401,7 +1627,59 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
             bits &= rf;
         }
         cand_words[w] = bits;
+
+        uint64_t sbits = bits & g_dis_idx.start_mask_valid[w];
+        if (sbits) {
+            uint64_t stb = g_dis_idx.start_mask_any_tag[w];
+            if (stag_bits) stb |= stag_bits[w];
+            sbits &= stb;
+        }
+        if (sbits) {
+            sbits &= (is_subj ? g_dis_idx.start_mask_subj_1[w] : g_dis_idx.start_mask_subj_0[w]);
+        }
+        if (sbits && has_doom_fn) {
+            sbits &= (uses_doom ? g_dis_idx.start_mask_doom_1[w] : g_dis_idx.start_mask_doom_0[w]);
+        }
+        if (sbits) {
+            sbits &= (is_at_war ? g_dis_idx.start_mask_war_1[w] : g_dis_idx.start_mask_war_0[w]);
+        }
+        if (sbits) {
+            uint64_t sgb = g_dis_idx.start_mask_any_gov[w];
+            if (sgov_bits) sgb |= sgov_bits[w];
+            sbits &= sgb;
+        }
+        if (sbits) {
+            uint64_t srb = g_dis_idx.start_mask_any_relig[w];
+            if (srel_bits) srb |= srel_bits[w];
+            sbits &= srb;
+        }
+        if (sbits) {
+            uint64_t srgb = g_dis_idx.start_mask_any_rg[w];
+            if (srg_bits) srgb |= srg_bits[w];
+            sbits &= srgb;
+        }
+        if (sbits) {
+            uint64_t scb = g_dis_idx.start_mask_any_cult[w];
+            if (scult_bits) scb |= scult_bits[w];
+            sbits &= scb;
+        }
+        if (sbits) {
+            uint64_t scgb = g_dis_idx.start_mask_any_cg[w];
+            if (scg_bits) scgb |= scg_bits[w];
+            sbits &= scgb;
+        }
+        if (sbits && !ref_overflow) {
+            uint64_t srf = g_dis_idx.start_mask_no_reform[w];
+            for (uint32_t r = 0; r < nsref_hit; ++r) srf |= sref_bits[r][w];
+            sbits &= srf;
+        }
+        cand_start_words[w] = sbits;
     }
+
+    auto is_relig_enabled_now = [](const void* r) -> bool {
+        const auto* rb = reinterpret_cast<const uint8_t*>(r);
+        return g_fn_get_date_year(rb + 0x108) > 1 && g_fn_get_date_year(rb + 0x10C) > 1;
+    };
 
     auto* prog_arr   = *reinterpret_cast<int32_t* const*>(ctry + 0xCB0);
     auto* proging    = *reinterpret_cast<uint8_t* const*>(ctry + 0xCC8);
@@ -1420,9 +1698,26 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
 
         DisasterEntry& de = entries[i];
         if (!state_mutated) {
-            const bool kswi_pass = ((cand_words[i >> 6] >> (i & 63u)) & 1ULL) != 0 &&
-                                   (de.req_cflag_id == 0xFFFFu ||
-                                    CheckCountryFlagSimd(static_cast<int16_t>(this_cid), de.req_cflag_id));
+            bool kswi_pass = ((cand_words[i >> 6] >> (i & 63u)) & 1ULL) != 0 &&
+                             (de.min_cities <= 0 || my_cities >= de.min_cities) &&
+                             (!gs || (cur_year >= de.min_year && cur_year <= de.max_year)) &&
+                             (de.req_cflag_id == 0xFFFFu ||
+                              CheckCountryFlagSimd(static_cast<int16_t>(this_cid), de.req_cflag_id)) &&
+                             (de.req_gflag_id == 0xFFFFu ||
+                              (gf_beg && SimdScanU16Array(gf_beg, gf_end, de.req_gflag_id))) &&
+                             (!de.req_relig_enabled ||
+                              (is_relig_enabled_now(de.req_relig_enabled) == (de.req_relig_enabled_want != 0)));
+            if (kswi_pass && proging[i] == 0) {
+                kswi_pass = ((cand_start_words[i >> 6] >> (i & 63u)) & 1ULL) != 0 &&
+                            (de.start_min_cities <= 0 || my_cities >= de.start_min_cities) &&
+                            (!gs || (cur_year >= de.start_min_year && cur_year <= de.start_max_year)) &&
+                            (de.start_req_cflag_id == 0xFFFFu ||
+                             CheckCountryFlagSimd(static_cast<int16_t>(this_cid), de.start_req_cflag_id)) &&
+                            (de.start_req_gflag_id == 0xFFFFu ||
+                             (gf_beg && SimdScanU16Array(gf_beg, gf_end, de.start_req_gflag_id))) &&
+                            (!de.start_req_relig_enabled ||
+                             (is_relig_enabled_now(de.start_req_relig_enabled) == (de.start_req_relig_enabled_want != 0)));
+            }
             if (!kswi_pass) {
                 proging[i]  = 0;
                 prog_arr[i] = 0;
@@ -1517,8 +1812,18 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
                 fn_str_dtor(sbuf);
 
                 void* on_m = db + 0x2F0;
-                auto* mvt  = *reinterpret_cast<void* const* const*>(on_m);
-                reinterpret_cast<void(__fastcall*)(void*, void*, uint8_t)>(mvt[0x78 / 8])(on_m, sc, 0);
+                LARGE_INTEGER mq0{}, mq1{};
+                if (g_cfg.log_bench) QueryPerformanceCounter(&mq0);
+                if (IsPureCompoundVtbl(*reinterpret_cast<const uintptr_t*>(on_m))) {
+                    eu4_accel::ExecuteCompoundFast(on_m, sc, 0);
+                } else {
+                    auto* mvt = *reinterpret_cast<void* const* const*>(on_m);
+                    reinterpret_cast<void(__fastcall*)(void*, void*, uint8_t)>(mvt[0x78 / 8])(on_m, sc, 0);
+                }
+                if (g_cfg.log_bench) {
+                    QueryPerformanceCounter(&mq1);
+                    on_monthly_qpc += (mq1.QuadPart - mq0.QuadPart);
+                }
                 state_mutated = true;
             }
         }
@@ -1530,9 +1835,12 @@ void __fastcall DetourUpdateDisasters(void* ctry_void) {
     if (g_cfg.log_bench) {
         QueryPerformanceCounter(&q1);
         const int64_t dt = q1.QuadPart - q0.QuadPart;
+        const int64_t check_dt = (dt > (on_end_qpc + on_monthly_qpc)) ? (dt - on_end_qpc - on_monthly_qpc) : 0;
         g_disaster_calls.fetch_add(1, std::memory_order_relaxed);
         g_disaster_cands.fetch_add(cands, std::memory_order_relaxed);
-        g_disaster_qpc.fetch_add(dt, std::memory_order_relaxed);
+        g_disaster_qpc.fetch_add(check_dt, std::memory_order_relaxed);
+        if (on_end_qpc > 0) g_disaster_on_end_qpc.fetch_add(on_end_qpc, std::memory_order_relaxed);
+        if (on_monthly_qpc > 0) g_disaster_on_monthly_qpc.fetch_add(on_monthly_qpc, std::memory_order_relaxed);
         if (eu4_simcache::IsInMonCtrySer()) eu4_simcache::RecordMonCtryProgQpc(dt);
     }
 }
@@ -1767,7 +2075,7 @@ bool EnsureTrigModIndex(void* const* beg, uint32_t n, uint64_t sample_tag) {
 __forceinline bool EvalTrigModEntryMemo(void* tm_void, uint64_t tag) {
     bool res = false;
     if (g_cfg.bytecode_triggers && !t_force_native_trig && !g_cfg.verify_mode &&
-        t_bypass_flat_vars == 0 && FastGetLocalVarDepth() == 0) {
+        !AnyFlatBypass() && FastGetLocalVarDepth() == 0) {
         bool unused_fast = false;
         res = EvalCTrigModFast(tm_void, tag, unused_fast);
     } else {
@@ -1797,7 +2105,10 @@ void __fastcall DetourUpdateTriggeredMods(void* ctry_void, uint8_t flag) {
     if (n == 0 || g_cfg.verify_mode || !EnsureTrigModIndex(tm_beg, n, tag)) {
         ++tl_tm_pass_id;
         ++tl_tm_active;
+        NotifyCountryModListChanged(ctry_void);
         g_orig_upd_trig_mods(ctry_void, flag);
+        NotifyCountryModListChanged(ctry_void);
+        g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
         --tl_tm_active;
         return;
     }
@@ -1868,7 +2179,10 @@ void __fastcall DetourUpdateTriggeredMods(void* ctry_void, uint8_t flag) {
     if (active_tm_overflow) {
         ++tl_tm_pass_id;
         ++tl_tm_active;
+        NotifyCountryModListChanged(ctry_void);
         g_orig_upd_trig_mods(ctry_void, flag);
+        NotifyCountryModListChanged(ctry_void);
+        g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
         --tl_tm_active;
         return;
     }
@@ -2078,17 +2392,22 @@ void __fastcall DetourUpdateTriggeredMods(void* ctry_void, uint8_t flag) {
         if (need_vanilla) {
             g_tm_kswi_changes.fetch_add(1, std::memory_order_relaxed);
             ++tl_tm_mut_epoch;
+            g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
         }
         ++tl_tm_pass_id;
         if (g_cfg.verify_rk && !need_vanilla) {
             const uint32_t before_cnt = *reinterpret_cast<const uint32_t*>(ctry + 0x230);
+            NotifyCountryModListChanged(ctry_void);
             g_orig_upd_trig_mods(ctry_void, flag);
+            NotifyCountryModListChanged(ctry_void);
             const uint32_t after_cnt = *reinterpret_cast<const uint32_t*>(ctry + 0x230);
             if (before_cnt != after_cnt) {
                 RecordTrigVerify("TrigModKSWI", ctry_void, false, true);
             }
         } else {
+            NotifyCountryModListChanged(ctry_void);
             g_orig_upd_trig_mods(ctry_void, flag);
+            NotifyCountryModListChanged(ctry_void);
         }
     }
 
@@ -2197,7 +2516,7 @@ bool EvalMercCanHireFast(void* tmpl_void, uint64_t tag, bool skip_home_check, ui
 
 bool __fastcall DetourMercCanHire(void* tmpl_void, uint64_t tag, void* tooltip_out) {
     if (tooltip_out != nullptr || !tmpl_void || !g_cfg.bytecode_triggers || t_force_native_trig ||
-        g_cfg.verify_mode || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
+        g_cfg.verify_mode || AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return g_orig_merc_can_hire(tmpl_void, tag, tooltip_out);
     }
     // Never cache dynamic mercenary templates (gs+0x2588), which are freed/reallocated across save-load!
@@ -2703,7 +3022,7 @@ void __fastcall DetourAddAvailMercs(void* ctx_void, void* arr_void) {
             ++cands_eval;
             bool used_fast = false;
             bool ok_hire = false;
-            if (g_cfg.bytecode_triggers && !t_force_native_trig && t_bypass_flat_vars == 0 && FastGetLocalVarDepth() == 0) {
+            if (g_cfg.bytecode_triggers && !t_force_native_trig && !AnyFlatBypass() && FastGetLocalVarDepth() == 0) {
                 ok_hire = EvalMercCanHireFast(e.obj, tag, true, provs_base, used_fast);
             } else {
                 ok_hire = g_orig_merc_can_hire(e.obj, tag, nullptr);
@@ -2927,7 +3246,7 @@ __forceinline bool EvalNativeTriggerChildrenSkipOne(void* const* arr, int32_t cn
 
 bool __fastcall DetourAnyProvinceTrig(void* trig_void, void* parent_scope, uint64_t a3, uint64_t a4) {
     if (!trig_void || !parent_scope || t_force_native_trig || g_cfg.verify_mode ||
-        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
+        AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return g_orig_any_province_trig(trig_void, parent_scope, a3, a4);
     }
     auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
@@ -3210,7 +3529,7 @@ bool __fastcall DetourAnyProvinceTrig(void* trig_void, void* parent_scope, uint6
 
 void __fastcall DetourAllProvCount(void* trig_void, void* parent_scope, int32_t* out_matched, int32_t* out_total) {
     if (!trig_void || !parent_scope || !out_matched || !out_total || t_force_native_trig ||
-        g_cfg.verify_mode || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
+        g_cfg.verify_mode || AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         g_orig_all_prov_count(trig_void, parent_scope, out_matched, out_total);
         return;
     }
@@ -3451,16 +3770,31 @@ void __fastcall DetourAllProvCount(void* trig_void, void* parent_scope, int32_t*
     HOT_INC(g_semijoin_allprov_hits);
 }
 
-struct PureAnyCountryMemoEntry {
-    void*    trig = nullptr;
-    uint64_t session = 0;
-    uint64_t mut_epoch = 0;
-    int32_t  date = INT32_MIN;
+// Lock-free shared SeqlockRing for pure self-only any_country triggers
+// active during both MonCtrySer and parallel CtryTbb1 UpdateTriggeredModifiers!
+struct PureAnyCtryKey {
+    uintptr_t trig = 0;
+    uint64_t  session = 0;
+    uint64_t  mut_epoch = 0;
+    int32_t   date = 0;
+    int32_t   all_cnt = 0;
+    bool operator==(const PureAnyCtryKey& o) const noexcept {
+        return trig == o.trig && session == o.session &&
+               mut_epoch == o.mut_epoch && date == o.date && all_cnt == o.all_cnt;
+    }
+};
+struct PureAnyCtryVal {
     int16_t  first_cid = -1;
     uint8_t  match_cnt = 0;
+    uint8_t  pad = 0;
 };
-constexpr uint32_t kPureAnyCtryMemoSz = 64;
-thread_local PureAnyCountryMemoEntry tl_pure_any_ctry_memo[kPureAnyCtryMemoSz]{};
+struct PureAnyCtryHash {
+    static uint32_t Hash(const PureAnyCtryKey& k) noexcept {
+        return eng::algo::SplitMix64Hasher::Hash(k.trig ^ (static_cast<uint64_t>(static_cast<uint32_t>(k.date)) << 32));
+    }
+};
+using PureAnyCtryRing = eng::algo::SeqlockRing<PureAnyCtryKey, PureAnyCtryVal, 256u, 64u, PureAnyCtryHash>;
+PureAnyCtryRing g_pure_any_ctry_ring{};
 
 inline bool IsCountryActiveInWorld(uintptr_t gs, const uint8_t* c) {
     if (!c) return false;
@@ -3537,7 +3871,7 @@ template <bool IsKnown>
 bool __fastcall DetourAnyCountryTrig(void* trig_void, void* parent_scope, uint64_t a3, uint64_t a4) {
     FnTrigEval orig_fn = IsKnown ? g_orig_any_known_ctry_trig : g_orig_any_country_trig;
     if (!trig_void || !parent_scope || t_force_native_trig || g_cfg.verify_mode ||
-        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
+        AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return orig_fn(trig_void, parent_scope, a3, a4);
     }
     auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
@@ -3617,37 +3951,42 @@ bool __fastcall DetourAnyCountryTrig(void* trig_void, void* parent_scope, uint64
     }
 
     if constexpr (!IsKnown) {
-        if (!war_ch && !ally_ch && tl_tm_active > 0 && eu4_simcache::IsInMonCtrySer() && gs && ctry_arr && ctry_cnt > 0) {
-            const uint64_t sess = eu4_simcache::GetSessionEpoch();
-            const uint64_t cur_mut =
-                g_pure_any_ctry_epoch.load(std::memory_order_acquire) ^
-                tl_tm_mut_epoch ^
-                (static_cast<uint64_t>(eu4_simcache::GetCountryModGlobalBump()) << 20) ^
-                (static_cast<uint64_t>(eu4_simcache::GetGlobalEpoch()) << 40);
-            const int32_t cur_d = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
-            const uint32_t slot_i = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(trig_void) >> 4) * 0x9E3779B1u) & (kPureAnyCtryMemoSz - 1u);
-            PureAnyCountryMemoEntry& me = tl_pure_any_ctry_memo[slot_i];
-            const auto* par_b = reinterpret_cast<const uint8_t*>(parent_scope);
-            const uint64_t par_tag = *reinterpret_cast<const uint64_t*>(par_b + (par_b[0x4B] ? 0x44u : 0x2Cu));
-            const bool     par_has_ctry = ((par_tag >> 56) != 0ULL && ((par_tag >> 48) & 0xFFu) != 7u);
-            const int16_t  par_cid = static_cast<int16_t>(par_tag >> 32);
+        if (!war_ch && !ally_ch && tl_tm_active > 0 && eu4_simcache::IsInDailyTbb1() &&
+            gs && ctry_arr && ctry_cnt > 0) {
+            const uint8_t* const* all_c = *reinterpret_cast<const uint8_t* const* const*>(gs + 0x1D08);
+            const int32_t all_cnt = *reinterpret_cast<const int32_t*>(gs + 0x1D14);
+            if (all_c && all_cnt > 0) {
+                const uint64_t sess = eu4_simcache::GetSessionEpoch();
+                const uint64_t cur_mut =
+                    g_pure_any_ctry_epoch.load(std::memory_order_acquire) ^
+                    (static_cast<uint64_t>(g_global_flag_epoch.load(std::memory_order_acquire)) << 12) ^
+                    (static_cast<uint64_t>(eu4_simcache::GetCountryModGlobalBump()) << 24) ^
+                    (static_cast<uint64_t>(eu4_simcache::GetGlobalEpoch()) << 40) ^
+                    (static_cast<uint64_t>(eu4_simcache::GetMilEpoch()) * 0xBF58476D1CE4E5B9ULL) ^
+                    (static_cast<uint64_t>(g_ctry_var_global_epoch.load(std::memory_order_acquire)) * 0x94D049BB133111EBULL) ^
+                    (eu4_simcache::GetProvOwnerEpoch() * 0x9E3779B97F4A7C15ULL);
+                const int32_t cur_d = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
+                const PureAnyCtryKey key{reinterpret_cast<uintptr_t>(trig_void), sess, cur_mut, cur_d, all_cnt};
+                const auto* par_b = reinterpret_cast<const uint8_t*>(parent_scope);
+                const uint64_t par_tag = *reinterpret_cast<const uint64_t*>(par_b + (par_b[0x4B] ? 0x44u : 0x2Cu));
+                const bool     par_has_ctry = ((par_tag >> 56) != 0ULL && ((par_tag >> 48) & 0xFFu) != 7u);
+                const int16_t  par_cid = static_cast<int16_t>(par_tag >> 32);
 
-            if (me.trig == trig_void && me.session == sess && me.mut_epoch == cur_mut && me.date == cur_d) {
-                const bool res = (me.match_cnt == 0u) ? false : ((me.match_cnt >= 2u) ? true : (!par_has_ctry || par_cid != me.first_cid));
-                HOT_INC(g_semijoin_ctry_skips);
-                return VerifyTrigOrReturn("SemiJoinAnyCtryPure", trig_void, res, [&] {
-                    return orig_fn(trig_void, parent_scope, a3, a4);
-                });
-            }
+                const uint32_t h = PureAnyCtryHash::Hash(key);
+                PureAnyCtryVal hit_val{};
+                if (g_pure_any_ctry_ring.Lookup(h, key, hit_val)) {
+                    const bool res = (hit_val.match_cnt == 0u) ? false : ((hit_val.match_cnt >= 2u) ? true : (!par_has_ctry || par_cid != hit_val.first_cid));
+                    HOT_INC(g_semijoin_ctry_skips);
+                    return VerifyTrigOrReturn("SemiJoinAnyCtryPure", trig_void, res, [&] {
+                        return orig_fn(trig_void, parent_scope, a3, a4);
+                    });
+                }
 
-            bool all_pure = true;
-            for (int32_t i = 0; i < cnt; ++i) {
-                if (!IsPureSelfOnlyCountryTrig(arr[i], 0)) { all_pure = false; break; }
-            }
-            if (all_pure) {
-                const uint8_t* const* all_c = *reinterpret_cast<const uint8_t* const* const*>(gs + 0x1D08);
-                const int32_t all_cnt = *reinterpret_cast<const int32_t*>(gs + 0x1D14);
-                if (all_c && all_cnt > 0) {
+                bool all_pure = true;
+                for (int32_t i = 0; i < cnt; ++i) {
+                    if (!IsPureSelfOnlyCountryTrig(arr[i], 0)) { all_pure = false; break; }
+                }
+                if (all_pure) {
                     using FnScopeCtor = void(__fastcall*)(void* dst, uint8_t flag, void* parent);
                     auto fn_sctor = reinterpret_cast<FnScopeCtor>(g_eu4_base + eu4::RVA_CScope_Ctor);
                     alignas(16) uint8_t sc[0xD0];
@@ -3673,12 +4012,7 @@ bool __fastcall DetourAnyCountryTrig(void* trig_void, void* parent_scope, uint64
                         }
                     }
                     if (ScopeNeedsDtor(sc)) g_fn_cscope_dtor(sc);
-                    me.trig = trig_void;
-                    me.session = sess;
-                    me.mut_epoch = cur_mut;
-                    me.date = cur_d;
-                    me.first_cid = first_c;
-                    me.match_cnt = mcnt;
+                    g_pure_any_ctry_ring.Store(h, key, PureAnyCtryVal{first_c, mcnt, 0u});
                     const bool res = (mcnt == 0u) ? false : ((mcnt >= 2u) ? true : (!par_has_ctry || par_cid != first_c));
                     HOT_INC(g_semijoin_ctry_skips);
                     return res;
@@ -4807,7 +5141,7 @@ void __fastcall DetourDailyProvTbb1(void* prov_void, const int32_t* rand_table) 
     if (!prov_void || !rand_table || !g_pmtth_pulse_ptr || !g_fn_get_event_mgr ||
         !g_fn_calc_mtth_chance || !g_fn_op_new_arr || !g_fn_carray_realloc ||
         t_force_native_trig || !g_cfg.fast_event_triggers || g_cfg.verify_mode ||
-        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
+        AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         g_orig_daily_prov_tbb1(prov_void, rand_table);
         return;
     }
@@ -5165,6 +5499,685 @@ void __fastcall DetourDailyProvTbb1(void* prov_void, const int32_t* rand_table) 
                 }
             }
             RecordTrigVerify("DailyProvTbb1", prov_void, match, true);
+        }
+    }
+}
+
+// ============================================================================
+// Country MTTH K-SWI (CCountry::CheckRandomEvents, +0x03CE5B0)
+// Flattens the 3 sorted buckets in ev_mgr (+0x78/+0x84/+0xB8, +0x90/+0x9C/+0xBC,
+// +0xA8/+0xB4) preserving 100% exact iteration order, active slice ranges,
+// fire_only_once hash-bucket checks, stateless RNG parity, and ctry+0x9950 queue.
+// ============================================================================
+constexpr uint32_t kMaxCtryMtthEvents = 8192u;
+constexpr uint32_t kMaxCtryMtthWords  = kMaxCtryMtthEvents / 64u;
+
+struct CtryEvRef {
+    void*    ev;
+    int32_t  ev_idx;
+    uint32_t pad;
+};
+static_assert(sizeof(CtryEvRef) == 16u, "CtryEvRef must be 16 bytes");
+
+struct CtryMtthEntry {
+    void*    ev = nullptr;
+    int32_t  ev_idx = 0;
+    int32_t  min_year = -1000000;
+    int32_t  max_year =  1000000;
+    int32_t  min_cities = 0;
+    int32_t  min_adm = -1;
+    int32_t  min_dip = -1;
+    int32_t  min_mil = -1;
+    int32_t  min_tech[3] = {-1, -1, -1};
+    uint64_t inst_or_mask = 0;
+    uint16_t req_cflag_id = 0xFFFFu;
+    uint16_t forb_cflag_id = 0xFFFFu;
+    uint16_t req_gflag_id = 0xFFFFu;
+    uint16_t forb_gflag_id = 0xFFFFu;
+    uint8_t  has_mtth_mods = 0;
+    uint8_t  has_a60 = 0;
+    uint8_t  fire_only_once = 0;
+    uint8_t  req_any_owned_prov = 0;
+    int8_t   req_female = -1;
+    int8_t   req_consort = -1;
+    int8_t   req_is_eoc = -1;
+    int8_t   req_rev_target = -1;
+};
+
+struct CtryMtthIndex {
+    const CtryEvRef* arr1 = nullptr;
+    const CtryEvRef* arr2 = nullptr;
+    const CtryEvRef* arr3 = nullptr;
+    uint32_t         tot1 = 0;
+    uint32_t         tot2 = 0;
+    uint32_t         tot3 = 0;
+    uint32_t         n = 0;
+    uint32_t         w = 0;
+    int32_t          max_inst_id = -1;
+    uint64_t         built_session = 0;
+    std::vector<CtryMtthEntry> entries;
+
+    std::vector<uint64_t> mask_valid;
+    std::vector<uint64_t> mask_any_tag;
+    std::vector<uint64_t> mask_subj_0;
+    std::vector<uint64_t> mask_subj_1;
+    std::vector<uint64_t> mask_ai_0;
+    std::vector<uint64_t> mask_ai_1;
+    std::vector<uint64_t> mask_war_0;
+    std::vector<uint64_t> mask_war_1;
+    std::vector<uint64_t> mask_any_st;
+    std::vector<uint64_t> mask_any_gov;
+    std::vector<uint64_t> mask_no_reform;
+    std::vector<uint64_t> mask_any_relig;
+    std::vector<uint64_t> mask_any_rg;
+    std::vector<uint64_t> mask_any_cult;
+    std::vector<uint64_t> mask_any_cg;
+    std::vector<uint64_t> mask_no_cmod;
+    std::vector<uint64_t> mask_no_mis;
+    std::vector<uint64_t> mask_any_age;
+
+    std::unordered_map<int32_t, std::vector<uint64_t>>   tag_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> st_masks;
+    std::unordered_map<int32_t, std::vector<uint64_t>>   gov_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> ref_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> relig_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> rg_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> cult_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> cg_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> cmod_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> mis_masks;
+    std::unordered_map<uintptr_t, std::vector<uint64_t>> age_masks;
+};
+
+std::atomic<CtryMtthIndex*> g_cmtth_idx_ptr{nullptr};
+SRWLOCK                     g_cmtth_idx_lock = SRWLOCK_INIT;
+std::vector<CtryMtthIndex*> g_cmtth_retired;
+
+__forceinline uint64_t ActiveRangeWordMask(uint32_t word_lo, uint32_t r_beg, uint32_t r_end) noexcept {
+    if (r_end <= word_lo || r_beg >= word_lo + 64u || r_beg >= r_end) return 0ULL;
+    const uint32_t a = (r_beg > word_lo) ? (r_beg - word_lo) : 0u;
+    const uint32_t b = (r_end < word_lo + 64u) ? (r_end - word_lo) : 64u;
+    const uint32_t len = b - a;
+    if (len >= 64u) return ~0ULL;
+    return ((1ULL << len) - 1ULL) << a;
+}
+
+__forceinline bool HasEventFiredFast(uintptr_t gs, const void* ev_void) noexcept {
+    const uint32_t nbuckets = *reinterpret_cast<const uint32_t*>(gs + 0x1E74);
+    if (nbuckets == 0u) return false;
+    const auto* buckets = *reinterpret_cast<const uintptr_t* const*>(gs + 0x1E78);
+    if (!buckets) return false;
+    const auto* ev = reinterpret_cast<const uint8_t*>(ev_void);
+    const uint32_t id_lo = *reinterpret_cast<const uint32_t*>(ev + 0x10);
+    const uint32_t id_hi = *reinterpret_cast<const uint32_t*>(ev + 0x14);
+    const uint32_t h = ((id_lo << 16) + id_hi) % nbuckets;
+    uintptr_t node = buckets[h];
+    while (node) {
+        const auto* item = *reinterpret_cast<const uint8_t* const*>(node);
+        if (item) {
+            const uint64_t iid = *reinterpret_cast<const uint64_t*>(item + 0x10);
+            if (static_cast<uint32_t>(iid >> 32) == id_hi && static_cast<uint32_t>(iid) == id_lo) {
+                return item == ev;
+            }
+        }
+        node = *reinterpret_cast<const uintptr_t*>(node + 8);
+    }
+    return false;
+}
+
+__forceinline void QueueCtryMtthEvent(uint8_t* ctry, void* ev_void) {
+    uint8_t* qarr = ctry + 0x9950;
+    int32_t sz = *reinterpret_cast<int32_t*>(qarr + 0x14);
+    const int32_t new_sz = sz + 1;
+    const int32_t cap = *reinterpret_cast<int32_t*>(qarr + 0x10);
+    if (new_sz > cap) {
+        int32_t new_cap = cap + cap;
+        if (new_sz > new_cap) new_cap = new_sz;
+        void* new_mem = g_fn_op_new_arr(static_cast<size_t>(new_cap) * sizeof(void*));
+        g_fn_carray_realloc(qarr, new_mem, new_cap);
+        sz = *reinterpret_cast<int32_t*>(qarr + 0x14);
+    }
+    void** data = *reinterpret_cast<void***>(qarr + 0x08);
+    data[sz] = ev_void;
+    *reinterpret_cast<int32_t*>(qarr + 0x14) = new_sz;
+}
+
+static CtryMtthIndex* EnsureCtryMtthIndex(const CtryEvRef* arr1, uint32_t tot1,
+                                          const CtryEvRef* arr2, uint32_t tot2,
+                                          const CtryEvRef* arr3, uint32_t tot3,
+                                          void* live_scope) {
+    const uint32_t n = tot1 + tot2 + tot3;
+    if (n == 0u || n > kMaxCtryMtthEvents) return nullptr;
+    if ((tot1 > 0u && !arr1) || (tot2 > 0u && !arr2) || (tot3 > 0u && !arr3)) return nullptr;
+
+    const uint64_t cur_ses = eu4_simcache::GetSessionEpoch();
+    CtryMtthIndex* cur = g_cmtth_idx_ptr.load(std::memory_order_acquire);
+    if (cur && cur->arr1 == arr1 && cur->tot1 == tot1 &&
+        cur->arr2 == arr2 && cur->tot2 == tot2 &&
+        cur->arr3 == arr3 && cur->tot3 == tot3 &&
+        cur->built_session == cur_ses) {
+        return cur;
+    }
+
+    AcquireSRWLockExclusive(&g_cmtth_idx_lock);
+    cur = g_cmtth_idx_ptr.load(std::memory_order_acquire);
+    if (cur && cur->arr1 == arr1 && cur->tot1 == tot1 &&
+        cur->arr2 == arr2 && cur->tot2 == tot2 &&
+        cur->arr3 == arr3 && cur->tot3 == tot3 &&
+        cur->built_session == cur_ses) {
+        ReleaseSRWLockExclusive(&g_cmtth_idx_lock);
+        return cur;
+    }
+
+    auto* idx = new CtryMtthIndex();
+    const uint32_t W = (n + 63u) >> 6;
+    idx->arr1 = arr1; idx->tot1 = tot1;
+    idx->arr2 = arr2; idx->tot2 = tot2;
+    idx->arr3 = arr3; idx->tot3 = tot3;
+    idx->n = n;
+    idx->w = W;
+    idx->max_inst_id = -1;
+    idx->built_session = cur_ses;
+    idx->entries.assign(n, CtryMtthEntry{});
+
+    auto zv = [W](std::vector<uint64_t>& v) { v.assign(W, 0ULL); };
+    zv(idx->mask_valid);
+    zv(idx->mask_any_tag);
+    zv(idx->mask_subj_0);
+    zv(idx->mask_subj_1);
+    zv(idx->mask_ai_0);
+    zv(idx->mask_ai_1);
+    zv(idx->mask_war_0);
+    zv(idx->mask_war_1);
+    zv(idx->mask_any_st);
+    zv(idx->mask_any_gov);
+    zv(idx->mask_no_reform);
+    zv(idx->mask_any_relig);
+    zv(idx->mask_any_rg);
+    zv(idx->mask_any_cult);
+    zv(idx->mask_any_cg);
+    zv(idx->mask_no_cmod);
+    zv(idx->mask_no_mis);
+    zv(idx->mask_any_age);
+
+    std::unordered_map<uintptr_t, uint32_t> unindexed_vtbls;
+    uint32_t valid_cnt = 0, mtth_mod_stat = 0, c_tag = 0, c_ref = 0, c_rel = 0, c_age = 0;
+
+    auto index_one = [&](uint32_t flat_i, const CtryEvRef& ref) {
+        CtryMtthEntry& e = idx->entries[flat_i];
+        e.ev = ref.ev;
+        e.ev_idx = ref.ev_idx;
+        if (!ref.ev) return;
+        auto* ev = reinterpret_cast<uint8_t*>(ref.ev);
+
+        const int64_t opt_cnt = (*reinterpret_cast<const int64_t*>(ev + 0x798) -
+                                 *reinterpret_cast<const int64_t*>(ev + 0x790)) >> 3;
+        if (static_cast<int32_t>(opt_cnt) == 0) return;
+
+        const uint16_t dlc_mask = ComputeEventDlcMask(ev);
+        if (dlc_mask != 0u && !CheckEventDlcMaskExact(dlc_mask)) return;
+
+        const int64_t raw_m = (*reinterpret_cast<const int64_t*>(ev + 0x7C8) -
+                               *reinterpret_cast<const int64_t*>(ev + 0x7C0)) >> 4;
+        const int32_t m_cnt = static_cast<int32_t>(static_cast<uint64_t>(raw_m) * 0xEEEEEEEEEEEEEEEFULL);
+        e.has_mtth_mods  = (m_cnt != 0) ? 1u : 0u;
+        e.has_a60        = (ev[0xA60] != 0u) ? 1u : 0u;
+        e.fire_only_once = (ev[0xA5F] != 0u) ? 1u : 0u;
+        if (e.has_mtth_mods) ++mtth_mod_stat;
+
+        GovNameExtractAcc acc{};
+        const int32_t tcnt = *reinterpret_cast<const int32_t*>(ev + 0x40 + 0x14);
+        if (tcnt > 0) {
+            ExtractGovNameConjunction(ev + 0x40, true, 0, live_scope, acc, unindexed_vtbls);
+            if (acc.perm_false) return;
+        }
+
+        e.min_year           = acc.min_year;
+        e.max_year           = acc.max_year;
+        e.min_cities         = acc.min_cities;
+        e.min_adm            = acc.min_adm;
+        e.min_dip            = acc.min_dip;
+        e.min_mil            = acc.min_mil;
+        e.min_tech[0]        = acc.min_tech[0];
+        e.min_tech[1]        = acc.min_tech[1];
+        e.min_tech[2]        = acc.min_tech[2];
+        e.inst_or_mask       = acc.inst_or_mask;
+        e.req_cflag_id       = acc.req_cflag_id;
+        e.forb_cflag_id      = acc.forb_cflag_id;
+        e.req_gflag_id       = acc.req_gflag_id;
+        e.forb_gflag_id      = acc.forb_gflag_id;
+        e.req_any_owned_prov = acc.req_any_owned_prov ? 1u : 0u;
+        e.req_female         = acc.req_female;
+        e.req_consort        = acc.req_consort;
+        e.req_is_eoc         = acc.req_is_eoc;
+        e.req_rev_target     = acc.req_rev_target;
+
+        if (acc.inst_or_mask != 0ULL) {
+            unsigned long hi = 0;
+            _BitScanReverse64(&hi, acc.inst_or_mask);
+            if (static_cast<int32_t>(hi) > idx->max_inst_id) idx->max_inst_id = static_cast<int32_t>(hi);
+        }
+
+        ++valid_cnt;
+        SetBit64(idx->mask_valid, flat_i);
+
+        IndexMaskKeys(acc.has_tag_req,   acc.tag_cids,   W, flat_i, idx->tag_masks,   idx->mask_any_tag, &c_tag);
+        if (acc.req_subj   != 1) SetBit64(idx->mask_subj_0, flat_i);
+        if (acc.req_subj   != 0) SetBit64(idx->mask_subj_1, flat_i);
+        if (acc.req_ai     != 1) SetBit64(idx->mask_ai_0, flat_i);
+        if (acc.req_ai     != 0) SetBit64(idx->mask_ai_1, flat_i);
+        if (acc.req_at_war != 1) SetBit64(idx->mask_war_0, flat_i);
+        if (acc.req_at_war != 0) SetBit64(idx->mask_war_1, flat_i);
+        IndexMaskKeys(acc.has_st_req,    acc.st_ptrs,    W, flat_i, idx->st_masks,    idx->mask_any_st);
+        IndexMaskKeys(acc.has_gov_req,   acc.gov_cats,   W, flat_i, idx->gov_masks,   idx->mask_any_gov);
+        IndexMaskKeys(acc.has_ref_req,   acc.ref_ptrs,   W, flat_i, idx->ref_masks,   idx->mask_no_reform, &c_ref);
+        IndexMaskKeys(acc.has_relig_req, acc.relig_ptrs, W, flat_i, idx->relig_masks, idx->mask_any_relig, &c_rel);
+        IndexMaskKeys(acc.has_rg_req,    acc.rg_ptrs,    W, flat_i, idx->rg_masks,    idx->mask_any_rg);
+        IndexMaskKeys(acc.has_cult_req,  acc.cult_ptrs,  W, flat_i, idx->cult_masks,  idx->mask_any_cult);
+        IndexMaskKeys(acc.has_cg_req,    acc.cg_ptrs,    W, flat_i, idx->cg_masks,    idx->mask_any_cg);
+        IndexMaskKeys(acc.has_cmod_req,  acc.cmod_ptrs,  W, flat_i, idx->cmod_masks,  idx->mask_no_cmod);
+        IndexMaskKeys(acc.has_mis_req,   acc.mis_ptrs,   W, flat_i, idx->mis_masks,   idx->mask_no_mis);
+        IndexMaskKeys(acc.has_age_req,   acc.age_ptrs,   W, flat_i, idx->age_masks,   idx->mask_any_age, &c_age);
+    };
+
+    for (uint32_t i = 0; i < tot1; ++i) index_one(i, arr1[i]);
+    for (uint32_t i = 0; i < tot2; ++i) index_one(tot1 + i, arr2[i]);
+    for (uint32_t i = 0; i < tot3; ++i) index_one(tot1 + tot2 + i, arr3[i]);
+
+    if (cur) g_cmtth_retired.push_back(cur);
+    g_cmtth_idx_ptr.store(idx, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_cmtth_idx_lock);
+
+    if (g_cfg.log_bench) {
+        char buf[320];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                    EU4_PERF_LOG_PREFIX " [CtryMTTH K-SWI] N=%u (%u+%u+%u, valid=%u, with_mtth_mods=%u, tag=%u, ref=%u, rel=%u, age=%u)",
+                    n, tot1, tot2, tot3, valid_cnt, mtth_mod_stat, c_tag, c_ref, c_rel, c_age);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
+    }
+    return idx;
+}
+
+void __fastcall DetourCountryCheckRandomEvents(void* ctry_void, const int32_t* rand_table) {
+    if (!ctry_void || !rand_table || !g_pmtth_pulse_ptr || !g_fn_get_event_mgr ||
+        !g_fn_calc_mtth_chance || !g_fn_op_new_arr || !g_fn_carray_realloc ||
+        !g_fn_get_date_year || !g_fn_get_date_doy ||
+        t_force_native_trig || !g_cfg.fast_ctry_mtth || !g_cfg.fast_event_triggers || g_cfg.verify_mode ||
+        AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        return;
+    }
+
+    auto* ctry = reinterpret_cast<uint8_t*>(ctry_void);
+    if (ctry[0x27] == 0u) return;
+    const int32_t owned_cnt = *reinterpret_cast<const int32_t*>(ctry + 0x1344);
+    if (owned_cnt == 0 && ctry[0x26] != 7u) return;
+
+    const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (!gs) {
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        return;
+    }
+    const auto* gsb = reinterpret_cast<const uint8_t*>(gs);
+    if (gsb[0x7484] == 0u || gsb[0x7483] != 0u) return;
+
+    const uint8_t pulse = *g_pmtth_pulse_ptr;
+    if (pulse == 0u) {
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        return;
+    }
+
+    const int32_t yr = g_fn_get_date_year(reinterpret_cast<const void*>(gs + 0x1DD0));
+    const int32_t doy = g_fn_get_date_doy(reinterpret_cast<const void*>(gs + 0x1DD0));
+    const int32_t this_cid = static_cast<int32_t>(*reinterpret_cast<const int16_t*>(ctry + 0x24));
+    const int32_t rem = (yr * 365 + doy + this_cid) % static_cast<int32_t>(pulse);
+    if (static_cast<uint8_t>(rem) != 0u) return;
+
+    void* ev_mgr_void = g_fn_get_event_mgr();
+    if (!ev_mgr_void) {
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        return;
+    }
+    const auto* evm = reinterpret_cast<const uint8_t*>(ev_mgr_void);
+    const auto* arr1 = *reinterpret_cast<const CtryEvRef* const*>(evm + 0x78);
+    const auto* arr2 = *reinterpret_cast<const CtryEvRef* const*>(evm + 0x90);
+    const auto* arr3 = *reinterpret_cast<const CtryEvRef* const*>(evm + 0xA8);
+    const int32_t tot1_i = *reinterpret_cast<const int32_t*>(evm + 0x84);
+    const int32_t tot2_i = *reinterpret_cast<const int32_t*>(evm + 0x9C);
+    const int32_t tot3_i = *reinterpret_cast<const int32_t*>(evm + 0xB4);
+    const int32_t cnt1_i = *reinterpret_cast<const int32_t*>(evm + 0xB8);
+    const int32_t cnt2_i = *reinterpret_cast<const int32_t*>(evm + 0xBC);
+    const int32_t cnt3_i = tot3_i;
+
+    if (tot1_i < 0 || tot2_i < 0 || tot3_i < 0 ||
+        cnt1_i < 0 || cnt1_i > tot1_i ||
+        cnt2_i < 0 || cnt2_i > tot2_i ||
+        cnt3_i < 0 || cnt3_i > tot3_i) {
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        return;
+    }
+    if (cnt1_i == 0 && cnt2_i == 0 && cnt3_i == 0) return;
+
+    const uint32_t tot1 = static_cast<uint32_t>(tot1_i);
+    const uint32_t tot2 = static_cast<uint32_t>(tot2_i);
+    const uint32_t tot3 = static_cast<uint32_t>(tot3_i);
+    if (tot1 + tot2 + tot3 > kMaxCtryMtthEvents) {
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        return;
+    }
+
+    const uint64_t tag = *reinterpret_cast<const uint64_t*>(ctry + 0x20);
+    alignas(16) uint8_t sc[0xD0];
+    InitCountryEventScope(sc, tag);
+
+    CtryMtthIndex* idx = EnsureCtryMtthIndex(arr1, tot1, arr2, tot2, arr3, tot3, sc);
+    if (!idx) {
+        if (ScopeNeedsDtor(sc)) g_fn_cscope_dtor(sc);
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        return;
+    }
+
+    HOT_INC(g_cmtth_pulse_calls);
+
+    const bool is_subj   = (ctry[0x18F7] != 0u);
+    const bool is_at_war = (ctry[0x289B] != 0u);
+    bool ai_known = false;
+    bool is_ai    = false;
+    {
+        const uintptr_t abeg = *reinterpret_cast<const uintptr_t*>(gs + 0x1D48);
+        const uintptr_t aend = *reinterpret_cast<const uintptr_t*>(gs + 0x1D50);
+        const int32_t acnt = (abeg && aend >= abeg) ? static_cast<int32_t>((aend - abeg) >> 2) : 0;
+        if (acnt > 0 && this_cid >= 0 && this_cid < acnt) {
+            ai_known = true;
+            is_ai = (*reinterpret_cast<const int32_t*>(abeg + static_cast<int64_t>(this_cid) * 4) == 0);
+        }
+    }
+
+    const uintptr_t subj_type = (is_subj && !idx->st_masks.empty())
+        ? reinterpret_cast<uintptr_t>(g_fn_get_overlord(ctry_void)) : 0;
+    bool gov_ok = false;
+    int32_t my_gov_cat = -1;
+    if (!idx->gov_masks.empty()) {
+        void* cg = g_fn_get_country_gov(ctry_void);
+        if (cg) {
+            gov_ok = true;
+            my_gov_cat = g_fn_get_gov_cat(cg);
+        }
+    }
+    const uintptr_t my_relig = *reinterpret_cast<const uintptr_t*>(ctry + 0x1228);
+    const uintptr_t my_rg    = my_relig ? *reinterpret_cast<const uintptr_t*>(my_relig + 0x88) : 0;
+    const uintptr_t my_cult  = *reinterpret_cast<const uintptr_t*>(ctry + 0xF30);
+    const uintptr_t my_cg    = my_cult  ? *reinterpret_cast<const uintptr_t*>(my_cult + 0xD8) : 0;
+    const uintptr_t cur_age  = *reinterpret_cast<const uintptr_t*>(gs + 0x2420);
+
+    const uint64_t* ref_bits[32];
+    uint32_t nref_hit = 0;
+    bool ref_overflow = false;
+    if (!idx->ref_masks.empty()) {
+        ref_overflow = !ForEachCountryReform(ctry, [&](uintptr_t rp) {
+            if (const uint64_t* rb = FindMaskPtr(idx->ref_masks, rp)) ref_bits[nref_hit++] = rb;
+            return true;
+        });
+    }
+
+    const uint64_t* cmod_bits[64];
+    uint32_t ncmod_hit = 0;
+    bool cmod_overflow = false;
+    if (!idx->cmod_masks.empty()) {
+        if (!ForEachCountryMod(ctry, [&](uintptr_t md, bool) {
+                if (const uint64_t* cb = FindMaskPtr(idx->cmod_masks, md)) {
+                    if (ncmod_hit < 64u) cmod_bits[ncmod_hit++] = cb;
+                    else { cmod_overflow = true; return false; }
+                }
+                return true;
+            }, true, true, 64u)) {
+            cmod_overflow = true;
+        }
+    }
+
+    const uint64_t* mis_bits[64];
+    uint32_t nmis_hit = 0;
+    bool mis_overflow = false;
+    if (!idx->mis_masks.empty()) {
+        if (!ForEachCountryMission(ctry, [&](uintptr_t mp) {
+                if (const uint64_t* mb = FindMaskPtr(idx->mis_masks, mp)) {
+                    if (nmis_hit < 64u) mis_bits[nmis_hit++] = mb;
+                    else { mis_overflow = true; return false; }
+                }
+                return true;
+            })) {
+            mis_overflow = true;
+        }
+    }
+
+    const uint64_t* tag_bits  = FindMaskI32(idx->tag_masks, this_cid);
+    const uint64_t* gov_bits  = gov_ok ? FindMaskI32(idx->gov_masks, my_gov_cat) : nullptr;
+    const uint64_t* st_bits   = is_subj ? FindMaskPtr(idx->st_masks, subj_type) : nullptr;
+    const uint64_t* rel_bits  = FindMaskPtr(idx->relig_masks, my_relig);
+    const uint64_t* rg_bits   = FindMaskPtr(idx->rg_masks, my_rg);
+    const uint64_t* cult_bits = FindMaskPtr(idx->cult_masks, my_cult);
+    const uint64_t* cg_bits   = FindMaskPtr(idx->cg_masks, my_cg);
+    const uint64_t* age_bits  = FindMaskPtr(idx->age_masks, cur_age);
+
+    const uint32_t W = idx->w;
+    const uint32_t r1_end = static_cast<uint32_t>(cnt1_i);
+    const uint32_t r2_beg = idx->tot1;
+    const uint32_t r2_end = r2_beg + static_cast<uint32_t>(cnt2_i);
+    const uint32_t r3_beg = idx->tot1 + idx->tot2;
+    const uint32_t r3_end = r3_beg + static_cast<uint32_t>(cnt3_i);
+
+    uint64_t cand_words[kMaxCtryMtthWords];
+    for (uint32_t w = 0; w < W; ++w) {
+        const uint32_t wlo = w << 6;
+        const uint64_t active_w =
+            ActiveRangeWordMask(wlo, 0u, r1_end) |
+            ActiveRangeWordMask(wlo, r2_beg, r2_end) |
+            ActiveRangeWordMask(wlo, r3_beg, r3_end);
+        uint64_t bits = idx->mask_valid[w] & active_w;
+        if (!bits) { cand_words[w] = 0ULL; continue; }
+
+        bits &= (is_subj ? idx->mask_subj_1[w] : idx->mask_subj_0[w]);
+        if (!bits) { cand_words[w] = 0ULL; continue; }
+        if (ai_known) {
+            bits &= (is_ai ? idx->mask_ai_1[w] : idx->mask_ai_0[w]);
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        bits &= (is_at_war ? idx->mask_war_1[w] : idx->mask_war_0[w]);
+        if (!bits) { cand_words[w] = 0ULL; continue; }
+
+        {
+            uint64_t tb = idx->mask_any_tag[w];
+            if (tag_bits) tb |= tag_bits[w];
+            bits &= tb;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (gov_ok && !idx->gov_masks.empty()) {
+            uint64_t gb = idx->mask_any_gov[w];
+            if (gov_bits) gb |= gov_bits[w];
+            bits &= gb;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (cur_age && !idx->age_masks.empty()) {
+            uint64_t ab = idx->mask_any_age[w];
+            if (age_bits) ab |= age_bits[w];
+            bits &= ab;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (!ref_overflow && !idx->ref_masks.empty()) {
+            uint64_t rf = idx->mask_no_reform[w];
+            for (uint32_t r = 0; r < nref_hit; ++r) rf |= ref_bits[r][w];
+            bits &= rf;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (!cmod_overflow && !idx->cmod_masks.empty()) {
+            uint64_t cm = idx->mask_no_cmod[w];
+            for (uint32_t r = 0; r < ncmod_hit; ++r) cm |= cmod_bits[r][w];
+            bits &= cm;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (!mis_overflow && !idx->mis_masks.empty()) {
+            uint64_t ms = idx->mask_no_mis[w];
+            for (uint32_t r = 0; r < nmis_hit; ++r) ms |= mis_bits[r][w];
+            bits &= ms;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (!idx->relig_masks.empty()) {
+            uint64_t rb = idx->mask_any_relig[w];
+            if (rel_bits) rb |= rel_bits[w];
+            bits &= rb;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (!idx->rg_masks.empty()) {
+            uint64_t rgb = idx->mask_any_rg[w];
+            if (rg_bits) rgb |= rg_bits[w];
+            bits &= rgb;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (!idx->cult_masks.empty()) {
+            uint64_t cb = idx->mask_any_cult[w];
+            if (cult_bits) cb |= cult_bits[w];
+            bits &= cb;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (!idx->cg_masks.empty()) {
+            uint64_t cgb = idx->mask_any_cg[w];
+            if (cg_bits) cgb |= cg_bits[w];
+            bits &= cgb;
+            if (!bits) { cand_words[w] = 0ULL; continue; }
+        }
+        if (is_subj && !idx->st_masks.empty()) {
+            uint64_t sb = idx->mask_any_st[w];
+            if (st_bits) sb |= st_bits[w];
+            bits &= sb;
+        }
+        cand_words[w] = bits;
+    }
+
+    const int32_t cur_year = yr;
+    const uint16_t* gf_beg = *reinterpret_cast<const uint16_t* const*>(gs + 0xB48);
+    const uint16_t* gf_end = *reinterpret_cast<const uint16_t* const*>(gs + 0xB50);
+    bool inst_valid = false;
+    const uint64_t my_inst_mask = ReadCountryInstMask(ctry, idx->max_inst_id, inst_valid);
+    const uint8_t* ruler = *reinterpret_cast<const uint8_t* const*>(ctry + 0x1280);
+    const int32_t my_adm = ruler ? *reinterpret_cast<const int32_t*>(ruler + 0x48) : 999;
+    const int32_t my_dip = ruler ? *reinterpret_cast<const int32_t*>(ruler + 0x4C) : 999;
+    const int32_t my_mil = ruler ? *reinterpret_cast<const int32_t*>(ruler + 0x50) : 999;
+    const int8_t  my_fem = ruler ? (ruler[0x74] ? 1 : 0) : -1;
+    const int8_t  my_con = ruler ? (*reinterpret_cast<const uintptr_t*>(ruler + 0x78) ? 1 : 0) : -1;
+    const uint8_t* tech_obj = *reinterpret_cast<const uint8_t* const*>(ctry + 0x2440);
+    const int32_t* tech_arr = tech_obj ? *reinterpret_cast<const int32_t* const*>(tech_obj + 0x128) : nullptr;
+    const int32_t my_t0 = tech_arr ? tech_arr[0] : 999;
+    const int32_t my_t1 = tech_arr ? tech_arr[1] : 999;
+    const int32_t my_t2 = tech_arr ? tech_arr[2] : 999;
+    const int32_t my_cities = *reinterpret_cast<const int32_t*>(ctry + 0x1FC8);
+    const uint64_t eoc_tag = *reinterpret_cast<const uint64_t*>(gs + 0x1B50);
+    const uint64_t rev_tag = *reinterpret_cast<const uint64_t*>(gs + 0x15E0);
+    const int8_t  my_eoc = ((eoc_tag >> 56) != 0ULL && static_cast<int16_t>(eoc_tag >> 32) == static_cast<int16_t>(this_cid)) ? 1 : 0;
+    const int8_t  my_rev = ((rev_tag >> 56) != 0ULL && static_cast<int16_t>(rev_tag >> 32) == static_cast<int16_t>(this_cid)) ? 1 : 0;
+
+    const bool verifying = (g_cfg.verify_rk && t_in_trig_verify == 0);
+    void* verify_buf[64];
+    uint32_t verify_cnt = 0;
+    bool verify_overflow = false;
+
+    const CtryMtthEntry* entries = idx->entries.data();
+    const uint32_t n = idx->n;
+    bool has_a60 = false;
+
+    for (uint32_t w = 0; w < W; ++w) {
+        uint64_t bits = cand_words[w];
+        while (bits) {
+            unsigned long bidx = 0;
+            _BitScanForward64(&bidx, bits);
+            bits &= (bits - 1ULL);
+            const uint32_t flat_i = (w << 6) + static_cast<uint32_t>(bidx);
+            if (flat_i >= n) break;
+
+            const CtryMtthEntry& e = entries[flat_i];
+            if (has_a60 && e.has_a60) continue;
+            if (e.fire_only_once && HasEventFiredFast(gs, e.ev)) continue;
+
+            if (cur_year < e.min_year || cur_year > e.max_year) continue;
+            if (e.req_any_owned_prov && owned_cnt <= 0) continue;
+            if (e.min_cities > 0 && my_cities < e.min_cities) continue;
+            if (e.req_is_eoc != -1 && my_eoc != e.req_is_eoc) continue;
+            if (e.req_rev_target != -1 && my_rev != e.req_rev_target) continue;
+            if (e.inst_or_mask != 0ULL && inst_valid && (my_inst_mask & e.inst_or_mask) == 0ULL) continue;
+            if (e.min_adm > 0 && my_adm < e.min_adm) continue;
+            if (e.min_dip > 0 && my_dip < e.min_dip) continue;
+            if (e.min_mil > 0 && my_mil < e.min_mil) continue;
+            if (e.min_tech[0] > 0 && my_t0 < e.min_tech[0]) continue;
+            if (e.min_tech[1] > 0 && my_t1 < e.min_tech[1]) continue;
+            if (e.min_tech[2] > 0 && my_t2 < e.min_tech[2]) continue;
+            if (e.req_female != -1 && my_fem != -1 && my_fem != e.req_female) continue;
+            if (e.req_consort != -1 && my_con != -1 && my_con != e.req_consort) continue;
+            if (e.req_cflag_id != 0xFFFFu && !CheckCountryFlagSimd(static_cast<int16_t>(this_cid), e.req_cflag_id)) continue;
+            if (e.forb_cflag_id != 0xFFFFu && CheckCountryFlagSimd(static_cast<int16_t>(this_cid), e.forb_cflag_id)) continue;
+            if (e.req_gflag_id != 0xFFFFu && (!gf_beg || !SimdScanU16Array(gf_beg, gf_end, e.req_gflag_id))) continue;
+            if (e.forb_gflag_id != 0xFFFFu && gf_beg && SimdScanU16Array(gf_beg, gf_end, e.forb_gflag_id)) continue;
+
+            HOT_INC(g_cmtth_cands_eval);
+            const int32_t ridx = (e.ev_idx + 0xCD81 + this_cid) % 1000;
+            const int32_t roll = (ridx >= 0 && ridx < 1000) ? (rand_table[ridx] % 1000000) : 0;
+
+            bool fired = false;
+            if (!e.has_mtth_mods) {
+                const int32_t chance = g_fn_calc_mtth_chance(e.ev, sc, pulse);
+                if (roll < chance) {
+                    bool unused_f = false;
+                    if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f)) {
+                        fired = true;
+                    }
+                }
+            } else {
+                bool unused_f = false;
+                if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f)) {
+                    const int32_t chance = g_fn_calc_mtth_chance(e.ev, sc, pulse);
+                    if (roll < chance) {
+                        fired = true;
+                    }
+                }
+            }
+
+            if (fired) {
+                if (e.has_a60) has_a60 = true;
+                if (verifying) {
+                    if (verify_cnt < 64u) verify_buf[verify_cnt++] = e.ev;
+                    else verify_overflow = true;
+                } else {
+                    QueueCtryMtthEvent(ctry, e.ev);
+                    HOT_INC(g_cmtth_queued);
+                }
+            }
+        }
+    }
+
+    if (ScopeNeedsDtor(sc)) g_fn_cscope_dtor(sc);
+
+    if (verifying) {
+        ++t_in_trig_verify;
+        const int32_t before_sz = *reinterpret_cast<const int32_t*>(ctry + 0x9950 + 0x14);
+        const bool prev_force = t_force_native_trig;
+        t_force_native_trig = true;
+        g_orig_ctry_check_rand_ev(ctry_void, rand_table);
+        t_force_native_trig = prev_force;
+        const int32_t after_sz = *reinterpret_cast<const int32_t*>(ctry + 0x9950 + 0x14);
+        --t_in_trig_verify;
+
+        if (!verify_overflow) {
+            const uint32_t orig_added = (after_sz >= before_sz) ? static_cast<uint32_t>(after_sz - before_sz) : 0xFFFFFFFFu;
+            bool match = (orig_added == verify_cnt);
+            if (match && verify_cnt > 0u) {
+                void* const* qdata = *reinterpret_cast<void* const* const*>(ctry + 0x9950 + 0x08);
+                for (uint32_t k = 0; k < verify_cnt; ++k) {
+                    if (!qdata || qdata[before_sz + static_cast<int32_t>(k)] != verify_buf[k]) {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+            if (!match) g_cmtth_mismatches.fetch_add(1u, std::memory_order_relaxed);
+            RecordTrigVerify("CtryMTTH", ctry_void, match, true);
         }
     }
 }

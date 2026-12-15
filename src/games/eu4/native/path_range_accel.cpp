@@ -10,6 +10,7 @@
 #include "async_log.h"
 #include "fpu_guard.h"
 #include "sim_cache.h"
+#include "seqlock_ring.h"
 #include "witness_cache.h"
 #include "path_memo_cache.h"
 
@@ -38,37 +39,66 @@ __forceinline int16_t TagOf(uint64_t info) noexcept {
 PathRangeConfig g_cfg{};
 uintptr_t       g_eu4_base = 0;
 
-std::atomic<uint64_t> g_session_epoch{1};
-std::atomic<bool>     g_range_disabled{false};
-std::atomic<bool>     g_port_disabled{false};
-std::atomic<bool>     g_army_disabled{false};
-std::atomic<bool>     g_rough_disabled{false};
-std::atomic<bool>     g_ets_disabled{false};
-std::atomic<bool>     g_ctry_mods_disabled{false};
+// Read-mostly kill switches & session epoch isolated onto dedicated 64B cache lines.
+alignas(64) std::atomic<uint64_t> g_session_epoch{1};
+std::atomic<bool>                 g_range_disabled{false};
+std::atomic<bool>                 g_port_disabled{false};
+std::atomic<bool>                 g_army_disabled{false};
+std::atomic<bool>                 g_rough_disabled{false};
+std::atomic<bool>                 g_ets_disabled{false};
+std::atomic<bool>                 g_coring_disabled{false};
 
-std::atomic<uint64_t> g_range_calls{0};
+// Cold read-mostly line dedicated to ultra-hot CtryGetCachedMods / ETS / RoughTravel flags.
+alignas(64) std::atomic<bool>     g_ctry_mods_disabled{false};
+alignas(64) std::atomic<uint8_t>  g_ctry_mods_slow_flag{1};
+bool                              g_pr_log_bench   = false;
+bool                              g_pr_verify_mode = false;
+
+// Write-hot per-subsystem counters isolated onto distinct 64B cache lines.
+alignas(64) std::atomic<uint64_t> g_range_calls{0};
 std::atomic<uint64_t> g_range_witness_hits{0};
 std::atomic<uint64_t> g_range_fast_outs{0};
 std::atomic<uint64_t> g_range_mismatches{0};
 
-std::atomic<uint64_t> g_port_calls{0};
+alignas(64) std::atomic<uint64_t> g_port_calls{0};
 std::atomic<uint64_t> g_port_fast{0};
 std::atomic<uint64_t> g_port_mismatches{0};
 
-std::atomic<uint64_t> g_army_mod_calls{0};
+alignas(64) std::atomic<uint64_t> g_army_mod_calls{0};
 std::atomic<uint64_t> g_army_mod_hits{0};
 std::atomic<uint64_t> g_army_mod_mismatches{0};
 
-std::atomic<uint64_t> g_rough_calls{0};
+alignas(64) std::atomic<uint64_t> g_rough_calls{0};
 std::atomic<uint64_t> g_rough_mismatches{0};
 
-std::atomic<uint64_t> g_ets_calls{0};
+alignas(64) std::atomic<uint64_t> g_ets_calls{0};
 std::atomic<uint64_t> g_ets_fast{0};
 std::atomic<uint64_t> g_ets_mismatches{0};
 
-std::atomic<uint64_t> g_ctry_mods_calls{0};
+alignas(64) std::atomic<uint64_t> g_ctry_mods_calls{0};
 std::atomic<uint64_t> g_ctry_mods_fast{0};
 std::atomic<uint64_t> g_ctry_mods_mismatches{0};
+
+alignas(64) std::atomic<uint64_t> g_coring_calls{0};
+std::atomic<uint64_t> g_coring_hits{0};
+std::atomic<uint64_t> g_coring_mismatches{0};
+
+__declspec(noinline) void FlushCounter256(std::atomic<uint64_t>& ctr) noexcept {
+    ctr.fetch_add(256u, std::memory_order_relaxed);
+}
+__declspec(noinline) void FlushCounter1024(std::atomic<uint64_t>& ctr) noexcept {
+    ctr.fetch_add(1024u, std::memory_order_relaxed);
+}
+
+#define PR_HOT_INC(atom_var) do { \
+    thread_local uint32_t tl_pr_ = 0; \
+    if ((++tl_pr_ & 255u) == 0u) FlushCounter256(atom_var); \
+} while (0)
+
+#define PR_HOT_INC_1024(atom_var) do { \
+    thread_local uint32_t tl_pr1024_ = 0; \
+    if ((++tl_pr1024_ & 1023u) == 0u) FlushCounter1024(atom_var); \
+} while (0)
 
 bool g_range_installed     = false;
 bool g_port_installed      = false;
@@ -76,8 +106,9 @@ bool g_army_installed      = false;
 bool g_rough_installed     = false;
 bool g_ets_installed       = false;
 bool g_ctry_mods_installed = false;
+bool g_coring_installed    = false;
 
-void LogMismatch(std::atomic<uint64_t>& ctr, const char* tag, const char* detail) {
+__declspec(noinline) void LogMismatch(std::atomic<uint64_t>& ctr, const char* tag, const char* detail) {
     const uint64_t n = ctr.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16 && g_cfg.log_path[0]) {
         char buf[320];
@@ -461,8 +492,17 @@ FnPortRange       g_fn_port_range   = nullptr;
 
 struct PortItem {
     const uint8_t* prov;
+    uint64_t       grp;
+    int32_t        s_mat;
     int16_t        self_id;
 };
+
+// Bit-exact match to eu4.exe 0x1417128A0(out, &v, 0) (CFixedPoint::Round(0) to nearest 1000).
+__forceinline int32_t RoundFixed1000(int32_t v) noexcept {
+    const int32_t adj = (v > 0) ? 500 : -500;
+    const int32_t s   = v + adj;
+    return s - (s % 1000);
+}
 
 __forceinline bool PortEligible(const uint8_t* prov, int16_t req_tag) noexcept {
     const uint8_t flags = prov[0x958];
@@ -526,12 +566,30 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
     const uint64_t country_info = ReadAt<uint64_t>(cb, 0x20);
     const int16_t  my_tag = TagOf(country_info);
 
+    const uint8_t* gmap = (g_eu4_base && eu4::RVA_g_MapDatabase)
+        ? *reinterpret_cast<const uint8_t* const*>(g_eu4_base + eu4::RVA_g_MapDatabase)
+        : nullptr;
+    const uint8_t* recs       = gmap ? ReadAt<const uint8_t*>(gmap, 0x6C0) : nullptr;
+    const int32_t  mat_dim    = gmap ? ReadAt<int32_t>(gmap, 0x17C0) : 0;
+    const int32_t* sea_matrix = (gmap && mat_dim > 0) ? ReadAt<const int32_t*>(gmap, 0x17C8) : nullptr;
+    const bool     has_matrix = (recs != nullptr && sea_matrix != nullptr && mat_dim > 0);
+
+    auto push_port = [&](const uint8_t* p) {
+        const int16_t sid = ReadAt<int16_t>(p, 0x20);
+        int32_t smat = -1;
+        if (has_matrix && sid > 0 && sid < prov_count) {
+            const int32_t m = ReadAt<int32_t>(recs + static_cast<int64_t>(sid) * 0x230, 0x1B0);
+            if (m >= 0 && m < mat_dim) smat = m;
+        }
+        tl_ports.push_back({p, ReadAt<uint64_t>(p, 0x338), smat, sid});
+    };
+
     const auto* own_ids = ReadAt<const int32_t*>(cb, 0x1338);
     const int32_t own_cnt = ReadAt<int32_t>(cb, 0x1344);
     for (int32_t i = 0; i < own_cnt; ++i) {
         const uint8_t* p = provs_base + static_cast<int64_t>(own_ids[i]) * static_cast<int64_t>(kProvStride);
         if (PortEligible(p, my_tag)) {
-            tl_ports.push_back({p, ReadAt<int16_t>(p, 0x20)});
+            push_port(p);
         }
     }
 
@@ -548,7 +606,7 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
         for (int32_t i = 0; i < cnt; ++i) {
             const uint8_t* p = provs_base + static_cast<int64_t>(ids[i]) * static_cast<int64_t>(kProvStride);
             if (PortEligible(p, TagOf(ReadAt<uint64_t>(p, 0x468)))) {
-                tl_ports.push_back({p, ReadAt<int16_t>(p, 0x20)});
+                push_port(p);
             }
         }
     }
@@ -571,15 +629,171 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
         int32_t best = 0x5F5DD18;
         int16_t best_id = 0;
         bool found = false;
-        for (size_t i = 0; i < nports; ++i) {
-            int32_t d = 0;
-            g_fn_prov_dist(&d, country_info, tl_ports[i].prov, target, nullptr, 1);
-            if (d < best) {
-                best = d;
-                best_id = tl_ports[i].self_id;
-                found = true;
+
+        if (!has_matrix) {
+            for (size_t i = 0; i < nports; ++i) {
+                int32_t d = 0;
+                g_fn_prov_dist(&d, country_info, tl_ports[i].prov, target, nullptr, 1);
+                if (d < best) {
+                    best = d;
+                    best_id = tl_ports[i].self_id;
+                    found = true;
+                }
+            }
+            if (found) {
+                table[pid] = (reach < best) ? static_cast<int16_t>(-best_id) : best_id;
+            }
+            continue;
+        }
+
+        // Exact disassembly-verified fast path for CProvince::GetDistance(..., flag=1) (0x2D2520):
+        // Pre-scan target's adjacency list ONCE per target instead of nports times, then use
+        // direct sea_matrix[t_mat * mat_dim + s_mat] row lookups (50x-200x faster, 100% bit-exact).
+        const uint64_t t_grp   = ReadAt<uint64_t>(target, 0x338);
+        const uint8_t* t_cls   = ReadAt<const uint8_t*>(target, 0x28);
+        const int32_t  t_mat   = t_cls ? ReadAt<int32_t>(t_cls, 0x1B0) : -1;
+        const bool     t_owned = (ReadAt<uint64_t>(target, 0x468) >> 56) != 0;
+
+        uint64_t owned_nbr_grps[16]{};
+        uint32_t owned_nbr_cnt = 0u;
+        bool     fallback_all  = false;
+
+        const uint8_t* adj_beg = t_cls ? ReadAt<const uint8_t*>(t_cls, 0x168) : nullptr;
+        const uint8_t* adj_end = t_cls ? ReadAt<const uint8_t*>(t_cls, 0x170) : nullptr;
+        const int64_t  adj_cnt = (adj_beg && adj_end >= adj_beg) ? ((adj_end - adj_beg) / 36) : 0;
+
+        if (!t_owned) {
+            for (int64_t k = 0; k < adj_cnt; ++k) {
+                const int32_t nbr_pid = ReadAt<int32_t>(adj_beg + static_cast<size_t>(k) * 36u, 0x00);
+                if (nbr_pid <= 0 || nbr_pid >= prov_count) {
+                    fallback_all = true;
+                    break;
+                }
+                const uint8_t* nbr = provs_base + static_cast<int64_t>(nbr_pid) * static_cast<int64_t>(kProvStride);
+                if ((ReadAt<uint64_t>(nbr, 0x468) >> 56) != 0) {
+                    const uint64_t g = ReadAt<uint64_t>(nbr, 0x338);
+                    bool dup = false;
+                    for (uint32_t u = 0; u < owned_nbr_cnt; ++u) {
+                        if (owned_nbr_grps[u] == g) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        if (owned_nbr_cnt < 16u) {
+                            owned_nbr_grps[owned_nbr_cnt++] = g;
+                        } else {
+                            fallback_all = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
+
+        auto is_local_grp = [&](uint64_t g) noexcept -> bool {
+            if (g == t_grp) return true;
+            for (uint32_t u = 0; u < owned_nbr_cnt; ++u) {
+                if (owned_nbr_grps[u] == g) return true;
+            }
+            return false;
+        };
+
+        if (!fallback_all && t_mat >= 0 && t_mat < mat_dim) {
+            // Direct sea_matrix row lookup for all distant ports; exact g_fn_prov_dist for local-group ports.
+            const int32_t* const sea_row = sea_matrix + static_cast<size_t>(t_mat) * static_cast<size_t>(mat_dim);
+            int32_t raw_thresh = best - 500;
+            for (size_t i = 0; i < nports; ++i) {
+                const PortItem& pt = tl_ports[i];
+                if (pt.s_mat < 0 || is_local_grp(pt.grp)) {
+                    int32_t d = 0;
+                    g_fn_prov_dist(&d, country_info, pt.prov, target, nullptr, 1);
+                    if (d < best) {
+                        best = d;
+                        best_id = pt.self_id;
+                        found = true;
+                        raw_thresh = best - 500;
+                    }
+                } else {
+                    const int32_t raw = sea_row[pt.s_mat];
+                    if (raw <= raw_thresh) {
+                        const int32_t d = RoundFixed1000(raw);
+                        if (d < best) {
+                            best = d;
+                            best_id = pt.self_id;
+                            found = true;
+                            raw_thresh = best - 500;
+                        }
+                    }
+                }
+            }
+        } else if (!fallback_all && t_mat < 0 && t_grp != 0 && !(t_owned && (target[0x958] & 0x10u) != 0)) {
+            // Inland target (0x2D2BDD..0x2D2DB6): distant ports can ONLY reach target if a neighbor is owned
+            // by my_tag or a subject of my_tag and has a non-empty landmass port list. Check once per target!
+            bool has_friendly_nbr = false;
+            if (!countries || row_cnt <= 0) {
+                has_friendly_nbr = true;
+            } else {
+                for (int64_t k = 0; k < adj_cnt; ++k) {
+                    const int32_t nbr_pid = ReadAt<int32_t>(adj_beg + static_cast<size_t>(k) * 36u, 0x00);
+                    if (nbr_pid <= 0 || nbr_pid >= prov_count) {
+                        has_friendly_nbr = true;
+                        break;
+                    }
+                    const uint8_t* nbr = provs_base + static_cast<int64_t>(nbr_pid) * static_cast<int64_t>(kProvStride);
+                    const int16_t ntag = TagOf(ReadAt<uint64_t>(nbr, 0x468));
+                    bool friendly = (ntag == my_tag);
+                    if (!friendly) {
+                        if (ntag < 0 || static_cast<int64_t>(ntag) >= row_cnt || !countries[ntag]) {
+                            has_friendly_nbr = true;
+                            break;
+                        }
+                        friendly = (TagOf(ReadAt<uint64_t>(countries[ntag], 0x18F0)) == my_tag);
+                    }
+                    if (friendly) {
+                        const uint8_t* ngrp = ReadAt<const uint8_t*>(nbr, 0x338);
+                        if (ngrp && ReadAt<const void*>(ngrp, 0x08) != nullptr) {
+                            has_friendly_nbr = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!has_friendly_nbr) {
+                // Distant ports are guaranteed unreachable (0x5F5DD18); only evaluate local-group / non-matrix ports.
+                for (size_t i = 0; i < nports; ++i) {
+                    const PortItem& pt = tl_ports[i];
+                    if (pt.s_mat < 0 || is_local_grp(pt.grp)) {
+                        int32_t d = 0;
+                        g_fn_prov_dist(&d, country_info, pt.prov, target, nullptr, 1);
+                        if (d < best) {
+                            best = d;
+                            best_id = pt.self_id;
+                            found = true;
+                        }
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < nports; ++i) {
+                    int32_t d = 0;
+                    g_fn_prov_dist(&d, country_info, tl_ports[i].prov, target, nullptr, 1);
+                    if (d < best) {
+                        best = d;
+                        best_id = tl_ports[i].self_id;
+                        found = true;
+                    }
+                }
+            }
+        } else {
+            for (size_t i = 0; i < nports; ++i) {
+                int32_t d = 0;
+                g_fn_prov_dist(&d, country_info, tl_ports[i].prov, target, nullptr, 1);
+                if (d < best) {
+                    best = d;
+                    best_id = tl_ports[i].self_id;
+                    found = true;
+                }
+            }
+        }
+
         if (found) {
             table[pid] = (reach < best) ? static_cast<int16_t>(-best_id) : best_id;
         }
@@ -723,7 +937,7 @@ uint8_t __fastcall Hook_ArmyHasMod(void* army, uint32_t mod_id, uint8_t via_loc,
         return g_orig_army_has_mod(army, mod_id, via_loc, arg);
     }
 
-    g_army_mod_calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_pr_log_bench) PR_HOT_INC(g_army_mod_calls);
     const ArmyModKey key{reinterpret_cast<uintptr_t>(army), 0u};
 
     auto compute = [&]() -> int32_t {
@@ -734,18 +948,18 @@ uint8_t __fastcall Hook_ArmyHasMod(void* army, uint32_t mod_id, uint8_t via_loc,
     };
 
     const uint64_t hits_before = tl_army_memo.stats().hits;
-    if (!g_cfg.verify_mode) {
+    if (!g_pr_verify_mode) {
         const int32_t val = tl_army_memo.lookup_or_compute(key, compute);
-        if (tl_army_memo.stats().hits > hits_before) {
-            g_army_mod_hits.fetch_add(1, std::memory_order_relaxed);
+        if (g_pr_log_bench && tl_army_memo.stats().hits > hits_before) {
+            PR_HOT_INC(g_army_mod_hits);
         }
         return static_cast<uint8_t>(val);
     }
 
     const uint64_t mm_before = tl_army_memo.stats().verify_mismatches;
     const int32_t val = tl_army_memo.lookup_or_compute_verified(key, compute);
-    if (tl_army_memo.stats().hits > hits_before) {
-        g_army_mod_hits.fetch_add(1, std::memory_order_relaxed);
+    if (g_pr_log_bench && tl_army_memo.stats().hits > hits_before) {
+        PR_HOT_INC(g_army_mod_hits);
     }
     if (tl_army_memo.stats().verify_mismatches > mm_before) {
         LogMismatch(g_army_mod_mismatches, "ArmyHasMod(0xE0)", "cached != orig");
@@ -760,7 +974,7 @@ int32_t* __fastcall Hook_ArmyGetModVal(void* army, int32_t* out, uint32_t mod_id
         return g_orig_army_get_mod_val(army, out, mod_id, a4, a5);
     }
 
-    g_army_mod_calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_pr_log_bench) PR_HOT_INC(g_army_mod_calls);
     const ArmyModKey key{reinterpret_cast<uintptr_t>(army), 1u};
 
     auto compute = [&]() -> int32_t {
@@ -772,18 +986,18 @@ int32_t* __fastcall Hook_ArmyGetModVal(void* army, int32_t* out, uint32_t mod_id
     };
 
     const uint64_t hits_before = tl_army_memo.stats().hits;
-    if (!g_cfg.verify_mode) {
+    if (!g_pr_verify_mode) {
         *out = tl_army_memo.lookup_or_compute(key, compute);
-        if (tl_army_memo.stats().hits > hits_before) {
-            g_army_mod_hits.fetch_add(1, std::memory_order_relaxed);
+        if (g_pr_log_bench && tl_army_memo.stats().hits > hits_before) {
+            PR_HOT_INC(g_army_mod_hits);
         }
         return out;
     }
 
     const uint64_t mm_before = tl_army_memo.stats().verify_mismatches;
     *out = tl_army_memo.lookup_or_compute_verified(key, compute);
-    if (tl_army_memo.stats().hits > hits_before) {
-        g_army_mod_hits.fetch_add(1, std::memory_order_relaxed);
+    if (g_pr_log_bench && tl_army_memo.stats().hits > hits_before) {
+        PR_HOT_INC(g_army_mod_hits);
     }
     if (tl_army_memo.stats().verify_mismatches > mm_before) {
         LogMismatch(g_army_mod_mismatches, "ArmyGetModVal(0xFB)", "cached != orig");
@@ -794,8 +1008,19 @@ int32_t* __fastcall Hook_ArmyGetModVal(void* army, int32_t* out, uint32_t mod_id
 using FnRoughTravel = int32_t*(__fastcall*)(int32_t* out, const void* from_prov, const void* to_prov);
 FnRoughTravel g_orig_rough_travel = nullptr;
 
+__declspec(noinline) int32_t* Hook_RoughTravel_Verify(
+    int32_t* out, const void* from_prov, const void* to_prov, int32_t d, int32_t r, int32_t ans) {
+    int32_t* ret = g_orig_rough_travel(out, from_prov, to_prov);
+    if (*out != ans) {
+        char msg[128];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "d=%d r=%d fast=%d orig=%d", d, r, ans, *out);
+        LogMismatch(g_rough_mismatches, "RoughTravel", msg);
+    }
+    return ret;
+}
+
 int32_t* __fastcall Hook_RoughTravel(int32_t* out, const void* from_prov, const void* to_prov) {
-    g_rough_calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_pr_log_bench) PR_HOT_INC_1024(g_rough_calls);
     if (g_rough_disabled.load(std::memory_order_relaxed) || !out || !from_prov || !to_prov || !g_eu4_base) {
         return g_orig_rough_travel(out, from_prov, to_prov);
     }
@@ -828,18 +1053,11 @@ int32_t* __fastcall Hook_RoughTravel(int32_t* out, const void* from_prov, const 
     const int32_t scaled = static_cast<int32_t>(static_cast<uint32_t>(r) * 1000u);
     const int32_t ans    = static_cast<int32_t>((static_cast<int64_t>(scaled) * 1000LL) / 3000LL);
 
-    if (!g_cfg.verify_mode) {
-        *out = ans;
-        return out;
+    if (g_pr_verify_mode) {
+        return Hook_RoughTravel_Verify(out, from_prov, to_prov, d, r, ans);
     }
-
-    int32_t* ret = g_orig_rough_travel(out, from_prov, to_prov);
-    if (*out != ans) {
-        char msg[128];
-        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "d=%d r=%d fast=%d orig=%d", d, r, ans, *out);
-        LogMismatch(g_rough_mismatches, "RoughTravel", msg);
-    }
-    return ret;
+    *out = ans;
+    return out;
 }
 
 using FnEtsTableLookup    = void*(__fastcall*)(void* ets, bool* exists);
@@ -848,8 +1066,18 @@ using FnCtryGetCachedMods = void*(__fastcall*)(void* cached);
 FnEtsTableLookup    g_orig_ets_lookup          = nullptr;
 FnCtryGetCachedMods g_orig_ctry_get_cached_mods = nullptr;
 
+__declspec(noinline) void* Hook_EtsTableLookup_Verify(void* ets, bool* exists, void* elem) {
+    bool orig_exists = false;
+    void* orig = g_orig_ets_lookup(ets, &orig_exists);
+    if (orig != elem || !orig_exists) {
+        LogMismatch(g_ets_mismatches, "EtsTableLookup", "fast != orig");
+    }
+    *exists = orig_exists;
+    return orig;
+}
+
 void* __fastcall Hook_EtsTableLookup(void* ets, bool* exists) {
-    g_ets_calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_pr_log_bench) PR_HOT_INC_1024(g_ets_calls);
     if (g_ets_disabled.load(std::memory_order_relaxed) || !ets || !exists) {
         return g_orig_ets_lookup(ets, exists);
     }
@@ -877,15 +1105,9 @@ void* __fastcall Hook_EtsTableLookup(void* ets, bool* exists) {
         if (key == tid) {
             void* elem = *reinterpret_cast<void* const volatile*>(slot + 0x08);
             if (*ets_root_ptr == root) {
-                g_ets_fast.fetch_add(1, std::memory_order_relaxed);
-                if (g_cfg.verify_mode) {
-                    bool orig_exists = false;
-                    void* orig = g_orig_ets_lookup(ets, &orig_exists);
-                    if (orig != elem || !orig_exists) {
-                        LogMismatch(g_ets_mismatches, "EtsTableLookup", "fast != orig");
-                    }
-                    *exists = orig_exists;
-                    return orig;
+                if (g_pr_log_bench) PR_HOT_INC_1024(g_ets_fast);
+                if (g_pr_verify_mode) {
+                    return Hook_EtsTableLookup_Verify(ets, exists, elem);
                 }
                 *exists = true;
                 return elem;
@@ -898,25 +1120,160 @@ void* __fastcall Hook_EtsTableLookup(void* ets, bool* exists) {
     return g_orig_ets_lookup(ets, exists);
 }
 
-void* __fastcall Hook_CtryGetCachedMods(void* cached) {
-    g_ctry_mods_calls.fetch_add(1, std::memory_order_relaxed);
-    if (g_ctry_mods_disabled.load(std::memory_order_relaxed) || !cached) {
-        return g_orig_ctry_get_cached_mods(cached);
-    }
-
-    auto* p = static_cast<uint8_t*>(cached) + 0x08;
-    if (*reinterpret_cast<const volatile int32_t*>(p) != 1) {
-        g_ctry_mods_fast.fetch_add(1, std::memory_order_relaxed);
-        if (g_cfg.verify_mode) {
-            void* orig = g_orig_ctry_get_cached_mods(cached);
-            if (orig != p) {
-                LogMismatch(g_ctry_mods_mismatches, "CtryGetCachedMods", "fast != orig");
+// K1 + Cold helper for log_bench / verify_mode / disabled / fallback so hot path
+// of Hook_CtryGetCachedMods has ZERO stack frame, ZERO /GS cookie, and ONE flag load.
+__declspec(noinline) void* Hook_CtryGetCachedMods_Cold(void* cached) {
+    if (g_pr_log_bench) PR_HOT_INC_1024(g_ctry_mods_calls);
+    if (cached && !g_ctry_mods_disabled.load(std::memory_order_relaxed)) {
+        auto* p = static_cast<uint8_t*>(cached) + 0x08;
+        if (*reinterpret_cast<const volatile int32_t*>(p) != 1) {
+            if (g_pr_log_bench) PR_HOT_INC_1024(g_ctry_mods_fast);
+            if (g_pr_verify_mode) {
+                void* orig = g_orig_ctry_get_cached_mods(cached);
+                if (orig != p) {
+                    LogMismatch(g_ctry_mods_mismatches, "CtryGetCachedMods", "fast != orig");
+                }
+                return orig;
             }
-            return orig;
+            return p;
         }
-        return p;
     }
     return g_orig_ctry_get_cached_mods(cached);
+}
+
+void* __fastcall Hook_CtryGetCachedMods(void* cached) {
+    if (cached && g_ctry_mods_slow_flag.load(std::memory_order_relaxed) == 0u) {
+        auto* p = static_cast<uint8_t*>(cached) + 0x08;
+        if (*reinterpret_cast<const volatile int32_t*>(p) != 1) {
+            return p;
+        }
+    }
+    return Hook_CtryGetCachedMods_Cold(cached);
+}
+
+// (G6): CCountry::IsProvInCoringRange (0-RVA) SeqlockRing cache during read-only AI_FM.
+using FnIsProvInCoringRange = uint8_t(__fastcall*)(
+    const void* country, const void* target_prov, const int32_t* mult_ptr,
+    int32_t* out_dist, void* tooltip, uint8_t* out_flag6, uint8_t allow_col, uint8_t flag8);
+
+FnIsProvInCoringRange g_orig_is_prov_in_coring = nullptr;
+
+struct CoreRangeKey {
+    uint64_t cid_pid_flags = 0;
+    uint64_t oep_ses       = 0;
+    int32_t  mult_val      = 0;
+    uint32_t mep           = 0;
+    uint32_t cmg           = 0;
+    uint32_t pad           = 0;
+    bool operator==(const CoreRangeKey&) const = default;
+};
+
+struct CoreRangeVal {
+    int32_t  dist = 0;
+    uint8_t  ret  = 0;
+    uint8_t  pad[3]{};
+};
+
+struct CoreRangeHash {
+    static uint32_t Hash(const CoreRangeKey& k) noexcept {
+        return eng::algo::SplitMix64Hasher::Hash(
+            k.cid_pid_flags ^ (static_cast<uint64_t>(static_cast<uint32_t>(k.mult_val)) * 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+constexpr uint32_t kCoreRangeSlots = 8192u;
+using CoreRangeCache = eng::algo::SeqlockRing<CoreRangeKey, CoreRangeVal, kCoreRangeSlots, 64, CoreRangeHash>;
+static_assert(sizeof(CoreRangeCache::Slot) == 64, "CoreRangeCache::Slot must fit in one 64B cache line");
+CoreRangeCache* g_coring_range_cache = nullptr;
+
+thread_local int tl_in_coring_verify = 0;
+
+__declspec(noinline) uint8_t Hook_IsProvInCoringRange_Verify(
+    const void* country, const void* target_prov, const int32_t* mult_ptr,
+    int32_t* out_dist, uint8_t allow_col, uint8_t flag8, int16_t cid, int32_t pid, CoreRangeVal c_val) {
+    int32_t orig_dist = 0;
+    ++tl_in_coring_verify;
+    const uint8_t orig_ret = g_orig_is_prov_in_coring(
+        country, target_prov, mult_ptr, out_dist ? &orig_dist : nullptr, nullptr, nullptr, allow_col, flag8);
+    --tl_in_coring_verify;
+    if (orig_ret != c_val.ret || (out_dist != nullptr && orig_dist != c_val.dist)) {
+        char msg[128];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "cid=%d pid=%d ret=%u/%u dist=%d/%d",
+                    static_cast<int>(cid), pid,
+                    static_cast<unsigned>(c_val.ret), static_cast<unsigned>(orig_ret),
+                    c_val.dist, orig_dist);
+        LogMismatch(g_coring_mismatches, "IsProvInCoringRange", msg);
+    }
+    if (out_dist) *out_dist = orig_dist;
+    return orig_ret;
+}
+
+uint8_t __fastcall Hook_IsProvInCoringRange(
+    const void* country, const void* target_prov, const int32_t* mult_ptr,
+    int32_t* out_dist, void* tooltip, uint8_t* out_flag6, uint8_t allow_col, uint8_t flag8) {
+    if (!eu4_simcache::IsInAiForeignMinister() || tooltip != nullptr || out_flag6 != nullptr ||
+        !country || !target_prov || !mult_ptr || !g_coring_range_cache ||
+        g_coring_disabled.load(std::memory_order_relaxed) ||
+        tl_in_coring_verify > 0 ||
+        !eu4_simcache::IsMilMutIdle()) {
+        return g_orig_is_prov_in_coring(country, target_prov, mult_ptr, out_dist, tooltip, out_flag6, allow_col, flag8);
+    }
+
+    const uint32_t gep = eu4_simcache::GetGlobalEpoch();
+    const uint32_t mep = eu4_simcache::GetMilEpoch();
+    if (gep == 0u || (mep & 1u) != 0u) {
+        return g_orig_is_prov_in_coring(country, target_prov, mult_ptr, out_dist, nullptr, nullptr, allow_col, flag8);
+    }
+
+    const int16_t cid = ReadAt<int16_t>(country, 0x24u);
+    const int32_t pid = ReadAt<int32_t>(target_prov, 0x20u);
+    if (cid < 0 || pid < 0 || pid >= 65536) {
+        return g_orig_is_prov_in_coring(country, target_prov, mult_ptr, out_dist, nullptr, nullptr, allow_col, flag8);
+    }
+
+    if (g_pr_log_bench) PR_HOT_INC(g_coring_calls);
+
+    const uint32_t cmg      = eu4_simcache::GetCountryModGlobalBump();
+    const uint64_t oep_ses  = eu4_simcache::GetProvOwnerEpoch() ^
+                              (eu4_simcache::GetSessionEpoch() * 0x517CC1B727220A95ULL);
+    const int32_t  mult_val = *mult_ptr;
+    const uint64_t cpf =
+        (static_cast<uint64_t>(static_cast<uint16_t>(cid)) << 48) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(pid)) << 16) |
+        (static_cast<uint64_t>(allow_col != 0u ? 1u : 0u) << 2) |
+        (static_cast<uint64_t>(flag8 != 0u ? 1u : 0u) << 1) |
+        static_cast<uint64_t>(out_dist != nullptr ? 1u : 0u);
+    const CoreRangeKey key{cpf, oep_ses, mult_val, mep, cmg, 0u};
+
+    CoreRangeVal c_val{};
+    if (g_coring_range_cache->TryLookupOnce(gep, key, c_val) && eu4_simcache::IsMilMutIdle()) {
+        if (g_pr_log_bench) PR_HOT_INC(g_coring_hits);
+        if (g_pr_verify_mode) {
+            return Hook_IsProvInCoringRange_Verify(
+                country, target_prov, mult_ptr, out_dist, allow_col, flag8, cid, pid, c_val);
+        }
+        if (out_dist) *out_dist = c_val.dist;
+        return c_val.ret;
+    }
+
+    int32_t local_dist = 0;
+    const uint8_t res = g_orig_is_prov_in_coring(
+        country, target_prov, mult_ptr, out_dist ? &local_dist : nullptr, nullptr, nullptr, allow_col, flag8);
+    if (out_dist) *out_dist = local_dist;
+
+    const uint64_t post_oep_ses = eu4_simcache::GetProvOwnerEpoch() ^
+                                  (eu4_simcache::GetSessionEpoch() * 0x517CC1B727220A95ULL);
+    if (eu4_simcache::IsMilMutIdle() &&
+        eu4_simcache::GetGlobalEpoch() == gep &&
+        eu4_simcache::GetMilEpoch() == mep &&
+        eu4_simcache::GetCountryModGlobalBump() == cmg &&
+        post_oep_ses == oep_ses) {
+        CoreRangeVal sv{};
+        sv.dist = local_dist;
+        sv.ret  = res;
+        g_coring_range_cache->Store(gep, key, sv);
+    }
+    return res;
 }
 
 } // namespace
@@ -924,12 +1281,15 @@ void* __fastcall Hook_CtryGetCachedMods(void* cached) {
 bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg) {
     g_cfg = cfg;
     g_eu4_base = eu4_base;
+    g_pr_log_bench   = cfg.log_bench;
+    g_pr_verify_mode = cfg.verify_mode;
     g_range_disabled.store(false, std::memory_order_relaxed);
     g_port_disabled.store(false, std::memory_order_relaxed);
     g_army_disabled.store(false, std::memory_order_relaxed);
     g_rough_disabled.store(false, std::memory_order_relaxed);
     g_ets_disabled.store(false, std::memory_order_relaxed);
     g_ctry_mods_disabled.store(false, std::memory_order_relaxed);
+    g_coring_disabled.store(false, std::memory_order_relaxed);
 
     g_range_installed     = false;
     g_port_installed      = false;
@@ -937,6 +1297,7 @@ bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg) {
     g_rough_installed     = false;
     g_ets_installed       = false;
     g_ctry_mods_installed = false;
+    g_coring_installed    = false;
 
     if (!cfg.enabled || !eu4_base) return false;
 
@@ -1005,6 +1366,7 @@ bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg) {
     }
 
     if (cfg.ets_teb_fastpath) {
+        g_ctry_mods_slow_flag.store((cfg.log_bench || cfg.verify_mode) ? 1u : 0u, std::memory_order_release);
         g_ets_installed = install_hook(eu4::kHookEtsTableLookup,
                                        reinterpret_cast<void*>(&Hook_EtsTableLookup),
                                        reinterpret_cast<void**>(&g_orig_ets_lookup));
@@ -1013,37 +1375,56 @@ bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg) {
                                              reinterpret_cast<void**>(&g_orig_ctry_get_cached_mods));
     }
 
+    if (cfg.range_witness && eu4::kHookIsProvInCoreRange.rva != 0u) {
+        g_coring_range_cache = new CoreRangeCache();
+        g_coring_installed = install_hook(eu4::kHookIsProvInCoreRange,
+                                          reinterpret_cast<void*>(&Hook_IsProvInCoringRange),
+                                          reinterpret_cast<void**>(&g_orig_is_prov_in_coring));
+        if (!g_coring_installed) {
+            delete g_coring_range_cache;
+            g_coring_range_cache = nullptr;
+        }
+    }
+
     if (cfg.log_path[0]) {
-        char buf[320];
+        char buf[352];
         _snprintf_s(buf, sizeof(buf), _TRUNCATE,
-                    EU4_PERF_LOG_PREFIX " [PathRange] RangeWitness=%s PortTable=%s ArmyMemo=%s RoughTravel=%s EtsTeb=%s CtryMods=%s (ver=%d)",
+                    EU4_PERF_LOG_PREFIX " [PathRange] RangeWitness=%s PortTable=%s ArmyMemo=%s RoughTravel=%s EtsTeb=%s CtryMods=%s CoreRange=%s (ver=%d)",
                     g_range_installed ? "OK" : "OFF",
                     g_port_installed ? "OK" : "OFF",
                     g_army_installed ? "OK" : "OFF",
                     g_rough_installed ? "OK" : "OFF",
                     g_ets_installed ? "OK" : "OFF",
                     g_ctry_mods_installed ? "OK" : "OFF",
+                    g_coring_installed ? "OK" : "OFF",
                     cfg.verify_mode ? 1 : 0);
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_range_installed || g_port_installed || g_army_installed ||
-           g_rough_installed || g_ets_installed || g_ctry_mods_installed;
+           g_rough_installed || g_ets_installed || g_ctry_mods_installed || g_coring_installed;
 }
 
-void ShutdownPathRangeAccel(bool /*process_terminating*/) {
+void ShutdownPathRangeAccel(bool process_terminating) {
     g_range_disabled.store(true, std::memory_order_release);
     g_port_disabled.store(true, std::memory_order_release);
     g_army_disabled.store(true, std::memory_order_release);
     g_rough_disabled.store(true, std::memory_order_release);
     g_ets_disabled.store(true, std::memory_order_release);
     g_ctry_mods_disabled.store(true, std::memory_order_release);
+    g_ctry_mods_slow_flag.store(1u, std::memory_order_release);
+    g_coring_disabled.store(true, std::memory_order_release);
     g_range_installed     = false;
     g_port_installed      = false;
     g_army_installed      = false;
     g_rough_installed     = false;
     g_ets_installed       = false;
     g_ctry_mods_installed = false;
+    g_coring_installed    = false;
+    if (!process_terminating) {
+        delete g_coring_range_cache;
+        g_coring_range_cache = nullptr;
+    }
 }
 
 PathRangeStats GetPathRangeStats() {
@@ -1066,6 +1447,9 @@ PathRangeStats GetPathRangeStats() {
     s.ctry_mods_calls      = g_ctry_mods_calls.load(std::memory_order_relaxed);
     s.ctry_mods_fast       = g_ctry_mods_fast.load(std::memory_order_relaxed);
     s.ctry_mods_mismatches = g_ctry_mods_mismatches.load(std::memory_order_relaxed);
+    s.coring_calls         = g_coring_calls.load(std::memory_order_relaxed);
+    s.coring_hits          = g_coring_hits.load(std::memory_order_relaxed);
+    s.coring_mismatches    = g_coring_mismatches.load(std::memory_order_relaxed);
     return s;
 }
 

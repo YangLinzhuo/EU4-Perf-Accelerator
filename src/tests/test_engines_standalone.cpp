@@ -30,6 +30,7 @@
 #include "mod_detect.h"
 #include "jit_x64.h"
 #include "frame_governor_core.h"
+#include "dual_end_lpt.h"
 #include "physfs_vfs_cache.h"
 #include "metascript_expander.h"
 #include "mp_transfer.h"
@@ -52,13 +53,21 @@
 #include "x64_trigger_asm.h"
 #include "loc_hash_index.h"
 #include "render2d_tree_dfs.h"
+#include "dbsp_zero_alloc.h"
+#include "merkle_oos_hasher.h"
+#include "correlated_predicate_opt.h"
+#include "supernode_bitset_conn.h"
+#include "shadow_soa.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -683,11 +692,13 @@ void TestMpTransferEngine() {
 
     {
         MpTransferPolicy pol{};
-        pol.steam_chunk_bytes        = 384u * 1024u;
-        pol.steam_max_window         = 4u;
-        pol.max_in_flight_wire_bytes = 4096u * 1024u;
-        pol.retransmit_timeout_sec   = 10.0;
-        pol.rx_flush_grace_sec       = 3.0;
+        pol.steam_chunk_bytes              = 384u * 1024u;
+        pol.max_chunk_bytes                = 512u * 1024u;
+        pol.steam_max_window               = 4u;
+        pol.steam_max_in_flight_wire_bytes = 4096u * 1024u;
+        pol.max_in_flight_wire_bytes       = 4096u * 1024u;
+        pol.retransmit_timeout_sec         = 10.0;
+        pol.rx_flush_grace_sec             = 3.0;
 
         TransferWindowManager mgr;
         mgr.Configure(pol);
@@ -1676,8 +1687,418 @@ void TestNewSharedSdkPrimitives() {
               "Render2dTreeIterative skips invisible leaf and accumulates transforms accurately");
     }
 
-    std::printf("[PASS] Shared SDK primitives (FlagContainerIndex + RadixSortKeyVal16 + DualMapWxCodeSlabPool/CompactX64Asm + LocHashTableCache + Render2dTreeIterative) verified\n");
+    // P0-2 Soundness: MiniSSA must preserve div_fallback_eff on div-by-0 and present[] on non-present identity ops.
+    {
+        static int s_div0_calls = 0;
+        s_div0_calls = 0;
+        ckit::ir::JitRuntime rt{};
+        rt.alloc_chunk = [](ckit::ir::FlatTable* tbl, uint32_t ci) -> ckit::ir::VarChunk* {
+            if (ci >= ckit::ir::kMaxChunks) return nullptr;
+            ckit::ir::VarChunk* c = tbl->chunks[ci].load(std::memory_order_relaxed);
+            if (!c) {
+                c = new ckit::ir::VarChunk{};
+                tbl->chunks[ci].store(c, std::memory_order_relaxed);
+            }
+            return c;
+        };
+        rt.div_zero_cb = [](void*, void*, uint64_t, ckit::ir::FlatTable*, ckit::ir::FlatTable*) {
+            ++s_div0_calls;
+        };
+
+        // Case 1: var1 = 1000; var2 = 0; var1 /= var2 (with div_fallback_eff != nullptr) -> callback MUST fire!
+        ckit::ir::MicroOp div_ops[3]{};
+        div_ops[0].op = ckit::ir::MOP_SET_IMM; div_ops[0].lhs_id = 1; div_ops[0].imm = 1000;
+        div_ops[1].op = ckit::ir::MOP_SET_IMM; div_ops[1].lhs_id = 2; div_ops[1].imm = 0;
+        div_ops[2].op = ckit::ir::MOP_DIV_VAR; div_ops[2].lhs_id = 1; div_ops[2].rhs_id = 2;
+        int dummy_eff = 1;
+        div_ops[2].div_fallback_eff = &dummy_eff;
+        auto fn_div = ckit::jit::CompileBlockToX64(div_ops, 3u, true);
+        CHECK(fn_div != nullptr, "P0-2 JIT compiles div-by-0 with fallback");
+        if (fn_div) {
+            ckit::ir::FlatTable tbl{};
+            fn_div(&tbl, &tbl, nullptr, 0, &rt);
+            CHECK(s_div0_calls == 1, "P0-2 div_fallback_eff must fire when rhs folds to 0");
+            for (auto& cp : tbl.chunks) delete cp.load(std::memory_order_relaxed);
+        }
+
+        // Case 2: var2 = 0; var3 += var2 (var3 not previously present) -> var3 MUST become present!
+        ckit::ir::MicroOp id_ops[2]{};
+        id_ops[0].op = ckit::ir::MOP_SET_IMM; id_ops[0].lhs_id = 2; id_ops[0].imm = 0;
+        id_ops[1].op = ckit::ir::MOP_ADD_VAR; id_ops[1].lhs_id = 3; id_ops[1].rhs_id = 2;
+        auto fn_id = ckit::jit::CompileBlockToX64(id_ops, 2u, true);
+        CHECK(fn_id != nullptr, "P0-2 JIT compiles non-present identity add-0");
+        if (fn_id) {
+            ckit::ir::FlatTable tbl{};
+            fn_id(&tbl, &tbl, nullptr, 0, &rt);
+            ckit::ir::VarChunk* c0 = tbl.chunks[0].load(std::memory_order_relaxed);
+            CHECK(c0 != nullptr && ((c0->present[0] >> 3) & 1ULL) != 0ULL,
+                  "P0-2 identity op on non-present var must preserve FlatTable::present bit");
+            for (auto& cp : tbl.chunks) delete cp.load(std::memory_order_relaxed);
+        }
+    }
+
+    // P0-6: Schmitt deadband in steady state + P2 forgetting + CompactCusumQ4 3-tick shift + sqrt(k) batch tail.
+    {
+        ckit::frame::GovernorCore gov;
+        ckit::frame::GovernorPolicy pol{};
+        pol.fg_speed5_render_ms = 100.0;
+        gov.Init(pol);
+        // Feed 1500 early 40ms frames, then 1500 late 8ms frames -> forgetting P2 must drop well below 40ms.
+        for (uint32_t i = 0u; i < 1500u; ++i) gov.RecordFrameRenderUs(i * 50000ULL, 40000ULL);
+        for (uint32_t i = 1500u; i < 3000u; ++i) gov.RecordFrameRenderUs(i * 50000ULL, 8000ULL);
+        CHECK(gov.RenderP95Us() < 25000ULL, "P0-6 P2Quantile95 forgets ancient early-game spikes");
+
+        // Steady-state Schmitt deadband: after IMC-PI settles on 8ms frames, +/-1ms drift stays locked.
+        gov.ResetRenderThrottle();
+        gov.reset_pacing_telemetry();
+        uint64_t ts = 1000000ULL;
+        for (uint32_t i = 0u; i < 40u; ++i) {
+            ts += 40000ULL;
+            gov.RecordFrameRenderUs(ts, 8000ULL);
+        }
+        const uint32_t m0 = gov.ComputeAdaptiveIntervalMs(ts, 16u, 100u, 16u, 250000ULL, 500000ULL, 20u);
+        ts += 40000ULL;
+        gov.RecordFrameRenderUs(ts, 8150ULL); // tiny steady-state jitter
+        const uint32_t m1 = gov.ComputeAdaptiveIntervalMs(ts, 16u, 100u, 16u, 250000ULL, 500000ULL, 20u);
+        CHECK(m0 == m1, "P0-6 Schmitt deadband suppresses steady-state +/-1ms jitter");
+
+        // CompactCusumQ4: 1-tick spike rejected, 3-tick 16x Barbarossa shift adapts immediately!
+        ckit::sched::EwmaCostTable<256u> tab{};
+        const uintptr_t k = 0x12340ULL;
+        for (int i = 0; i < 16; ++i) tab.Update(k, 1000u);
+        tab.Update(k, 16000u); // 1-tick spike
+        const uint32_t after_spike = tab.Lookup(k);
+        CHECK(after_spike < 4000u, "P0-6 CompactCusumQ4 rejects 1-tick spike");
+        tab.Update(k, 1000u); // back to normal
+        tab.Update(k, 16000u);
+        tab.Update(k, 16000u);
+        tab.Update(k, 16000u); // 3-tick regime jump
+        CHECK(tab.Lookup(k) >= 12000u, "P0-6 CompactCusumQ4 tracks 3-tick 16x regime shift");
+    }
+
+    std::printf("[PASS] Shared SDK primitives (FlagContainerIndex + RadixSortKeyVal16 + DualMapWxCodeSlabPool/CompactX64Asm + LocHashTableCache + Render2dTreeIterative + P0-2/P0-6) verified\n");
 }
+
+void TestWaveBPrimitives() {
+    // 1. Wave B-1 / P0-7: Zero-Alloc DBSP (TlsDeltaBumpLog + FlatIndexedZSet + DbspBilinearJoinZeroAlloc + Guard + BitMatrix3And)
+    {
+        using DeltaA = ckit::dbsp::ZDelta<uint32_t, uint32_t>;
+        using DeltaB = ckit::dbsp::ZDelta<uint32_t, uint32_t>;
+        static ckit::dbsp::TlsDeltaBumpLog<DeltaA, 256u> log_a;
+        static ckit::dbsp::TlsDeltaBumpLog<DeltaB, 256u> log_b;
+        static ckit::dbsp::FlatIndexedZSet<uint32_t, uint32_t, 64u, 512u> idx_a;
+        static ckit::dbsp::FlatIndexedZSet<uint32_t, uint32_t, 64u, 512u> idx_b;
+        idx_a.Clear();
+        idx_b.Clear();
+
+        // Reference maps for exact oracle parity across 40 rounds of concurrent A & B mutations
+        std::map<std::pair<uint32_t, uint32_t>, int64_t> ref_a, ref_b;
+        std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int64_t> inc_join;
+        std::mt19937 rng(0xDB590007u);
+
+        for (int round = 0; round < 40; ++round) {
+            log_a.Clear();
+            log_b.Clear();
+            const int na = 1 + static_cast<int>(rng() % 12u);
+            const int nb = 1 + static_cast<int>(rng() % 12u);
+            for (int i = 0; i < na; ++i) {
+                const uint32_t k = rng() % 8u;
+                const uint32_t v = rng() % 6u;
+                const int32_t  w = (rng() & 1u) ? 1 : -1;
+                CHECK(log_a.Push(DeltaA{ k, v, w }), "DBSP log_a push");
+                ref_a[{ k, v }] += w;
+                if (ref_a[{ k, v }] == 0) ref_a.erase({ k, v });
+            }
+            for (int i = 0; i < nb; ++i) {
+                const uint32_t k = rng() % 8u;
+                const uint32_t v = rng() % 6u;
+                const int32_t  w = (rng() & 1u) ? 1 : -1;
+                CHECK(log_b.Push(DeltaB{ k, v, w }), "DBSP log_b push");
+                ref_b[{ k, v }] += w;
+                if (ref_b[{ k, v }] == 0) ref_b.erase({ k, v });
+            }
+            const uint32_t ca = log_a.ConsolidateInPlace();
+            const uint32_t cb = log_b.ConsolidateInPlace();
+            const bool ok = ckit::dbsp::DbspBilinearJoinZeroAlloc(
+                idx_a, idx_b, log_a.Data(), ca, log_b.Data(), cb,
+                [&](uint32_t k, uint32_t va, uint32_t vb, int32_t dw) noexcept {
+                    auto key = std::make_tuple(k, va, vb);
+                    inc_join[key] += dw;
+                    if (inc_join[key] == 0) inc_join.erase(key);
+                });
+            CHECK(ok, "DBSP bilinear join succeeded without overflow");
+
+            // Brute-force oracle: exact A_new |><| B_new
+            std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int64_t> oracle;
+            for (const auto& [ka, wa] : ref_a) {
+                for (const auto& [kb, wb] : ref_b) {
+                    if (ka.first == kb.first) {
+                        const int64_t p = wa * wb;
+                        if (p != 0) oracle[{ ka.first, ka.second, kb.second }] += p;
+                    }
+                }
+            }
+            CHECK(inc_join == oracle, "DBSP zero-alloc bilinear join exact parity");
+        }
+
+        // ClosedSourceIvmGuard detects silent element change
+        uint64_t arr[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+        ckit::dbsp::ClosedSourceIvmGuard guard{};
+        guard.Capture(arr, 8u, sizeof(uint64_t), 1u);
+        CHECK(guard.Matches(arr, 8u, sizeof(uint64_t), 1u), "ClosedSourceIvmGuard matches unchanged container");
+        arr[4] = 999;
+        CHECK(!guard.Matches(arr, 8u, sizeof(uint64_t), 1u), "ClosedSourceIvmGuard detects silent mid-element mutation");
+
+        // DbspBitMatrix3And<128> incremental 3-plane intersection
+        static ckit::dbsp::DbspBitMatrix3And<128u> bm;
+        bm.Clear();
+        bm.SetPlaneBit(0u, 3u, 70u, true);
+        bm.SetPlaneBit(1u, 3u, 70u, true);
+        CHECK(!bm.IsEligible(3u, 70u), "BitMatrix3And requires all 3 planes");
+        bm.SetPlaneBit(2u, 3u, 70u, true);
+        CHECK(bm.IsEligible(3u, 70u), "BitMatrix3And sets output bit when all 3 planes true");
+        bm.SetPlaneBit(0u, 3u, 5u, true);
+        bm.SetPlaneBit(1u, 3u, 5u, true);
+        bm.SetPlaneBit(2u, 3u, 5u, true);
+        uint32_t cols[4]{};
+        uint32_t n_cols = 0u;
+        bm.ForEachEligibleInRow(3u, 128u, [&](uint32_t c) noexcept { if (n_cols < 4u) cols[n_cols++] = c; });
+        CHECK(n_cols == 2u && cols[0] == 5u && cols[1] == 70u, "BitMatrix3And TZCNT sparse scan order");
+        bm.SetPlaneBit(1u, 3u, 5u, false);
+        CHECK(!bm.IsEligible(3u, 5u) && bm.IsEligible(3u, 70u), "BitMatrix3And incremental clear");
+    }
+
+    // 2. Purity-Lattice Partial-Order Conjunction DP
+    {
+        // 4 predicates: p1 depends on p0 (p0 must run before p1), p2 is P2 barrier, p3 after barrier.
+        // Without prereq, p1 (cheap, high fail) would be scheduled before p0; partial-order DP must keep p0 < p1.
+        const algo_core::PredicatePurity pur[4] = {
+            algo_core::PredicatePurity::P0_StrictPure,
+            algo_core::PredicatePurity::P1_GuardDep,
+            algo_core::PredicatePurity::P2_TempWriteBarrier,
+            algo_core::PredicatePurity::P0_StrictPure
+        };
+        const uint64_t prereq[4] = { 0ULL, 1ULL << 0u, 0ULL, 0ULL };
+        const uint32_t weights[4] = { 500u, 10u, 100u, 10u };
+        uint64_t samples[16]{};
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            // p0 always passes (bit 0), p1 always fails (bit 1)
+            samples[i] = 0b1101ULL;
+        }
+        uint32_t ord[4]{};
+        const bool ok = algo_core::ScheduleConjunctionWithPurityLattice(4u, pur, prereq, samples, 16u, weights, ord, 0u);
+        CHECK(ok && ord[0] == 0u && ord[1] == 1u && ord[2] == 2u && ord[3] == 3u,
+              "PurityLattice enforces p0 < p1 prerequisite and P2 barrier");
+
+        // Pure P0/P1 segment without prereq reorders cheap failing predicate first
+        const uint64_t no_prereq[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+        const bool ok2 = algo_core::ScheduleConjunctionWithPurityLattice(4u, pur, no_prereq, samples, 16u, weights, ord, 0u);
+        CHECK(ok2 && ord[0] == 1u && ord[1] == 0u && ord[2] == 2u && ord[3] == 3u,
+              "PurityLattice reorders within P0/P1 segment while respecting P2 barrier");
+
+        // Cyclic prereq must fail closed
+        const uint32_t cyc_prereq[2] = { 1u << 1u, 1u << 0u };
+        uint32_t cyc_ord[2]{};
+        CHECK(!algo_core::SolvePartialOrderConjunctionDP(2u, samples, 16u, weights, cyc_prereq, cyc_ord, 0u),
+              "SolvePartialOrderConjunctionDP fails closed on cyclic prereq");
+    }
+
+    // 3. Hardware CRC32C + PCLMULQDQ bit-exact parity & 4-Layer Merkle OOS Locator
+    {
+        std::vector<uint8_t> buf(4096u);
+        std::mt19937 rng(0xC32C2026u);
+        for (size_t i = 0u; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>(rng() & 0xFFu);
+
+        const size_t test_lens[] = {
+            0u, 1u, 2u, 3u, 4u, 7u, 8u, 15u, 16u, 31u, 32u, 63u, 64u, 127u, 128u,
+            255u, 256u, 511u, 512u, 767u, 768u, 769u, 1023u, 1024u, 1536u, 2496u, 3072u, 4095u, 4096u
+        };
+        for (size_t len : test_lens) {
+            const uint32_t sw = ckit::oos::Crc32cSoftSlice8(0x12345678u, buf.data(), len);
+            const uint32_t hw = ckit::oos::Crc32cHardware(0x12345678u, buf.data(), len);
+            const uint32_t au = ckit::oos::Crc32cAuto(0x12345678u, buf.data(), len);
+            if (!(sw == hw && sw == au)) {
+                std::printf("[FAIL] CRC32C HW/SW mismatch len=%zu sw=0x%08X hw=0x%08X\n", len, sw, hw);
+                ++g_failures;
+            }
+        }
+
+        // 4-Layer Merkle OOS Locator: simulate 70 days across Host vs Client, inject 1-bit flip on day 53
+        auto host   = std::make_unique<ckit::oos::MerkleOosLocator>();
+        auto client = std::make_unique<ckit::oos::MerkleOosLocator>();
+        host->Reset();
+        client->Reset();
+        for (int32_t day = 1; day <= 70; ++day) {
+            uint64_t val = static_cast<uint64_t>(day) * 1000ULL + 7ULL;
+            host->UpdateEntity(ckit::oos::SubsysId::CountryEcon, 42u, &val, sizeof(val));
+            client->UpdateEntity(ckit::oos::SubsysId::CountryEcon, 42u, &val, sizeof(val));
+
+            uint64_t pop = static_cast<uint64_t>(day) * 55ULL;
+            host->UpdateEntity(ckit::oos::SubsysId::PopJobs, 1337u, &pop, sizeof(pop));
+            uint64_t pop_c = (day >= 53) ? (pop ^ 1ULL) : pop; // 1-bit OOS injected on Day 53, entity 1337!
+            client->UpdateEntity(ckit::oos::SubsysId::PopJobs, 1337u, &pop_c, sizeof(pop_c));
+
+            host->CommitDay(day);
+            client->CommitDay(day);
+        }
+        int32_t div_day = -1;
+        ckit::oos::SubsysId div_sub = ckit::oos::SubsysId::Count;
+        uint32_t div_ent = 0xFFFFFFFFu;
+        const int32_t idx = host->FindFirstDivergingDay(*client, div_day, div_sub, div_ent);
+        const uint32_t cur_ent = host->SubsysTree(ckit::oos::SubsysId::PopJobs)
+                                     .FindFirstDivergingEntity(client->SubsysTree(ckit::oos::SubsysId::PopJobs));
+        if (!(idx >= 0 && div_day == 53 && div_sub == ckit::oos::SubsysId::PopJobs && cur_ent == 1337u)) {
+            std::printf("[FAIL] MerkleOosLocator pinpoints exact OOS (day=%d subsys=%u entity=%u)\n",
+                        div_day, static_cast<unsigned>(div_sub), cur_ent);
+            ++g_failures;
+        }
+    }
+
+    std::printf("[PASS] Wave B primitives (Zero-Alloc DBSP + Purity-Lattice DP + Hardware CRC32C/PCLMULQDQ Merkle OOS Locator) verified\n");
+}
+
+void TestWaveCPrimitives() {
+    std::mt19937 rng(0xC001CAFEu);
+
+    // 1. SupernodeBitsetConnectivity + PrunedLandmarkLabeling2Hop exact differential parity
+    {
+        constexpr int32_t kN = 128;
+        std::vector<std::vector<std::pair<int32_t, int64_t>>> adj(kN);
+        auto add_edge = [&](int32_t u, int32_t v, int64_t w) {
+            if (u == v) return;
+            for (const auto& e : adj[u]) if (e.first == v) return;
+            adj[u].push_back({ v, w });
+            adj[v].push_back({ u, w });
+        };
+        // Connected backbone + random hyperlanes + 4 long-range gateway shortcuts
+        for (int32_t i = 0; i + 1 < kN; ++i) add_edge(i, i + 1, 100000LL + static_cast<int64_t>(rng() % 50000u));
+        for (int32_t e = 0; e < 200; ++e) {
+            add_edge(static_cast<int32_t>(rng() % kN), static_cast<int32_t>(rng() % kN),
+                     80000LL + static_cast<int64_t>(rng() % 120000u));
+        }
+        // Disconnect component [112..127] by removing bridge 111-112
+        adj[111].erase(std::remove_if(adj[111].begin(), adj[111].end(), [](auto& p) { return p.first == 112; }), adj[111].end());
+        adj[112].erase(std::remove_if(adj[112].begin(), adj[112].end(), [](auto& p) { return p.first == 111; }), adj[112].end());
+
+        std::vector<int32_t> off(kN + 1, 0);
+        std::vector<uint16_t> dst;
+        std::vector<algo_core::PrunedLandmarkLabeling2Hop::WeightedEdge> wedges;
+        for (int32_t u = 0; u < kN; ++u) {
+            off[u] = static_cast<int32_t>(dst.size());
+            for (const auto& e : adj[u]) {
+                dst.push_back(static_cast<uint16_t>(e.first));
+                wedges.push_back(algo_core::PrunedLandmarkLabeling2Hop::WeightedEdge{ e.first, e.second });
+            }
+        }
+        off[kN] = static_cast<int32_t>(dst.size());
+
+        // SupernodeBitsetConnectivity vs Union-Find reference under random 70% passable mask
+        algo_core::SupernodeBitsetConnectivity sbc;
+        sbc.BuildFromCsr(kN, off.data(), dst.data());
+        uint8_t pass[kN]{};
+        uint64_t pass_bits[2]{};
+        for (int32_t i = 0; i < kN; ++i) {
+            pass[i] = ((rng() % 10u) < 7u) ? 1u : 0u;
+            if (pass[i]) pass_bits[i >> 6] |= (1ULL << (i & 63));
+        }
+        uint16_t comp[kN]{};
+        sbc.LabelComponents(kN, true, pass, comp, [](int32_t, auto&&) noexcept {});
+
+        // Reference Union-Find
+        int32_t uf[kN];
+        for (int32_t i = 0; i < kN; ++i) uf[i] = i;
+        auto find_uf = [&](int32_t x) {
+            while (uf[x] != x) x = uf[x] = uf[uf[x]];
+            return x;
+        };
+        for (int32_t u = 0; u < kN; ++u) {
+            if (!pass[u]) continue;
+            for (const auto& e : adj[u]) {
+                if (pass[e.first]) {
+                    const int32_t ra = find_uf(u), rb = find_uf(e.first);
+                    if (ra != rb) uf[rb] = ra;
+                }
+            }
+        }
+        for (int32_t u = 0; u < kN; ++u) {
+            for (int32_t v = u; v < kN; ++v) {
+                const bool ref_same = (pass[u] && pass[v] && find_uf(u) == find_uf(v));
+                const bool got_same = (pass[u] && pass[v] && comp[u] == comp[v]);
+                CHECK(ref_same == got_same, "SupernodeBitsetConnectivity component parity mismatch");
+                if (((u * 131 + v) & 31) == 0) {
+                    const bool reach = sbc.IsReachableBitset(u, v, pass_bits);
+                    CHECK(reach == ref_same, "SupernodeBitsetConnectivity IsReachableBitset parity mismatch");
+                }
+            }
+        }
+
+        // Exact 2-Hop PLL vs full Dijkstra oracle across ALL 128 x 128 = 16,384 pairs!
+        algo_core::PrunedLandmarkLabeling2Hop pll;
+        pll.BuildUndirected(kN, off, wedges);
+        CHECK(pll.Ready() && pll.TotalLabelEntries() > 0u, "PLL built successfully");
+        for (int32_t s = 0; s < kN; ++s) {
+            std::vector<int64_t> d(kN, algo_core::PrunedLandmarkLabeling2Hop::kInf);
+            std::vector<uint8_t> vis(kN, 0u);
+            d[s] = 0LL;
+            for (int32_t it = 0; it < kN; ++it) {
+                int32_t u = -1;
+                for (int32_t i = 0; i < kN; ++i) {
+                    if (!vis[i] && (u < 0 || d[i] < d[u])) u = i;
+                }
+                if (u < 0 || d[u] >= algo_core::PrunedLandmarkLabeling2Hop::kInf) break;
+                vis[u] = 1u;
+                for (const auto& e : adj[u]) {
+                    if (d[u] + e.second < d[e.first]) d[e.first] = d[u] + e.second;
+                }
+            }
+            for (int32_t t = 0; t < kN; ++t) {
+                const int64_t got = pll.Query(s, t);
+                CHECK(got == d[t], "PrunedLandmarkLabeling2Hop exact shortest-path parity mismatch");
+            }
+        }
+    }
+
+    // 2. Shadow-SoA + OnlineTierSpeedModel + AdaptiveSpinController
+    {
+        algo_core::ProvAttrShadowSoa soa;
+        soa.Resize(64u);
+        soa.epoch = 42ULL;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            soa.owner_cid[i] = static_cast<int16_t>(i & 3u);
+            soa.flags[i]     = (i & 1u) ? 0x1u : 0x0u;
+            soa.dev_total[i] = static_cast<int32_t>(i + 1u);
+        }
+        CHECK(soa.IsValidFor(42ULL, 64u) && soa.CountOwnedBy(1) == 16u && soa.SumDevOwnedBy(1, 0x1u) > 0LL,
+              "ProvAttrShadowSoa contiguous columnar queries");
+
+        algo_core::OnlineTierSpeedModel tm;
+        CHECK(tm.SpeedQ8(algo_core::CoreTier::PPhysPrimary) == 256u, "P-core base speed == 256");
+        for (int i = 0; i < 64; ++i) {
+            // Simulate E-core running at exact 0.5x P-core speed (20000 actual vs 10000 ref)
+            tm.Observe(algo_core::CoreTier::ECoreL3, 10000ULL, 20000ULL);
+        }
+        const uint32_t e_spd = tm.SpeedQ8(algo_core::CoreTier::ECoreL3);
+        CHECK(e_spd >= 120u && e_spd <= 136u, "OnlineTierSpeedModel converges E-core Q8 to ~128 (0.5x)");
+
+        algo_core::AdaptiveSpinController spin{};
+        const uint64_t tsc_per_us = 3500ULL;
+        const uint64_t cap_tsc    = 350ULL * tsc_per_us;
+        for (int i = 0; i < 32; ++i) {
+            const uint64_t b_wp = spin.NextBudgetTsc(tsc_per_us, cap_tsc, true);
+            const uint64_t b_nw = spin.NextBudgetTsc(tsc_per_us, cap_tsc, false);
+            CHECK(b_wp <= cap_tsc && b_nw <= cap_tsc && b_wp > 0ULL,
+                  "AdaptiveSpinController enforces hard_cap_tsc on BOTH WAITPKG and non-WAITPKG");
+            spin.RecordTimeout();
+        }
+        const uint64_t decayed = spin.NextBudgetTsc(tsc_per_us, cap_tsc, false);
+        for (int i = 0; i < 32; ++i) spin.RecordSuccess(200ULL * tsc_per_us);
+        const uint64_t raised = spin.NextBudgetTsc(tsc_per_us, cap_tsc, false);
+        CHECK(raised > decayed, "AdaptiveSpinController adapts budget upward on short-wait hits");
+    }
+
+    std::printf("[PASS] Wave C primitives (SupernodeBitsetConnectivity + 16384-pair exact 2-Hop PLL + Shadow-SoA + OnlineTierSpeedModel + AdaptiveSpinController) verified\n");
+}
+
 
 }
 
@@ -1698,6 +2119,8 @@ int main() {
     TestSixEngineNextGenPrimitives();
     TestStructOffsetExtractorAndSessionLifecycleBus();
     TestNewSharedSdkPrimitives();
+    TestWaveBPrimitives();
+    TestWaveCPrimitives();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);
