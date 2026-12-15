@@ -474,6 +474,45 @@ void OnWave3SessionReset() {
     }
 }
 
+// LTCG-safe W^X wrapper for IsWithinAdjDepth (+0x0A22140): preserves R10/R11/XMM0..5 and forwards args 5..6.
+void* EmitIsWithinAdjDepthStub() {
+    auto* buf = reinterpret_cast<uint8_t*>(perf_hook::AllocNearStub(160));
+    if (!buf) return nullptr;
+    size_t n = 0;
+    auto b   = [&](uint8_t v)  { buf[n++] = v; };
+    auto u32 = [&](uint32_t v) { std::memcpy(buf + n, &v, 4); n += 4; };
+    auto u64 = [&](uint64_t v) { std::memcpy(buf + n, &v, 8); n += 8; };
+
+    b(0x41); b(0x52);
+    b(0x41); b(0x53);
+    b(0x48); b(0x81); b(0xEC); u32(0x98u);
+    b(0xF3); b(0x0F); b(0x7F); b(0x44); b(0x24); b(0x30);
+    b(0xF3); b(0x0F); b(0x7F); b(0x4C); b(0x24); b(0x40);
+    b(0xF3); b(0x0F); b(0x7F); b(0x54); b(0x24); b(0x50);
+    b(0xF3); b(0x0F); b(0x7F); b(0x5C); b(0x24); b(0x60);
+    b(0xF3); b(0x0F); b(0x7F); b(0x64); b(0x24); b(0x70);
+    b(0xF3); b(0x0F); b(0x7F); b(0xAC); b(0x24); u32(0x80u);
+    b(0x48); b(0x8B); b(0x84); b(0x24); u32(0xD0u);
+    b(0x48); b(0x89); b(0x44); b(0x24); b(0x20);
+    b(0x48); b(0x8B); b(0x84); b(0x24); u32(0xD8u);
+    b(0x48); b(0x89); b(0x44); b(0x24); b(0x28);
+    b(0x48); b(0xB8); u64(reinterpret_cast<uint64_t>(&Hook_IsWithinAdjDepth));
+    b(0xFF); b(0xD0);
+    b(0xF3); b(0x0F); b(0x6F); b(0x44); b(0x24); b(0x30);
+    b(0xF3); b(0x0F); b(0x6F); b(0x4C); b(0x24); b(0x40);
+    b(0xF3); b(0x0F); b(0x6F); b(0x54); b(0x24); b(0x50);
+    b(0xF3); b(0x0F); b(0x6F); b(0x5C); b(0x24); b(0x60);
+    b(0xF3); b(0x0F); b(0x6F); b(0x64); b(0x24); b(0x70);
+    b(0xF3); b(0x0F); b(0x6F); b(0xAC); b(0x24); u32(0x80u);
+    b(0x48); b(0x81); b(0xC4); u32(0x98u);
+    b(0x41); b(0x5B);
+    b(0x41); b(0x5A);
+    b(0xC3);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, n);
+    return buf;
+}
+
 void InitWave3Hooks(uintptr_t eu4_base) {
     (void)eu4_base;
     static bool s_w3_reset_cb_registered = false;
@@ -494,7 +533,12 @@ void InitWave3Hooks(uintptr_t eu4_base) {
         g_w3_adj_cache       = new W3AdjDepthCache();
         g_w3_adj_cores_cache = new W3AdjCoresCache();
         OnWave3SessionReset();
-        g_w3_adj_installed = InstallHookSpec(eu4::kHookIsWithinAdjDepth, &Hook_IsWithinAdjDepth, &g_orig_w3_is_within_adj);
+        if (void* adj_stub = EmitIsWithinAdjDepthStub()) {
+            g_w3_adj_installed = InstallHookSpec(
+                eu4::kHookIsWithinAdjDepth,
+                reinterpret_cast<decltype(&Hook_IsWithinAdjDepth)>(adj_stub),
+                &g_orig_w3_is_within_adj);
+        }
         if (!g_w3_adj_installed) {
             delete g_w3_adj_cache;       g_w3_adj_cache       = nullptr;
             delete g_w3_adj_cores_cache; g_w3_adj_cores_cache = nullptr;
