@@ -1,4 +1,4 @@
-# EU4 Performance Accelerator `v3.2.0` (`1.37.5 x64`)
+# EU4 Performance Accelerator `v3.3.0` (`1.37.5 x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -54,7 +54,7 @@ All measurements were recorded at Speed 5 on identical hardware via `QueryPerfor
 
 ---
 
-## Complete Optimization Catalog (`v3.2.0`)
+## Complete Optimization Catalog (`v3.3.0`)
 
 Every optimization targets a verified Clausewitz bottleneck under strict **100% bit-exact** equivalence.
 

@@ -1,9 +1,9 @@
 #pragma once
 
 #define EU4_PERF_VERSION_MAJOR 3
-#define EU4_PERF_VERSION_MINOR 2
-#define EU4_PERF_VERSION_PATCH 2
+#define EU4_PERF_VERSION_MINOR 3
+#define EU4_PERF_VERSION_PATCH 0
 
-#define EU4_PERF_VERSION_STR   "3.2.2"
-#define EU4_PERF_VERSION_TAG   "v3.2.2"
-#define EU4_PERF_LOG_PREFIX    "[v3.2.2]"
+#define EU4_PERF_VERSION_STR   "3.3.0"
+#define EU4_PERF_VERSION_TAG   "v3.3.0"
+#define EU4_PERF_LOG_PREFIX    "[v3.3.0]"
