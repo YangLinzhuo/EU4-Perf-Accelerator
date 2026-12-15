@@ -555,7 +555,7 @@ void InitWave3Hooks(uintptr_t eu4_base) {
 
     if (g_cfg.log_path[0]) {
         char buf[320];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [Wave3-LateAI] CalcBaseWarScore=%s IsWithinAdjDepth=%s CalcAiProvWeight=%s",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [WarAdjAI] CalcBaseWarScore=%s IsWithinAdjDepth=%s CalcAiProvWeight=%s",
                   g_w3_ws_installed  ? "OK" : "OFF",
                   g_w3_adj_installed ? "OK" : "OFF",
                   g_w3_aiw_installed ? "OK" : "OFF");

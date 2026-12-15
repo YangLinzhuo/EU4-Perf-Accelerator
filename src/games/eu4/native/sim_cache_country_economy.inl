@@ -513,7 +513,7 @@ void InitWaveKHooks(uintptr_t eu4_base) {
 
     if (g_cfg.log_path[0]) {
         char buf[256];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [WaveK] Upkeep=%s, UpdTotDev=%s, Rk93F2=%s, UpdPP=%s",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [CtryEcon] Upkeep=%s, UpdTotDev=%s, Rk93F2=%s, UpdPP=%s",
             g_wk_upkeep_installed ? "OK" : "OFF",
             g_wk_totdev_installed ? "OK" : "OFF",
             g_wk_rk93f2_installed ? "OK" : "OFF",

@@ -408,7 +408,7 @@ void InitWaveGHooks(uintptr_t eu4_base) {
 
     if (g_cfg.log_path[0]) {
         char buf[320];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [WaveG-AiFM] CalcLD=%s ActO1=%s WarScore=%s (G4-StrMaxFL + I5-CDW retired)",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [AiFM-War] CalcLD=%s ActO1=%s WarScore=%s",
                   g_wg_ld_installed  ? "OK" : "OFF",
                   g_wg_act_installed ? "OK" : "OFF",
                   g_wg_ws_installed  ? "OK" : "OFF");

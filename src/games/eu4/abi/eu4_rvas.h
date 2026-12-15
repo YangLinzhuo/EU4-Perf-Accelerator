@@ -1191,7 +1191,7 @@ inline HookSpec kHookMenuChecksumPoll = {
     {0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0x30, 0x04, 0x00, 0x00, 0x48, 0x8B, 0xF9}
 };
 
-// (AI_FM) 0-RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: AI ForceManager & WarScore.
 inline HookSpec  kHookCalcLibertyDesire = {"Ctry_CalcLibertyDesire", 0, 0, 0, {}};
 inline HookSpec  kHookAiFmAddAction     = {"AiFm_AddOrUpdAction",    0, 0, 0, {}};
 inline HookSpec  kHookWarCalcWarScore   = {"CWar_CalcWarScore",      0, 0, 0, {}};
@@ -1200,7 +1200,7 @@ inline HookSpec  kHookIsProvInCoreRange = {"Ctry_IsProvInCoreRange", 0, 0, 0, {}
 inline uintptr_t RVA_Fn_AiFmIsOngoing   = 0;
 inline uintptr_t RVA_g_AiFmMinActScore  = 0;
 
-// RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: country flags & ship/absolutism triggers.
 inline uintptr_t      RVA_Vtbl_TrigAbsolutism = 0;
 inline uintptr_t      RVA_Vtbl_TrigLightShip  = 0;
 inline uintptr_t      RVA_Vtbl_TrigHeavyShip  = 0;
@@ -1209,7 +1209,7 @@ inline uintptr_t      RVA_Vtbl_ClrCtryFlagEff = 0;
 inline VTableHookSpec kVHookSetCtryFlagEff    = {"SetCtryFlagEff", 0, 0};
 inline VTableHookSpec kVHookClrCtryFlagEff    = {"ClrCtryFlagEff", 0, 0};
 
-// RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: country triggers & estate database.
 inline uintptr_t RVA_Vtbl_TrigFormerColonial = 0;
 inline uintptr_t RVA_Vtbl_TrigIsIsland       = 0;
 inline uintptr_t RVA_Vtbl_TrigNumOfLoans     = 0;
@@ -1220,16 +1220,16 @@ inline uintptr_t RVA_Vtbl_TrigUsesDoom       = 0;
 inline uintptr_t RVA_Fn_CtryUsesDoom         = 0;
 inline uintptr_t RVA_g_EstateDb              = 0;
 
-// RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: trade/culture/HRE triggers.
 inline uintptr_t RVA_Vtbl_TrigSameTradeNode   = 0;
 inline uintptr_t RVA_Vtbl_TrigHasOwnerAccCult = 0;
 inline uintptr_t RVA_Vtbl_TrigIsPartOfHRE     = 0;
 
-// Wave J+ 0-RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: culture/revolutionary triggers.
 inline uintptr_t RVA_Vtbl_TrigOwnerCulture    = 0;
 inline uintptr_t RVA_Vtbl_TrigIsRevolutionary = 0;
 
-// RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: country economy, upkeep, total dev & power projection.
 inline HookSpec  kHookGetMonthlyPowerUpkeep   = {"Ctry_GetMonthlyPowerUpkeep", 0, 0, 0, {}};
 inline uintptr_t RVA_Fn_PowerUpkeepBase       = 0;
 inline uintptr_t RVA_Fn_GetMaxFreeDipLeaders  = 0;
@@ -1249,7 +1249,7 @@ inline HookSpec  kHookRkDevMod93F2A0          = {"Ctry_RkDevMod93F2A0",        0
 inline HookSpec  kHookUpdatePowerProjection   = {"Ctry_UpdatePowerProjection", 0, 0, 0, {}};
 inline uintptr_t RVA_Vtbl_TrigNonSovSubjHolds = 0;
 
-// RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: random events, coalition, diplo slots & province buildings.
 inline HookSpec  kHookCountryCheckRandomEvents = {"Ctry_CheckRandomEvents",    0, 0, 0, {}};
 inline uintptr_t RVA_Fn_DateGetDayOfYear       = 0;
 inline HookSpec  kHookCtryAddModList1F0        = {"Ctry_AddModList1F0",        0, 0, 0, {}};
@@ -1271,7 +1271,7 @@ inline HookSpec  kHookProvCalcS26              = {"Prov_CalcS26",              0
 inline HookSpec  kHookProvCalcS33              = {"Prov_CalcS33",              0, 0, 0, {}};
 inline uintptr_t RVA_Fn_S33_A07320             = 0;
 
-// RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: tradition RK elision, sparse RK, event targets & alliance/diplo.
 inline HookSpec       kHookSetArmyTradition       = {"Ctry_SetArmyTradition",   0, 0, 0, {}};
 inline HookSpec       kHookSetNavyTradition       = {"Ctry_SetNavyTradition",   0, 0, 0, {}};
 inline uintptr_t      RVA_CtryDailyUpd_FlushSite  = 0; // cmp byte ptr [r14+0x2885], 0 (8B)
@@ -1307,7 +1307,7 @@ inline uintptr_t      RVA_Fn_TrigIsPartOfHRE      = 0; // 0xC67420
 inline uintptr_t      RVA_Fn_TrigCulture          = 0; // 0xC09500
 inline HookSpec       kHookGovAttr7B1A80          = {"CGov_HasAttr7B1A80",      0, 0, 0, {}};
 
-// RVA dynamic symbols (resolved at runtime via ResolveWaveEAndGExtras — zero hardcoded RVAs).
+// Dynamic 0-RVA symbols: event-option RK, CB K-SWI, neighbor/dynasty triggers & late-game hooks.
 inline VTableHookSpec kVHookSelectEventOpt        = {"SelectEventOpt_Exec",     0, 0};
 inline uintptr_t      RVA_Str_EvOptRKReason       = 0;
 inline uintptr_t      RVA_Fn_ResolveEventHandle   = 0;

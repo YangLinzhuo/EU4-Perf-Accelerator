@@ -3146,7 +3146,7 @@ static void PreWarmParallelCountryReadState() {
     }
 }
 
-// Scope kind stack for Wave F2 sound parallel AST analysis:
+// Scope kind stack for sound parallel AST analysis:
 // 0 = exclusive province owned by current worker, 1 = shared read-only country,
 // 2 = shared read-only province (e.g. capital_scope), 3 = shared read-only unknown (ROOT/FROM).
 enum ParScopeKind : uint8_t {
@@ -3154,7 +3154,7 @@ enum ParScopeKind : uint8_t {
     PSK_SHARED_CTRY  = 1,
     PSK_SHARED_PROV  = 2,
     PSK_SHARED_UNK   = 3,
-    PSK_SHARED_IMMUT = 4, // Wave J+: event_target: scope (may alias another worker's prov -> ONLY immutable reads!)
+    PSK_SHARED_IMMUT = 4, // event_target: scope (may alias another worker's prov -> ONLY immutable reads!)
 };
 
 struct ParWalkState {
@@ -3905,7 +3905,7 @@ static bool WalkParallelTrigSafe(void* trig, int region_depth, int depth, OuterR
                     next_kind = PSK_SHARED_UNK;
                     ok_tok = true;
                 } else if (tok == 0xF && td[0x216u] != 0u) {
-                    // Wave J+: event_target:<name> (verified read-only lookup at +0x6FE560 -> +0x6FB060/+0x6FACF0/+0x76F3E0).
+                    // event_target:<name> (read-only lookup).
                     // Push PSK_SHARED_IMMUT so ONLY strictly immutable triggers (zero mutable vars/flags/mods) are allowed!
                     next_kind = PSK_SHARED_IMMUT;
                     ok_tok = true;

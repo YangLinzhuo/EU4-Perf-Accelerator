@@ -1102,7 +1102,7 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         tv_handles[1] = CreateThread(nullptr, 0, &TvThunk::Entry, &tv_thunks[1], 0, nullptr);
     }
 
-    // 1b. Wave E leaf: unique RIP-free body of CGovAttrBool leaf (boost::get<bool> on [rcx+0xF8]).
+    // 1b. CGovAttrBool leaf: unique RIP-free body (boost::get<bool> on [rcx+0xF8]).
     static constexpr uint8_t kPatLeaf[] = {
         0x48, 0x8B, 0x99, 0xF8, 0x00, 0x00, 0x00,
         0x48, 0x85, 0xDB, 0x74, 0x45,
@@ -1218,7 +1218,7 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // 2. Single fused memchr(0xE8) pass over .text for Wave E + Wave G1/G3/G6 + Wave H + Wave N!
+    // 2. Single fused memchr(0xE8) pass over .text for dynamic trigger/hook extras.
     static constexpr uint8_t kPatEvOptCheck[]  = { 0xB8, 0xAC, 0x00, 0x00, 0x00, 0xBA, 0x94, 0x00, 0x00, 0x00, 0x80, 0xBE, 0xB3, 0x00, 0x00, 0x00, 0x00 };
     static constexpr uint8_t kPatRebel100k[]   = { 0x81, 0xBF, 0x48, 0x01, 0x00, 0x00, 0xA0, 0x86, 0x01, 0x00 };
     static constexpr uint8_t kPatUnitTypeStr[] = { 0x8B, 0x47, 0x20, 0x03, 0x47, 0x1C, 0x0F, 0xAF, 0x05 };
@@ -1901,7 +1901,7 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         ExtractWaveG2FromAddActionFn(pe, act_hit, act_end, act_site_rva, sizeof(kPatAddAction), out_wg);
     }
 
-    // 4. Wave K (K4/K5a/K5b/K6): 0-RVA call-graph & body extraction from kHookCtryMonthlySerial & kHookRefreshKnowledge (<0.1ms).
+    // 4. Country economy & PP extras: 0-RVA call-graph & body extraction from kHookCtryMonthlySerial & kHookRefreshKnowledge (<0.1ms).
     auto read_rel32_call = [&](const uint8_t* buf, uint32_t base_rva, size_t e8_off) -> uint32_t {
         if (buf[e8_off] != 0xE8u) return 0u;
         int32_t rel = 0;
@@ -2906,7 +2906,7 @@ bool RunResolveInternal(uintptr_t module_base,
 
     std::vector<uint32_t> sym_rvas(kSymCount, 0);
     std::vector<uint32_t> off_vals(kOffCount, 0);
-    uint8_t extra_blob[kExtraBlobSize] = {}; // [0..4]: gov_bytes, [5..276]: WaveE..L, [277..388]: WaveM, [389..476]: WaveN, [477..505]: body contracts
+    uint8_t extra_blob[kExtraBlobSize] = {}; // [0..4]: gov_bytes, [5..476]: dynamic extras, [477..505]: body contracts
 
     const uint64_t cache_sig_hash = kSigTableHash ^ ComputeContractTableHash();
     const sig_engine::DiskCacheConfig cache_cfg{ cache_dir, L"eu4_sigs", 0x43533445u , 14u };

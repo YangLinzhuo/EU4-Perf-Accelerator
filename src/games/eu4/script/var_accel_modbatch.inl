@@ -1603,7 +1603,7 @@ void WriteAccelSummary() {
             }
             if (sc.w1_cmod_add_fast > 0 || sc.w1_cmod_get_calls > 0 || sc.w1_mt19937_calls > 0 ||
                 sc.w1_trade_dag_hits > 0 || sc.w1_ctry_prune_calls > 0 || sc.w1_trust_calls > 0 || sc.w1_opinion_calls > 0) {
-                fprintf(f, "  Wave1-7Mod Live      : CModAdd=%llu(fbk=%llu) CModGet=%llu MT19937=%llu TradeDAG=%llu CtryPrune=%.1f%%(%llu/%llu) TrustSkip=%.1f%%(%llu/%llu) OpinProv=%.1f%%(%llu/%llu) mm=%llu\n",
+                fprintf(f, "  CMod/RNG/Trade Live  : CModAdd=%llu(fbk=%llu) CModGet=%llu MT19937=%llu TradeDAG=%llu CtryPrune=%.1f%%(%llu/%llu) TrustSkip=%.1f%%(%llu/%llu) OpinProv=%.1f%%(%llu/%llu) mm=%llu\n",
                         static_cast<unsigned long long>(sc.w1_cmod_add_fast),
                         static_cast<unsigned long long>(sc.w1_cmod_add_fbk),
                         static_cast<unsigned long long>(sc.w1_cmod_get_calls),
@@ -1619,7 +1619,7 @@ void WriteAccelSummary() {
             }
             if (sc.w2_tol_calls > 0 || sc.w2_gov_calls > 0 || sc.w2_smod_calls > 0 || sc.w2_sreg_calls > 0 ||
                 sc.w2_fed_calls > 0 || sc.w2_geo_trig_calls > 0) {
-                fprintf(f, "  Wave2-XRay Live      : GetTolZeroCopy=%llu GovAttr=%.1f%%(%llu/%llu) StaticMod=%.1f%%(%llu/%llu) SuperReg=%.1f%%(%llu/%llu) SameFed=%llu GeoTrig=%.1f%%(%llu/%llu) mm=%llu\n",
+                fprintf(f, "  Tol/Gov/Geo Live     : GetTolZeroCopy=%llu GovAttr=%.1f%%(%llu/%llu) StaticMod=%.1f%%(%llu/%llu) SuperReg=%.1f%%(%llu/%llu) SameFed=%llu GeoTrig=%.1f%%(%llu/%llu) mm=%llu\n",
                         static_cast<unsigned long long>(sc.w2_tol_calls),
                         sc.w2_gov_calls ? (100.0 * static_cast<double>(sc.w2_gov_fast) / static_cast<double>(sc.w2_gov_calls)) : 0.0,
                         static_cast<unsigned long long>(sc.w2_gov_fast), static_cast<unsigned long long>(sc.w2_gov_calls),
@@ -1633,7 +1633,7 @@ void WriteAccelSummary() {
                         static_cast<unsigned long long>(sc.w2_mismatches));
             }
             if (sc.w3_ws_calls > 0 || sc.w3_adj_calls > 0 || sc.w3_aiw_calls > 0 || sc.w3_mismatches > 0) {
-                fprintf(f, "  Wave3-LateAI Live    : WarScore=%.1f%%(%llu/%llu) AdjDepth=%.1f%%(%llu/%llu) AiProvW=%.1f%%(%llu/%llu) mm=%llu\n",
+                fprintf(f, "  War/Adj/AI Live      : WarScore=%.1f%%(%llu/%llu) AdjDepth=%.1f%%(%llu/%llu) AiProvW=%.1f%%(%llu/%llu) mm=%llu\n",
                         sc.w3_ws_calls ? (100.0 * static_cast<double>(sc.w3_ws_hits) / static_cast<double>(sc.w3_ws_calls)) : 0.0,
                         static_cast<unsigned long long>(sc.w3_ws_hits), static_cast<unsigned long long>(sc.w3_ws_calls),
                         sc.w3_adj_calls ? (100.0 * static_cast<double>(sc.w3_adj_hits) / static_cast<double>(sc.w3_adj_calls)) : 0.0,
@@ -1643,7 +1643,7 @@ void WriteAccelSummary() {
                         static_cast<unsigned long long>(sc.w3_mismatches));
             }
             if (sc.wg_ld_calls > 0 || sc.wg_act_calls > 0 || sc.wg_ws_calls > 0 || sc.wg_mismatches > 0) {
-                fprintf(f, "  WaveG-AiFM Live      : ai_fm_ld=%.1f%%(%llu+%llu/%llu) ai_fm_act_o1=%.1f%%(%llu/%llu) ai_fm_ws=%.1f%%(%llu/%llu) mm=%llu\n",
+                fprintf(f, "  AiFM/WarScore Live   : ai_fm_ld=%.1f%%(%llu+%llu/%llu) ai_fm_act_o1=%.1f%%(%llu/%llu) ai_fm_ws=%.1f%%(%llu/%llu) mm=%llu\n",
                         sc.wg_ld_calls ? (100.0 * static_cast<double>(sc.wg_ld_nonsubj + sc.wg_ld_hits) / static_cast<double>(sc.wg_ld_calls)) : 0.0,
                         static_cast<unsigned long long>(sc.wg_ld_nonsubj), static_cast<unsigned long long>(sc.wg_ld_hits),
                         static_cast<unsigned long long>(sc.wg_ld_calls),
@@ -1655,7 +1655,7 @@ void WriteAccelSummary() {
             }
             if (sc.wk_upkeep_skip > 0 || sc.wk_pp_skip > 0 || sc.wk_rk_fused > 0 || sc.wk_mismatches > 0 ||
                 g_mut_targeted.load(std::memory_order_relaxed) > 0) {
-                fprintf(f, "  WaveK Live           : mut_targeted=%llu upkeep_skip=%llu pp_skip=%llu rk_fused=%llu upd_est_memo=%llu(full=%llu,split=%llu) mm=%llu\n",
+                fprintf(f, "  CtryEcon Live        : mut_targeted=%llu upkeep_skip=%llu pp_skip=%llu rk_fused=%llu upd_est_memo=%llu(full=%llu,split=%llu) mm=%llu\n",
                         static_cast<unsigned long long>(g_mut_targeted.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(sc.wk_upkeep_skip),
                         static_cast<unsigned long long>(sc.wk_pp_skip),
@@ -1666,7 +1666,7 @@ void WriteAccelSummary() {
                         static_cast<unsigned long long>(sc.wk_mismatches));
             }
             if (sc.wl_coal_fast > 0 || sc.wl_diplo_fast > 0 || sc.wl_bldg_hits > 0 || sc.wl_mismatches > 0) {
-                fprintf(f, "  WaveL Live           : coal_fast=%llu diplo_fast=%llu bldg_memo=%llu mm=%llu\n",
+                fprintf(f, "  Diplo/Bldg Live      : coal_fast=%llu diplo_fast=%llu bldg_memo=%llu mm=%llu\n",
                         static_cast<unsigned long long>(sc.wl_coal_fast),
                         static_cast<unsigned long long>(sc.wl_diplo_fast),
                         static_cast<unsigned long long>(sc.wl_bldg_hits),
@@ -1680,7 +1680,7 @@ void WriteAccelSummary() {
                     g_wm_xscope_inline_hits.load(std::memory_order_relaxed) > 0 ||
                     g_wm_rem_bldg_noop.load(std::memory_order_relaxed) > 0 ||
                     g_wm_ctry_mod_noop.load(std::memory_order_relaxed) > 0) {
-                    fprintf(f, "  WaveM Live           : trad_rk_elided=%llu(mon=%llu,daily=%llu,cm_flush=%llu) | rk_sparse(div=%llu,zero=%llu,abp_skip=%llu) | xscope(inl=%llu,cache=%llu) | cmod(noop=%llu,net=%llu,s34d=%llu,s2e1=%llu,eclim=%llu) | rem_bldg_noop=%llu | ally=%llu diplo_ag=%llu gov_attr=%llu mm=%llu\n",
+                    fprintf(f, "  RK/Script/CMod Live  : trad_rk_elided=%llu(mon=%llu,daily=%llu,cm_flush=%llu) | rk_sparse(div=%llu,zero=%llu,abp_skip=%llu) | xscope(inl=%llu,cache=%llu) | cmod(noop=%llu,net=%llu,s34d=%llu,s2e1=%llu,eclim=%llu) | rem_bldg_noop=%llu | ally=%llu diplo_ag=%llu gov_attr=%llu mm=%llu\n",
                             static_cast<unsigned long long>(trad_tot),
                             static_cast<unsigned long long>(sc.wm_trad_rk_elided_mon),
                             static_cast<unsigned long long>(sc.wm_trad_rk_elided_daily),
@@ -1712,7 +1712,7 @@ void WriteAccelSummary() {
                     sc.wn_unit_str_hits > 0 || sc.wn_core_act_hits > 0 ||
                     cm_st.wn_s27_skips > 0 || rk_st.wn_border_stamp_fast > 0 ||
                     sc.wn_calc_ae_hits > 0 || wn_mm > 0) {
-                    fprintf(f, "  WaveN Live           : trdclr_o1=%llu(fl=%llu) evopt_rk=%llu | cb_kswi(c=%llu,nb_sk=%llu,ev=%llu) nb_jit=%llu dyn=%llu | rebel_sc=%llu hre_memo=%llu ustr=%llu core_act=%llu s27=%llu bstamp=%llu ae=%llu | mm=%llu\n",
+                    fprintf(f, "  CB/Trade/Late Live   : trdclr_o1=%llu(fl=%llu) evopt_rk=%llu | cb_kswi(c=%llu,nb_sk=%llu,ev=%llu) nb_jit=%llu dyn=%llu | rebel_sc=%llu hre_memo=%llu ustr=%llu core_act=%llu s27=%llu bstamp=%llu ae=%llu | mm=%llu\n",
                             static_cast<unsigned long long>(sc.wn_trdclr_o1_skips),
                             static_cast<unsigned long long>(sc.wn_trdclr_flushes),
                             static_cast<unsigned long long>(rk_st.wn_evopt_rk_elided),
@@ -1938,7 +1938,7 @@ void WriteAccelSummary() {
         uint64_t oreg_tot = g_oreg_stats[0].calls + g_oreg_stats[1].calls + g_oreg_stats[2].calls;
         if (oreg_tot > 0) {
             static const char* kORegNames[3] = { "R1_REGION_PURE", "R2_REG_DEFER", "R3_REG_IMPURE" };
-            fprintf(f, "\n[OuterRegionAudit] Disjoint-Region Parallelism (ParallelReg: %llu loops, %llu regions, %.1f ms | WaveE/F/H/I/J/K: par_rem_mod=%llu par_add_mod=%llu par_ctry_mut=%llu mut_targeted=%llu upd_est_dead_skip=%llu upd_est_live_noest_skip=%llu upd_est_daily_fast=%llu upd_est_memo=%llu(full=%llu,split=%llu) gov_bool_trig=0x%llX):\n",
+            fprintf(f, "\n[OuterRegionAudit] Disjoint-Region Parallelism (ParallelReg: %llu loops, %llu regions, %.1f ms | par_rem_mod=%llu par_add_mod=%llu par_ctry_mut=%llu mut_targeted=%llu upd_est_dead_skip=%llu upd_est_live_noest_skip=%llu upd_est_daily_fast=%llu upd_est_memo=%llu(full=%llu,split=%llu) gov_bool_trig=0x%llX):\n",
                     static_cast<unsigned long long>(g_par_pool.par_reg_loops),
                     static_cast<unsigned long long>(g_par_pool.par_reg_regions),
                     static_cast<double>(g_par_pool.par_reg_qpc) * g_qpc_to_ms,

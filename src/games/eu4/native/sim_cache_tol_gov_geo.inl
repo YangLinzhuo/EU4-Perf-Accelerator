@@ -413,7 +413,7 @@ void InitWave2Hooks(uintptr_t eu4_base) {
 
     if (g_cfg.log_path[0]) {
         char buf[420];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [Wave2-XRay] GetTolZeroCopy=%s GovReformBitset=%s StaticModFlat=%s SuperRegCache=%s SameFedZeroLock=%s GeoTrigCache=%s/%s/%s",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [TolGovGeo] GetTolZeroCopy=%s GovReformBitset=%s StaticModFlat=%s SuperRegCache=%s SameFedZeroLock=%s GeoTrigCache=%s/%s/%s",
                   g_w2_tol_installed    ? "OK" : "OFF",
                   g_w2_gov_installed    ? "OK" : "OFF",
                   g_w2_smod_installed   ? "OK" : "OFF",
