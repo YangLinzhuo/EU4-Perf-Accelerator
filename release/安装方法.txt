@@ -1,11 +1,11 @@
-EU4 性能加速插件 v3.2.0（1.37.5 x64）
+EU4 性能加速插件 v3.3.0（1.37.5 x64）
 
    面向 《欧陆风云 4》1.37.5（Windows x64 / Steam Proton，默认纯 0-RVA 动态解析，支持 Steam / GOG / Epic / 扩展 PE 构建）的原生 C++ 性能优化插件。
 
    1. 将 plugins 文件夹解压入 EU4 游戏根目录（已有旧版双字节汉化补丁或其他 version.dll 引导器者，请保留原有 version.dll 不要覆盖；纯英文原版无 version.dll 时，将本包内开源 version.dll 与 plugins 文件夹一并解压至游戏根目录）。默认 profile = auto 会在每次启动时根据当前播放集自动匹配 universal 或 mt30 模式。
    2. 正常启动游戏。运行日志输出在 plugins\eu4_perf_accel.log 中；如需记录每日耗时，将配置项 log_bench 改为 1 即可。
 
-EU4 Performance Accelerator v3.2.0 (1.37.5 x64)
+EU4 Performance Accelerator v3.3.0 (1.37.5 x64)
 
 A native C++ performance optimization plugin for Europa Universalis IV 1.37.5 (Windows x64 / Steam Proton — Steam, GOG, Epic, and Extended-PE builds via default Pure 0-RVA dynamic resolution).
 
