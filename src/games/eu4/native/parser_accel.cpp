@@ -281,7 +281,6 @@ std::atomic<uint32_t> g_meta_mismatch_logged{0};
 thread_local int32_t  t_in_lex_verify = 0;
 
 ckit::vfs::PhysfsVfsCache g_vfs_cache;
-// g_eu4_dir_lower / g_userdir_lower declared above for startup prefetch manifest hashing.
 
 #define PARSER_HOT_INC(atom_var) do { \
     thread_local uint32_t tl_p_ = 0; \
@@ -819,9 +818,16 @@ restart_token:
             out_ret = 1;
             return true;
         }
+        int32_t tok_id = static_cast<int32_t>(pt);
+        if (pt == 0xFDu) {
+            if (eu4::TOK_LexerGt == 0u) return false;
+            tok_id = static_cast<int32_t>(eu4::TOK_LexerGt);
+        } else if (pt == 0xFCu) {
+            if (eu4::TOK_LexerLt == 0u) return false;
+            tok_id = static_cast<int32_t>(eu4::TOK_LexerLt);
+        }
         tok_buf[0] = static_cast<char>(c);
         tok_buf[1] = '\0';
-        int32_t tok_id = (pt == 0xFDu) ? 0x1D3 : ((pt == 0xFCu) ? 0x1D4 : static_cast<int32_t>(pt));
         *reinterpret_cast<int32_t*>(lex + 0x14) = tok_id;
         lex[0x218] = 0u;
         sync_stream();
@@ -1584,9 +1590,23 @@ restart_t:
             out.handled_fast = false;
             return out;
         }
+        int32_t tok_id = static_cast<int32_t>(pt);
+        if (pt == 0xFDu) {
+            if (eu4::TOK_LexerGt == 0u) {
+                out.handled_fast = false;
+                return out;
+            }
+            tok_id = static_cast<int32_t>(eu4::TOK_LexerGt);
+        } else if (pt == 0xFCu) {
+            if (eu4::TOK_LexerLt == 0u) {
+                out.handled_fast = false;
+                return out;
+            }
+            tok_id = static_cast<int32_t>(eu4::TOK_LexerLt);
+        }
         out.text[0] = static_cast<char>(c);
         out.text[1] = '\0';
-        out.tok_id = (pt == 0xFDu) ? 0x1D3 : ((pt == 0xFCu) ? 0x1D4 : static_cast<int32_t>(pt));
+        out.tok_id = tok_id;
         commit_state();
         out.handled_fast = true;
         out.ret = 1;
@@ -1655,7 +1675,8 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
 
     bool ok = true;
     if (cfg.fast_lexer) {
-        g_lexer_installed = (eu4::kVHookTextLexerGnt.slot_rva != 0u && eu4::kVHookTextLexerGnt.fn_rva != 0u) &&
+        g_lexer_installed = (eu4::TOK_LexerGt != 0u && eu4::TOK_LexerLt != 0u) &&
+                            (eu4::kVHookTextLexerGnt.slot_rva != 0u && eu4::kVHookTextLexerGnt.fn_rva != 0u) &&
                             perf_hook::InstallVTableHook(
                                 eu4::kVHookTextLexerGnt.name,
                                 eu4_base + eu4::kVHookTextLexerGnt.slot_rva,

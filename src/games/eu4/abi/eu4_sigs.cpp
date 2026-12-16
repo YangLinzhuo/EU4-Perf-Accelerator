@@ -23,7 +23,7 @@ using namespace eu4_sigs_tbl;
 SubsystemCaps g_active_caps = {};
 sig_engine::OverrideTable g_active_overrides = {};
 
-static constexpr size_t kExtraBaseBytes    = 477u;
+static constexpr size_t kExtraBaseBytes    = 485u;
 static constexpr size_t kContractMaskBytes = 32u;
 static constexpr size_t kContractBlobBytes = 5u + kContractMaskBytes;
 static constexpr size_t kExtraBlobSize     = kExtraBaseBytes + kContractBlobBytes;
@@ -176,6 +176,8 @@ inline bool AllNonZero(const std::vector<uint32_t>& vals, std::initializer_list<
 void EvaluateSubsystemCaps(const std::vector<uint32_t>& s,
                            const std::vector<uint32_t>& o,
                            const uint8_t gov_bytes[5],
+                           uint32_t tok_lexer_gt,
+                           uint32_t tok_lexer_lt,
                            SubsystemCaps& c) {
     c = SubsystemCaps{};
 
@@ -312,7 +314,7 @@ void EvaluateSubsystemCaps(const std::vector<uint32_t>& s,
         SYM_RVA_Fn_TrigCurrentAge, SYM_RVA_Fn_TrigContinent
     });
 
-    c.parser_accel = AllNonZero(s, {
+    c.parser_accel = (tok_lexer_gt != 0u && tok_lexer_lt != 0u) && AllNonZero(s, {
         SYM_kVHookTextLexerGnt_slot, SYM_kVHookTextLexerGnt_fn, SYM_RVA_Fn_LexerGetNextToken,
         SYM_kHookReadFixedPoint, SYM_RVA_Fn_LexerQuotedStr,
         SYM_RVA_g_TokenMap, SYM_RVA_Fn_TokenMapLookup,
@@ -2923,6 +2925,134 @@ void ApplyWaveGHookSpec(const sig_engine::PeView& pe, uint32_t rva, eu4::HookSpe
     std::memcpy(dst.prologue, p, 16u);
 }
 
+struct LexerPunctTokens {
+    uint32_t tok_gt = 0;
+    uint32_t tok_lt = 0;
+};
+
+bool ExtractLexerPunctTokens(const sig_engine::PeView& pe,
+                             uint32_t lexer_fn_rva,
+                             LexerPunctTokens& out) noexcept {
+    out = LexerPunctTokens{};
+    if (lexer_fn_rva == 0u) return false;
+    const uint32_t span = sig_engine::detail::ResolveFullFunctionSpan(pe, lexer_fn_rva, 0x2000u);
+    if (span < 0x80u) return false;
+    const uint32_t fn_beg = lexer_fn_rva;
+    const uint32_t fn_end = fn_beg + span;
+    const uint8_t* fn = pe.RvaToPtr(fn_beg, span);
+    if (!fn) return false;
+
+    auto is_0f_prefixed = [&](size_t base, const sig_x64::InsnInfo& ins) noexcept -> bool {
+        return ins.opcode_off >= 1u && fn[base + ins.opcode_off - 1u] == 0x0Fu;
+    };
+
+    auto extract_case_tok = [&](uint32_t case_rva, uint32_t& tok_out) noexcept -> bool {
+        if (case_rva < fn_beg || case_rva >= fn_end) return false;
+        size_t p = static_cast<size_t>(case_rva - fn_beg);
+        for (int step = 0; step < 8 && p < span; ++step) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + p, span - p);
+            if (ins.len == 0 || p + ins.len > span) break;
+            if (!is_0f_prefixed(p, ins) &&
+                fn[p + ins.opcode_off] == 0xC7u &&
+                ins.modrm_off != 0 &&
+                ((fn[p + ins.modrm_off] >> 3) & 7u) == 0u &&
+                !ins.has_rip_rel &&
+                ins.disp_size > 0 && ins.disp32 == 0x14 &&
+                ins.imm_size == 4) {
+                uint32_t imm = 0;
+                std::memcpy(&imm, fn + p + ins.imm_off, 4);
+                tok_out = imm;
+                return true;
+            }
+            if (ins.is_branch_or_call) break;
+            p += ins.len;
+        }
+        return false;
+    };
+
+    size_t off = 0;
+    while (off < span) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, span - off);
+        if (ins.len == 0 || off + ins.len > span) break;
+        const bool is_cmp_5c = (!is_0f_prefixed(off, ins) &&
+                                fn[off + ins.opcode_off] == 0x83u &&
+                                ins.modrm_off != 0 &&
+                                (fn[off + ins.modrm_off] & 0xF8u) == 0xF8u &&
+                                ins.imm_size == 1 &&
+                                fn[off + ins.imm_off] == 0x5Cu);
+        off += ins.len;
+        if (!is_cmp_5c) continue;
+
+        uint32_t idx_tbl_rva = 0;
+        uint32_t jmp_tbl_rva = 0;
+        bool has_ind_jmp = false;
+        size_t scan = off;
+        for (int k = 0; k < 10 && scan < span; ++k) {
+            const sig_x64::InsnInfo si = sig_x64::DecodeInsn(fn + scan, span - scan);
+            if (si.len == 0 || scan + si.len > span) break;
+            if (idx_tbl_rva == 0u &&
+                is_0f_prefixed(scan, si) &&
+                fn[scan + si.opcode_off] == 0xB6u &&
+                si.disp_size == 4 && si.disp32 > 0) {
+                idx_tbl_rva = static_cast<uint32_t>(si.disp32);
+            } else if (idx_tbl_rva != 0u && jmp_tbl_rva == 0u &&
+                       !is_0f_prefixed(scan, si) &&
+                       fn[scan + si.opcode_off] == 0x8Bu &&
+                       si.disp_size == 4 && si.disp32 > 0) {
+                jmp_tbl_rva = static_cast<uint32_t>(si.disp32);
+            } else if (jmp_tbl_rva != 0u &&
+                       !is_0f_prefixed(scan, si) &&
+                       fn[scan + si.opcode_off] == 0xFFu &&
+                       si.modrm_off != 0 &&
+                       (fn[scan + si.modrm_off] & 0xF8u) == 0xE0u) {
+                has_ind_jmp = true;
+                break;
+            }
+            scan += si.len;
+        }
+        if (!has_ind_jmp || idx_tbl_rva == 0u || jmp_tbl_rva == 0u) continue;
+
+        const uint8_t* idx_tbl = pe.RvaToPtr(idx_tbl_rva, 0x5Du);
+        if (!idx_tbl) continue;
+        uint8_t max_idx = 0;
+        for (size_t i = 0; i < 0x5Du; ++i) {
+            if (idx_tbl[i] > max_idx) max_idx = idx_tbl[i];
+        }
+        if (max_idx < 9u || max_idx > 32u) continue;
+
+        const uint8_t* jmp_tbl = pe.RvaToPtr(jmp_tbl_rva, static_cast<size_t>(max_idx + 1u) * 4u);
+        if (!jmp_tbl) continue;
+
+        auto case_for_char = [&](uint8_t ch, uint32_t& tok_out) noexcept -> bool {
+            const uint8_t slot = idx_tbl[ch - 0x21u];
+            uint32_t case_rva = 0;
+            std::memcpy(&case_rva, jmp_tbl + static_cast<size_t>(slot) * 4u, 4);
+            return extract_case_tok(case_rva, tok_out);
+        };
+
+        uint32_t t_lb = 0, t_rb = 0, t_lp = 0, t_rp = 0, t_cm = 0;
+        if (!case_for_char('{', t_lb) || t_lb != 3u ||
+            !case_for_char('}', t_rb) || t_rb != 4u ||
+            !case_for_char('(', t_lp) || t_lp != 5u ||
+            !case_for_char(')', t_rp) || t_rp != 6u ||
+            !case_for_char(',', t_cm) || t_cm != 8u) {
+            continue;
+        }
+
+        uint32_t gt_tok = 0, lt_tok = 0;
+        if (!case_for_char('>', gt_tok) || !case_for_char('<', lt_tok)) continue;
+        if (gt_tok <= 0x0Fu || gt_tok >= 0x10000u ||
+            lt_tok <= 0x0Fu || lt_tok >= 0x10000u ||
+            gt_tok == lt_tok) {
+            continue;
+        }
+        out.tok_gt = gt_tok;
+        out.tok_lt = lt_tok;
+        return true;
+    }
+    return false;
+}
+
 bool VerifyCacheAnchors(const sig_engine::PeView& pe, const std::vector<uint32_t>& sym_rvas) {
     const uint32_t s_rva = sym_rvas[SYM_RVA_Str_GovMechBg];
     const uint8_t* sp = (s_rva != 0) ? pe.RvaToPtr(s_rva, 20) : nullptr;
@@ -3210,6 +3340,8 @@ void ApplyPostContractOverrides(const sig_engine::PeView& pe,
     apply_extra_off("OFF_Ctry_CachedData", eu4::OFF_Ctry_CachedData);
     apply_extra_off("OFF_StaticMods_ArmyTrad", eu4::OFF_StaticMods_ArmyTrad);
     apply_extra_off("OFF_StaticMods_NavyTrad", eu4::OFF_StaticMods_NavyTrad);
+    apply_extra_off("TOK_LexerGt", eu4::TOK_LexerGt);
+    apply_extra_off("TOK_LexerLt", eu4::TOK_LexerLt);
 
     out.force_disabled_count = static_cast<uint32_t>(ov.force_disable_subsystems.size());
 }
@@ -3253,7 +3385,7 @@ bool RunResolveInternal(uintptr_t module_base,
     if (override_table.matched_pe) {
         cache_sig_hash ^= (override_table.override_hash * 0x9E3779B97F4A7C15ULL);
     }
-    const sig_engine::DiskCacheConfig cache_cfg{ cache_dir, L"eu4_sigs", 0x43533445u , 15u };
+    const sig_engine::DiskCacheConfig cache_cfg{ cache_dir, L"eu4_sigs", 0x43533445u , 16u };
     const bool use_cache = (cache_dir != nullptr && cache_dir[0] != L'\0' && fail_sym_count == 0 && body_contract_mode != 0u);
     if (use_cache &&
         sig_engine::RvaDiskCache::Load(
@@ -3445,6 +3577,13 @@ bool RunResolveInternal(uintptr_t module_base,
         std::memcpy(extra_blob + 273, &wl.s33_a07320_fn,                4);
         std::memcpy(extra_blob + 277, &wm, sizeof(WaveMExtras));
         std::memcpy(extra_blob + 389, &wn, sizeof(WaveNExtras));
+
+        LexerPunctTokens lex_toks{};
+        const uint32_t lexer_fn_rva = sym_rvas[SYM_RVA_Fn_LexerGetNextToken]
+            ? sym_rvas[SYM_RVA_Fn_LexerGetNextToken]
+            : sym_rvas[SYM_kVHookTextLexerGnt_fn];
+        (void)ExtractLexerPunctTokens(pe, lexer_fn_rva, lex_toks);
+        std::memcpy(extra_blob + 477, &lex_toks, sizeof(LexerPunctTokens));
     }
 
     if (fail_sym_names && fail_sym_count > 0) {
@@ -3456,6 +3595,11 @@ bool RunResolveInternal(uintptr_t module_base,
             }
             for (uint32_t i = 0; i < kOffCount; ++i) {
                 if (std::strcmp(kOffNames[i], target) == 0) off_vals[i] = 0;
+            }
+            if (std::strcmp(target, "TOK_LexerGt") == 0) {
+                std::memset(extra_blob + 477, 0, 4);
+            } else if (std::strcmp(target, "TOK_LexerLt") == 0) {
+                std::memset(extra_blob + 481, 0, 4);
             }
         }
     }
@@ -3683,6 +3827,11 @@ bool RunResolveInternal(uintptr_t module_base,
         ApplyWaveGHookSpec(pe, wn.fn_border_stamp_rebuild, eu4::kHookBorderStampRebuild);
         ApplyWaveGHookSpec(pe, wn.fn_calc_ae,             eu4::kHookCalcAggressiveExp);
         eu4::RVA_g_AeCacheEts              = wn.g_ae_cache_ets;
+
+        LexerPunctTokens lex_toks{};
+        std::memcpy(&lex_toks, extra_blob + 477, sizeof(LexerPunctTokens));
+        eu4::TOK_LexerGt = lex_toks.tok_gt;
+        eu4::TOK_LexerLt = lex_toks.tok_lt;
     }
 
     if (out.from_cache) {
@@ -3709,8 +3858,9 @@ bool RunResolveInternal(uintptr_t module_base,
         }
     }
 
-    EvaluateSubsystemCaps(sym_rvas, off_vals, extra_blob, out.caps);
-    out.caps.all_resolved = (out.unresolved_symbols == 0 && out.resolved_offsets == out.total_offsets);
+    EvaluateSubsystemCaps(sym_rvas, off_vals, extra_blob, eu4::TOK_LexerGt, eu4::TOK_LexerLt, out.caps);
+    out.caps.all_resolved = (out.unresolved_symbols == 0 && out.resolved_offsets == out.total_offsets &&
+                             eu4::TOK_LexerGt != 0u && eu4::TOK_LexerLt != 0u);
     g_active_caps = out.caps;
 
     if (use_cache && !out.from_cache && out.caps.core_engine && out.caps.all_resolved) {

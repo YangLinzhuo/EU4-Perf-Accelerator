@@ -82,6 +82,7 @@ uint64_t __fastcall DetourFallbackChangeTags(uint64_t a1, uint64_t a2, uint64_t 
 }
 
 bool IsSubForceDisabled(const char* a, const char* b = nullptr, const char* c = nullptr) noexcept {
+    if (eu4_sigs::IsSubsystemForceDisabled("all")) return true;
     if (a && eu4_sigs::IsSubsystemForceDisabled(a)) return true;
     if (b && eu4_sigs::IsSubsystemForceDisabled(b)) return true;
     if (c && eu4_sigs::IsSubsystemForceDisabled(c)) return true;
@@ -227,6 +228,16 @@ void InitPlugin(HMODULE hMod) {
                 pe_id.anchors_ok = false;
             }
         }
+    }
+    if (eu4_sigs::IsSubsystemForceDisabled("all")) {
+        char log_path[MAX_PATH] = {};
+        _snprintf_s(log_path, sizeof(log_path), _TRUNCATE, "%seu4_perf_accel.log", dir);
+        char msg[512];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    EU4_PERF_LOG_PREFIX " [OVERRIDE] Day-0 master kill-switch (\"all\") active — skipping all hook/patch installation (0-patch no-op).");
+        eng::log::AppendLinePath(log_path, msg);
+        eng::log::FlushAll();
+        return;
     }
     if (!pe_id.valid_pe || eu4::g_active_storefront == eu4::Storefront::Unknown || !pe_id.anchors_ok) {
         char log_path[MAX_PATH] = {};

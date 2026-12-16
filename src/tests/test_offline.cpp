@@ -1639,26 +1639,54 @@ int main(int argc, char** argv) {
 
         eu4_sigs::SigResolveReport cold{}, warm{}, fault{};
         bool ok_cold = eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, cold, false);
+        const uint32_t cold_tok_gt = eu4::TOK_LexerGt;
+        const uint32_t cold_tok_lt = eu4::TOK_LexerLt;
+        eu4::TOK_LexerGt = 0;
+        eu4::TOK_LexerLt = 0;
         bool ok_warm = eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, warm, false);
         DeleteFileW(cache_file);
+        printf("[ANCHOR] rva_daily_tick = 0x%X\n", static_cast<unsigned>(eu4::kHookDailyUpdate.rva));
 
         if (!ok_cold || cold.from_cache || !ok_warm || !warm.from_cache ||
             !(cold.elapsed_ms < 80.0) || !(warm.elapsed_ms < 2.0) ||
             cold.resolved_symbols != cold.total_symbols || cold.unresolved_symbols != 0 ||
             cold.resolved_offsets != cold.total_offsets || cold.safe_near_hooks != cold.total_hooks ||
-            !cold.caps.all_resolved ||
+            !cold.caps.all_resolved || !cold.caps.parser_accel || !warm.caps.parser_accel ||
+            cold_tok_gt == 0u || cold_tok_lt == 0u ||
+            eu4::TOK_LexerGt != cold_tok_gt || eu4::TOK_LexerLt != cold_tok_lt ||
             cold.body_contracts_checked != 241u || cold.body_contracts_slept != 0u ||
             warm.body_contracts_checked != cold.body_contracts_checked || warm.body_contracts_slept != 0u ||
             eu4::RVA_g_GameState != ref_gs || eu4::kHookDailyUpdate.rva != ref_du ||
             eu4::kHookParallelFor.rva != ref_pf || eu4::kHookInGameIdle.rva != ref_idle ||
             eu4::RVA_MonSub_PostLoopEnd != ref_mon ||
             eu4::OFF_Idler_PopupCount != ref_o1 || eu4::OFF_Idler_GfxContext != ref_o2) {
-            printf("[FAIL] Dynamic SigEngine mismatch! cold=%d(cache=%d, %u/%u, off=%u/%u, near=%u/%u, contracts=%u slept=%u [%s], %.2fms) warm=%d(cache=%d, contracts=%u slept=%u, %.2fms)\n",
+            printf("[FAIL] Dynamic SigEngine mismatch! cold=%d(cache=%d, %u/%u, off=%u/%u, near=%u/%u, tok=0x%X/0x%X, contracts=%u slept=%u [%s], %.2fms) warm=%d(cache=%d, tok=0x%X/0x%X, contracts=%u slept=%u, %.2fms)\n",
                    ok_cold ? 1 : 0, cold.from_cache ? 1 : 0, cold.resolved_symbols, cold.total_symbols,
                    cold.resolved_offsets, cold.total_offsets, cold.safe_near_hooks, cold.total_hooks,
+                   cold_tok_gt, cold_tok_lt,
                    cold.body_contracts_checked, cold.body_contracts_slept, cold.body_contract_slept_names, cold.elapsed_ms,
-                   ok_warm ? 1 : 0, warm.from_cache ? 1 : 0, warm.body_contracts_checked, warm.body_contracts_slept, warm.elapsed_ms);
+                   ok_warm ? 1 : 0, warm.from_cache ? 1 : 0, eu4::TOK_LexerGt, eu4::TOK_LexerLt,
+                   warm.body_contracts_checked, warm.body_contracts_slept, warm.elapsed_ms);
             return 1;
+        }
+        {
+            const uint8_t cmp_buf[] = "> <";
+            auto tg = eu4_parser::RunLexerStepForTest(cmp_buf, 3, 0, 1, 0, 0, false, false);
+            auto tl = eu4_parser::RunLexerStepForTest(cmp_buf, 3, tg.new_pos, tg.new_line, tg.new_last, tg.new_putback, false, false);
+            const bool expected_known =
+                (eu4::g_active_storefront != eu4::Storefront::Steam_13750 &&
+                 eu4::g_active_storefront != eu4::Storefront::Gog_13752) ||
+                (eu4::TOK_LexerGt == 0x1D3u && eu4::TOK_LexerLt == 0x1D4u);
+            if (!expected_known || !tg.handled_fast || !tl.handled_fast ||
+                tg.tok_id != static_cast<int32_t>(eu4::TOK_LexerGt) ||
+                tl.tok_id != static_cast<int32_t>(eu4::TOK_LexerLt)) {
+                printf("[FAIL] Dynamic parser punctuation tokens mismatch: '>'=0x%X (got=%d/fast=%d) '<'=0x%X (got=%d/fast=%d)\n",
+                       eu4::TOK_LexerGt, tg.tok_id, tg.handled_fast ? 1 : 0,
+                       eu4::TOK_LexerLt, tl.tok_id, tl.handled_fast ? 1 : 0);
+                return 1;
+            }
+            printf("[PASS] Dynamic parser tokens verified (cold+warm): '>'=0x%X '<'=0x%X\n",
+                   eu4::TOK_LexerGt, eu4::TOK_LexerLt);
         }
         printf("[PASS] Body-Contract Auto-Sleep Guard: %u/%u verified, slept=%u (cold=%.2fms warm=%.2fms)\n",
                cold.body_contracts_checked - cold.body_contracts_slept,
@@ -1726,10 +1754,17 @@ int main(int argc, char** argv) {
         eu4_sigs::SigResolveReport fault_mp{};
         const char* kFailMp[1] = {"kHookLargeFileSendNext"};
         bool ok_flt_mp = eu4_sigs::ResolveAllEu4SymbolsWithFaults(reinterpret_cast<uintptr_t>(vimg.data()), fault_mp, false, kFailMp, 1);
+        eu4_sigs::SigResolveReport fault_tok{};
+        const char* kFailTok[1] = {"TOK_LexerGt"};
+        bool ok_flt_tok = eu4_sigs::ResolveAllEu4SymbolsWithFaults(reinterpret_cast<uintptr_t>(vimg.data()), fault_tok, false, kFailTok, 1);
+        const uint8_t gt_sample[] = ">";
+        const auto gt_failclosed = eu4_parser::RunLexerStepForTest(gt_sample, 1, 0, 1, 0, 0, false, false);
         eu4_sigs::SigResolveReport restore{};
         eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), nullptr, restore, false);
         if (!ok_flt || !fault.caps.core_engine || fault.caps.zip_accel || !fault.caps.sim_cache || !fault.caps.speed5_decouple ||
-            !cold.caps.mp_transfer || !ok_flt_mp || !fault_mp.caps.core_engine || fault_mp.caps.mp_transfer || !fault_mp.caps.zip_accel) {
+            !cold.caps.mp_transfer || !ok_flt_mp || !fault_mp.caps.core_engine || fault_mp.caps.mp_transfer || !fault_mp.caps.zip_accel ||
+            !ok_flt_tok || !fault_tok.caps.core_engine || fault_tok.caps.parser_accel || gt_failclosed.handled_fast ||
+            !restore.caps.parser_accel || eu4::TOK_LexerGt != cold_tok_gt || eu4::TOK_LexerLt != cold_tok_lt) {
             printf("[FAIL] Dynamic SigEngine fault-injection degradation check failed!\n");
             return 1;
         }
@@ -1828,10 +1863,23 @@ int main(int argc, char** argv) {
                        eu4::OFF_Idler_PopupCount);
                 return 1;
             }
+            std::string ov_all_json = std::string(R"({"status":"VERIFIED","size_of_image":")") + sz_buf +
+                R"(","pe_sha256":")" + hdr_hex +
+                R"(","force_disable_subsystems":["ALL"]})";
+            eu4_sigs::SigResolveReport ov_all_rep{};
+            if (!eu4_sigs::ResolveAllEu4SymbolsWithOverrides(
+                    reinterpret_cast<uintptr_t>(vimg.data()), nullptr, ov_all_rep, false,
+                    ov_all_json.data(), ov_all_json.size(), 1u) ||
+                !eu4_sigs::IsSubsystemForceDisabled("all") ||
+                !eu4_sigs::IsSubsystemForceDisabled("sim_cache")) {
+                printf("[FAIL] EU4 OverrideTable Day-0 \"all\" kill-switch check failed!\n");
+                return 1;
+            }
             eu4_sigs::SigResolveReport clean_rep{};
             if (!eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), nullptr, clean_rep, false) ||
                 eu4::kHookZipDeflateStream.rva == 0u || eu4::kVHookSetVarEff.slot_rva == 0u ||
-                eu4::OFF_Idler_PopupCount != ref_o1 || eu4_sigs::IsSubsystemForceDisabled("zip")) {
+                eu4::OFF_Idler_PopupCount != ref_o1 || eu4_sigs::IsSubsystemForceDisabled("zip") ||
+                eu4_sigs::IsSubsystemForceDisabled("all")) {
                 printf("[FAIL] EU4 OverrideTable restore check failed!\n");
                 return 1;
             }

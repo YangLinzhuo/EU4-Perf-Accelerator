@@ -1329,6 +1329,8 @@ inline HookSpec       kHookProvCalcS27            = {"Prov_CalcS27_B44F50",     
 inline HookSpec       kHookBorderStampRebuild     = {"BorderStamp_Rebuild",     0, 0, 0, {}};
 inline HookSpec       kHookCalcAggressiveExp      = {"Ctry_CalcAE",             0, 0, 0, {}};
 inline uintptr_t      RVA_g_AeCacheEts            = 0;
+inline uint32_t       TOK_LexerGt                 = 0;
+inline uint32_t       TOK_LexerLt                 = 0;
 
 #include "eu4_rvas_gog.inl"
 
