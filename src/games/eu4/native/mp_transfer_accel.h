@@ -8,8 +8,6 @@ bool InitMpTransferAccel(uintptr_t eu4_base, const char* log_path, const ckit::m
 
 void ShutdownMpTransferAccel(bool process_terminating = false);
 
-ckit::mp::MpTransferStats GetMpTransferStats();
-
 bool ProbeSteamSendPacketInMappedPeForTest(uintptr_t mapped_base,
                                            bool is_live_relocated,
                                            uint32_t& out_fn_rva,

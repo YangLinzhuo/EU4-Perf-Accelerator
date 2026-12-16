@@ -2761,22 +2761,15 @@ static void CommitParallelCtryMutCollector(ParallelCtryMutCollector& col) {
 
 }
 
-uintptr_t GetEu4Base() { return g_eu4_base; }
 int32_t GetLocalVarDepthFast() { return FastGetLocalVarDepth(); }
 uint16_t InternAstStr(const eu4::MsvcString* ast_str) { return InternAstString(ast_str); }
 FlatTable* GetProvTable(int32_t pid, void*& out_cv) { return ResolveProvTable(pid, out_cv); }
 FlatTable* GetCountryTable(int16_t cid, void*& out_cv) { return ResolveCountryTable(cid, out_cv); }
 int32_t ReadFlatVar(FlatTable* tbl, void* cv, uint16_t var_id) { return FlatGet(tbl, cv, var_id); }
-void WriteFlatVar(FlatTable* tbl, void* cv, uint16_t var_id, int32_t val) { FlatSet(tbl, cv, var_id, val); }
-void FlushFlatTable(FlatTable* tbl, void* cv) { FlushTableToNative(tbl, cv); }
 bool HasProvinceFlagFast(int32_t pid, uint16_t flag_id) {
     HOT_INC(g_simd_flag_checks);
     if (eu4_xray::IsDeepXRayEnabled()) eu4_xray::RecordFeb1Flag(eu4_xray::FSRC_MT_LOOP, flag_id);
     return CheckProvFlagSimd(pid, flag_id);
-}
-bool HasCountryFlagFast(int16_t cid, uint16_t flag_id) {
-    HOT_INC(g_simd_flag_checks);
-    return CheckCountryFlagSimd(cid, flag_id);
 }
 bool IsVerifyMode() { return g_cfg.verify_mode; }
 bool IsInParallelWorker() { return t_in_parallel_worker; }
@@ -5356,10 +5349,6 @@ void ShutdownVarAccel(bool process_terminating) {
 
 ProvFlagBitset* GetOrBuildProvFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, int32_t prov_cnt) {
     return GetOrBuildProvFlagBitsetImpl(flag_id, all_provs, prov_cnt);
-}
-
-bool TryQueryProvFlagBitset(int32_t pid, uint16_t flag_id, bool& out_has_flag) {
-    return TryQueryProvFlagBitsetImpl(pid, flag_id, out_has_flag);
 }
 
 void NotifyProvFlagSet(int32_t pid, uint16_t flag_id) {

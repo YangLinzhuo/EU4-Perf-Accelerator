@@ -51,16 +51,12 @@ void FlushAccelSummary();
 double GetQpcToMs();
 void ShutdownVarAccel(bool process_terminating = false);
 
-uintptr_t GetEu4Base();
 int32_t GetLocalVarDepthFast();
 uint16_t InternAstStr(const eu4::MsvcString* ast_str);
 FlatTable* GetProvTable(int32_t pid, void*& out_cv);
 FlatTable* GetCountryTable(int16_t cid, void*& out_cv);
 int32_t ReadFlatVar(FlatTable* tbl, void* cv, uint16_t var_id);
-void WriteFlatVar(FlatTable* tbl, void* cv, uint16_t var_id, int32_t val);
-void FlushFlatTable(FlatTable* tbl, void* cv);
 bool HasProvinceFlagFast(int32_t pid, uint16_t flag_id);
-bool HasCountryFlagFast(int16_t cid, uint16_t flag_id);
 
 constexpr uint32_t kMaxAllProvBits  = 16384u;
 constexpr uint32_t kProvBitsetWords = kMaxAllProvBits / 64u;
@@ -70,7 +66,6 @@ struct ProvFlagBitset {
     std::atomic<uint64_t> words[kProvBitsetWords]{};
 };
 ProvFlagBitset* GetOrBuildProvFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, int32_t prov_cnt);
-bool TryQueryProvFlagBitset(int32_t pid, uint16_t flag_id, bool& out_has_flag);
 void NotifyProvFlagSet(int32_t pid, uint16_t flag_id);
 void NotifyProvFlagClear(int32_t pid, uint16_t flag_id);
 void InvalidateProvFlagIndex();

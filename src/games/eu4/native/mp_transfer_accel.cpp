@@ -601,10 +601,6 @@ void ShutdownMpTransferAccel(bool process_terminating) {
     g_active = false;
 }
 
-ckit::mp::MpTransferStats GetMpTransferStats() {
-    return g_mgr.GetStats();
-}
-
 bool ProbeSteamSendPacketInMappedPeForTest(uintptr_t mapped_base,
                                            bool is_live_relocated,
                                            uint32_t& out_fn_rva,

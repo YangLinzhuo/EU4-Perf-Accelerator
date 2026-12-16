@@ -12,7 +12,6 @@
 
 #include <cstdio>
 #include <cstring>
-#include <cwchar>
 #include <vector>
 
 namespace eu4_sigs {
@@ -30,30 +29,14 @@ static constexpr size_t kContractBlobBytes = 5u + kContractMaskBytes;
 static constexpr size_t kExtraBlobSize     = kExtraBaseBytes + kContractBlobBytes;
 
 uint64_t ComputeContractTableHash() noexcept {
-    uint64_t h = 0xCBF29CE484222325ULL;
-    auto mix = [&](uint64_t v) noexcept {
-        h ^= v;
-        h *= 0x100000001B3ULL;
+    static constexpr sig_engine::BodyContract kContracts[] = {
+#define EU4_CONTRACT_ENTRY(nm, hs, dh1, dh2, bh1, bh2) \
+        { nm, 0u, dh1, dh2, bh1, bh2 },
+        EU4_BODY_CONTRACT_SLOTS(EU4_CONTRACT_ENTRY)
+        EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_CONTRACT_ENTRY)
+#undef EU4_CONTRACT_ENTRY
     };
-#define EU4_MIX_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
-    mix(dh1); mix(dh2); mix(bh1); mix(bh2);
-    EU4_BODY_CONTRACT_SLOTS(EU4_MIX_CONTRACT)
-    EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_MIX_CONTRACT)
-#undef EU4_MIX_CONTRACT
-    return h;
-}
-
-void AppendSleptName(SigResolveReport& out, size_t& name_pos, const char* name) noexcept {
-    if (!name || name_pos + 2u >= sizeof(out.body_contract_slept_names)) return;
-    if (name_pos > 0u) {
-        out.body_contract_slept_names[name_pos++] = ',';
-    }
-    const size_t nlen  = std::strlen(name);
-    const size_t avail = sizeof(out.body_contract_slept_names) - 1u - name_pos;
-    const size_t cp    = (nlen < avail) ? nlen : avail;
-    std::memcpy(out.body_contract_slept_names + name_pos, name, cp);
-    name_pos += cp;
-    out.body_contract_slept_names[name_pos] = '\0';
+    return sig_engine::ComputeContractTableHash(kContracts, std::size(kContracts));
 }
 
 void SleepHookSpec(eu4::HookSpec& hs) noexcept {
@@ -96,7 +79,7 @@ void ApplyBodyContractsCold(const sig_engine::PeView& pe,
                 slept_mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7u));
             }
             ++out.body_contracts_slept;
-            AppendSleptName(out, name_pos, name);
+            sig_engine::AppendSleptContractName(out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
         }
     };
 #define EU4_CHECK_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
@@ -116,7 +99,7 @@ void ApplyBodyContractsCold(const sig_engine::PeView& pe,
                 slept_mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7u));
             }
             ++out.body_contracts_slept;
-            AppendSleptName(out, name_pos, name);
+            sig_engine::AppendSleptContractName(out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
         }
     };
 #define EU4_CHECK_VTABLE_CONTRACT(nm, vhs, dh1, dh2, bh1, bh2) \
@@ -157,7 +140,7 @@ void ApplyBodyContractsWarm(const uint8_t* contract_blob,
         if (idx < kContractMaskBytes * 8u &&
             (slept_mask[idx >> 3] & static_cast<uint8_t>(1u << (idx & 7u))) != 0u) {
             SleepHookSpec(hs);
-            AppendSleptName(out, name_pos, name);
+            sig_engine::AppendSleptContractName(out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
         }
     };
 #define EU4_REPLAY_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
@@ -170,7 +153,7 @@ void ApplyBodyContractsWarm(const uint8_t* contract_blob,
         if (idx < kContractMaskBytes * 8u &&
             (slept_mask[idx >> 3] & static_cast<uint8_t>(1u << (idx & 7u))) != 0u) {
             SleepVTableHookSpec(vhs);
-            AppendSleptName(out, name_pos, name);
+            sig_engine::AppendSleptContractName(out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
         }
     };
 #define EU4_REPLAY_VTABLE_CONTRACT(nm, vhs, dh1, dh2, bh1, bh2) \
@@ -2959,41 +2942,7 @@ bool VerifyCacheAnchors(const sig_engine::PeView& pe, const std::vector<uint32_t
 }
 
 void AppendOverrideItem(SigResolveReport& out, size_t& pos, const char* item) noexcept {
-    if (!item || !item[0] || pos + 2u >= sizeof(out.override_summary)) return;
-    if (pos > 0u) out.override_summary[pos++] = ',';
-    const size_t nlen  = std::strlen(item);
-    const size_t avail = sizeof(out.override_summary) - 1u - pos;
-    const size_t cp    = (nlen < avail) ? nlen : avail;
-    std::memcpy(out.override_summary + pos, item, cp);
-    pos += cp;
-    out.override_summary[pos] = '\0';
-}
-
-bool TryLoadOverrideFile(const wchar_t* dir_path,
-                         const sig_engine::PeView& pe,
-                         bool is_live_relocated,
-                         sig_engine::OverrideTable& out_ov) {
-    if (!dir_path || !dir_path[0]) return false;
-    wchar_t json_path[MAX_PATH]{};
-    const size_t dlen = std::wcslen(dir_path);
-    const bool has_sep = (dlen > 0u && (dir_path[dlen - 1u] == L'\\' || dir_path[dlen - 1u] == L'/'));
-    if (swprintf_s(json_path, L"%s%seu4_overrides.json", dir_path, has_sep ? L"" : L"\\") <= 0) {
-        return false;
-    }
-    const DWORD attr = GetFileAttributesW(json_path);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-        return false;
-    }
-    wchar_t exe_path[MAX_PATH]{};
-    const wchar_t* opt_exe = nullptr;
-    if (is_live_relocated && GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0u) {
-        opt_exe = exe_path;
-    }
-    sig_engine::PeFingerprint fp{};
-    if (!sig_engine::ComputePeFingerprint(pe, fp, opt_exe != nullptr, opt_exe)) {
-        return false;
-    }
-    return out_ov.LoadFromFile(json_path, fp, &pe);
+    sig_engine::AppendSleptContractName(out.override_summary, sizeof(out.override_summary), pos, item);
 }
 
 void LoadEu4OverrideTable(const sig_engine::PeView& pe,
@@ -3010,22 +2959,15 @@ void LoadEu4OverrideTable(const sig_engine::PeView& pe,
         }
         return;
     }
-    if (TryLoadOverrideFile(cache_dir, pe, is_live_relocated, out_ov)) return;
-
-    if (is_live_relocated) {
-        HMODULE h_self = nullptr;
-        if (GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(&LoadEu4OverrideTable), &h_self) && h_self) {
-            wchar_t dll_dir[MAX_PATH]{};
-            if (GetModuleFileNameW(h_self, dll_dir, MAX_PATH) > 0u) {
-                if (wchar_t* sl = wcsrchr(dll_dir, L'\\')) *(sl + 1) = L'\0';
-                if (!cache_dir || _wcsicmp(dll_dir, cache_dir) != 0) {
-                    (void)TryLoadOverrideFile(dll_dir, pe, is_live_relocated, out_ov);
-                }
-            }
-        }
+    wchar_t exe_path[MAX_PATH]{};
+    const wchar_t* opt_exe = nullptr;
+    if (is_live_relocated && GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0u) {
+        opt_exe = exe_path;
     }
+    (void)sig_engine::LoadOverrideTableFromSearchDirs(
+        pe, L"eu4_overrides.json", cache_dir,
+        is_live_relocated ? reinterpret_cast<const void*>(&ResolveAllEu4Symbols) : nullptr,
+        true, out_ov, opt_exe);
 }
 
 void ApplyPreTableOverrides(const sig_engine::PeView& pe,
@@ -3834,60 +3776,52 @@ bool DumpEu4BodyContractsHeader(uintptr_t module_base,
     sig_engine::PeView pe{};
     if (!pe.InitFromMappedImage(module_base, is_live_relocated)) return false;
 
-    FILE* fp = nullptr;
-    if (fopen_s(&fp, out_header_path, "wb") != 0 || !fp) return false;
-
-    fprintf(fp, "#pragma once\n");
-    fprintf(fp, "#include <cstdint>\n\n");
-    fprintf(fp, "// Auto-generated Normalized Body & Struct-Displacement Contracts for EU4.\n");
-    fprintf(fp, "// Source PE: ts=0x%08X img=0x%X\n", pe.timestamp, pe.size_of_image);
-    fprintf(fp, "// Refresh after any EU4 game update via:\n");
-    fprintf(fp, "//   test_offline.exe --dump-contracts <path/to/eu4.exe> <out_header.h>\n");
-    fprintf(fp, "// Format: X(name, hook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
-    fprintf(fp, "#define EU4_BODY_CONTRACT_SLOTS(X) \\\n");
-
-    struct Row {
-        const char* name;
-        const char* spec_name;
-        uint32_t    rva;
-        uint64_t    prev_dh;
-        uint64_t    prev_bh;
-    };
-    auto emit_rows = [&](const std::vector<Row>& rows) {
-        for (size_t i = 0; i < rows.size(); ++i) {
-            const auto& r = rows[i];
-            const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
-                                 : sig_engine::BodyContractDigest{};
-            const uint64_t sec_dh = (r.prev_dh != 0ULL && r.prev_dh != d.disp_hash) ? r.prev_dh : 0ULL;
-            const uint64_t sec_bh = (r.prev_bh != 0ULL && r.prev_bh != d.body_hash) ? r.prev_bh : 0ULL;
-            const char* cont = (i + 1u < rows.size()) ? " \\" : "";
-            fprintf(fp, "    X(\"%s\", %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
-                    r.name, r.spec_name,
-                    static_cast<unsigned long long>(d.disp_hash),
-                    static_cast<unsigned long long>(sec_dh),
-                    static_cast<unsigned long long>(d.body_hash),
-                    static_cast<unsigned long long>(sec_bh),
-                    cont);
-        }
-    };
-
-    std::vector<Row> rows;
+    std::vector<sig_engine::BodyContractDumpRow> rows;
 #define EU4_COLLECT_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
-    rows.push_back(Row{nm, #hs, static_cast<uint32_t>(eu4::hs.rva), dh1, bh1});
+    rows.push_back(sig_engine::BodyContractDumpRow{nm, #hs, static_cast<uint32_t>(eu4::hs.rva), 0u, dh1, bh1, dh2, bh2});
     EU4_BODY_CONTRACT_SLOTS(EU4_COLLECT_CONTRACT)
 #undef EU4_COLLECT_CONTRACT
-    emit_rows(rows);
 
-    fprintf(fp, "\n// Format: X(name, vhook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
-    fprintf(fp, "#define EU4_VTABLE_BODY_CONTRACT_SLOTS(X) \\\n");
-    std::vector<Row> vrows;
+    sig_engine::BodyContractDumpOptions opts{};
+    opts.game_label     = "EU4";
+    opts.macro_name     = "EU4_BODY_CONTRACT_SLOTS";
+    opts.refresh_cmd    = "test_offline.exe --dump-contracts <path/to/eu4.exe> <out_header.h>";
+    opts.format_comment = "X(name, hook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)";
+    if (!sig_engine::DumpBodyContractsHeader(pe, rows.data(), rows.size(), out_header_path, opts)) {
+        return false;
+    }
+
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, out_header_path, "ab") != 0 || !fp) return false;
+    std::fprintf(fp, "\n// Format: X(name, vhook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
+    std::fprintf(fp, "#define EU4_VTABLE_BODY_CONTRACT_SLOTS(X) \\\n");
+
+    std::vector<sig_engine::BodyContractDumpRow> vrows;
 #define EU4_COLLECT_VTABLE_CONTRACT(nm, vhs, dh1, dh2, bh1, bh2) \
-    vrows.push_back(Row{nm, #vhs, static_cast<uint32_t>(eu4::vhs.fn_rva), dh1, bh1});
+    vrows.push_back(sig_engine::BodyContractDumpRow{nm, #vhs, static_cast<uint32_t>(eu4::vhs.fn_rva), 0u, dh1, bh1, dh2, bh2});
     EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_COLLECT_VTABLE_CONTRACT)
 #undef EU4_COLLECT_VTABLE_CONTRACT
-    emit_rows(vrows);
+    for (size_t i = 0; i < vrows.size(); ++i) {
+        const auto& r = vrows[i];
+        const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, r.max_bytes)
+                             : sig_engine::BodyContractDigest{};
+        const uint64_t sec_dh = (r.prev_disp_h1 != 0ULL && r.prev_disp_h1 != d.disp_hash)
+                                    ? r.prev_disp_h1
+                                    : ((r.prev_disp_h2 != 0ULL && r.prev_disp_h2 != d.disp_hash) ? r.prev_disp_h2 : 0ULL);
+        const uint64_t sec_bh = (r.prev_body_h1 != 0ULL && r.prev_body_h1 != d.body_hash)
+                                    ? r.prev_body_h1
+                                    : ((r.prev_body_h2 != 0ULL && r.prev_body_h2 != d.body_hash) ? r.prev_body_h2 : 0ULL);
+        const char* cont = (i + 1u < vrows.size()) ? " \\" : "";
+        std::fprintf(fp, "    X(\"%s\", %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
+                     r.name, r.binding_expr,
+                     static_cast<unsigned long long>(d.disp_hash),
+                     static_cast<unsigned long long>(sec_dh),
+                     static_cast<unsigned long long>(d.body_hash),
+                     static_cast<unsigned long long>(sec_bh),
+                     cont);
+    }
 
-    fclose(fp);
+    std::fclose(fp);
     return true;
 }
 

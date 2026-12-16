@@ -1102,21 +1102,4 @@ void ShutdownRenderAccel(bool process_terminating) {
     g_sup_indep_guard_installed = false;
 }
 
-RenderAccelStats GetRenderAccelStats() {
-    RenderAccelStats s{};
-    s.scissor_calls    = g_scissor_calls;
-    s.scissor_skipped  = g_scissor_skipped;
-    s.ib_calls         = g_ib_calls;
-    s.ib_skipped       = g_ib_skipped;
-    s.vb_calls         = g_vb_calls;
-    s.vb_skipped       = g_vb_skipped;
-    s.const_calls      = g_const_calls;
-    s.const_skipped    = g_const_skipped;
-    s.tex_calls        = g_tex_calls;
-    s.tex_skipped      = g_tex_skipped;
-    s.outliner_calls   = g_outliner_calls;
-    s.outliner_skipped = g_outliner_skipped;
-    return s;
-}
-
 }

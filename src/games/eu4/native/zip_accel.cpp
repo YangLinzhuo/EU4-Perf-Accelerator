@@ -386,9 +386,4 @@ void ShutdownZipAccel(bool process_terminating) {
     g_installed_extract = false;
 }
 
-ZipAccelStats GetZipAccelStats() {
-    std::lock_guard<std::mutex> lk(g_stats_mtx);
-    return g_stats;
-}
-
 }

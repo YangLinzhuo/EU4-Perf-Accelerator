@@ -45,6 +45,5 @@ bool FastInflateRaw(
 
 bool InitZipAccel(uintptr_t eu4_base, const ZipAccelConfig& cfg);
 void ShutdownZipAccel(bool process_terminating = false);
-ZipAccelStats GetZipAccelStats();
 
 }
