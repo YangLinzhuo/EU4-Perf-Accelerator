@@ -1198,15 +1198,7 @@ int main(int argc, char** argv) {
         printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract unit tests (RIP/E8 reloc, struct shift, imm, 0xCC)\n");
     }
 
-    // Unit test: AutoWildcard fallback (rescues mutated disp/stack/rel8; rejects ambiguous matches)
     {
-        // Synthetic x64 function with stack disp8, struct disp32, and rel8 branch:
-        //   48 89 5C 24 08       mov [rsp+0x08], rbx
-        //   48 8B 81 B0 01 00 00 mov rax, [rcx+0x1B0]
-        //   48 85 C0             test rax, rax
-        //   74 06                je +6
-        //   8B 40 14             mov eax, [rax+0x14]
-        //   C3                   ret
         static constexpr uint8_t kOrigFn[] = {
             0x48, 0x89, 0x5C, 0x24, 0x08,
             0x48, 0x8B, 0x81, 0xB0, 0x01, 0x00, 0x00,
@@ -1215,7 +1207,6 @@ int main(int argc, char** argv) {
             0x8B, 0x40, 0x14,
             0xC3
         };
-        // Mutated function: stack disp 0x08->0x10, struct disp 0x1B0->0x1C8, rel8 0x06->0x0A, disp8 0x14->0x1C
         static constexpr uint8_t kMutFn[] = {
             0x48, 0x89, 0x5C, 0x24, 0x10,
             0x48, 0x8B, 0x81, 0xC8, 0x01, 0x00, 0x00,
@@ -1254,7 +1245,6 @@ int main(int argc, char** argv) {
         syn_pe.text.is_mapped = true;
         syn_pe.pdata_fns.push_back(sig_engine::RuntimeFn{0x1040u, 0x1040u + static_cast<uint32_t>(sizeof(kMutFn)), 0x1040u});
 
-        // 1) Unique mutated target: exact fails, AutoWildcard rescues uniquely!
         bool used_fb = false;
         const uint32_t hit1 = sig_engine::FindUniqueAutoWildcard(
             syn_pe, kOrigFn, sizeof(kOrigFn), nullptr, &used_fb,
@@ -1275,7 +1265,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // 2) Ambiguous second mutated copy: MUST reject strictly (return 0 / hit_count >= 2)!
         std::memcpy(text_buf.data() + 0x120u, kMutFn2, sizeof(kMutFn2));
         syn_pe.pdata_fns.push_back(sig_engine::RuntimeFn{0x1120u, 0x1120u + static_cast<uint32_t>(sizeof(kMutFn2)), 0x1120u});
         bool used_fb_amb = false;
@@ -1295,7 +1284,6 @@ int main(int argc, char** argv) {
         printf("[PASS] sig_engine AutoWildcard fallback unit test verified (unique disp/stack/rel8 rescue + ambiguous rejection)\n");
     }
 
-    // Unit test: OverrideTable::ParseFromString (sym/off/force_disable + PE fingerprint mismatch rejection)
     {
         sig_engine::PeFingerprint fp{};
         fp.size_of_image = 0x25E0000u;
@@ -1323,7 +1311,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Fingerprint mismatch (wrong size_of_image and wrong sha256) MUST fail closed!
         sig_engine::PeFingerprint bad_sz = fp;
         bad_sz.size_of_image = 0x25C3000u;
         sig_engine::OverrideTable ov_bad1{};
@@ -1747,8 +1734,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Verify VTable Body-Contract Auto-Sleep: mutate one struct-displacement byte inside kVHookSetVarEff.fn_rva
-        // in an isolated PE copy and confirm BOTH slot_rva and fn_rva are zeroed cleanly!
         {
             const uint32_t target_fn_rva = static_cast<uint32_t>(eu4::kVHookSetVarEff.fn_rva);
             if (target_fn_rva == 0u || target_fn_rva + 0x100u >= vimg.size()) {
@@ -1799,7 +1784,6 @@ int main(int argc, char** argv) {
                    vmut_rep.body_contracts_slept, vmut_rep.body_contract_slept_names);
         }
 
-        // Verify EU4 OverrideTable integration (sym sleep, vtable sleep, offset override, force_disable, cache invalidation)
         {
             sig_engine::PeView ov_pe{};
             sig_engine::PeFingerprint ov_fp{};
@@ -1816,16 +1800,13 @@ int main(int argc, char** argv) {
                 R"(","pe_sha256":")" + hdr_hex +
                 R"(","sym_overrides":{"Zip_DeflateStream":"0x0","SetVarEff":"0x0"},"off_overrides":{"OFF_Idler_PopupCount":"0x98"},"force_disable_subsystems":["zip","render"]})";
 
-            // 1) Populate disk cache with clean (non-override) run
             eu4_sigs::SigResolveReport base_seed{};
             (void)eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, base_seed, false);
 
-            // 2) Resolve WITH overrides using same cache_dir: override_hash MUST invalidate stale cache (from_cache==false)
             eu4_sigs::SigResolveReport ov_rep{};
             const bool ok_ov = eu4_sigs::ResolveAllEu4SymbolsWithOverrides(
                 reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, ov_rep, false,
                 ov_json.data(), ov_json.size(), 1u);
-            // 3) Second run with identical overrides MUST hit cache (from_cache==true) and still apply all overrides
             eu4_sigs::SigResolveReport ov_warm{};
             const bool ok_ov_warm = eu4_sigs::ResolveAllEu4SymbolsWithOverrides(
                 reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, ov_warm, false,
@@ -1847,7 +1828,6 @@ int main(int argc, char** argv) {
                        eu4::OFF_Idler_PopupCount);
                 return 1;
             }
-            // Restore clean state (no overrides)
             eu4_sigs::SigResolveReport clean_rep{};
             if (!eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), nullptr, clean_rep, false) ||
                 eu4::kHookZipDeflateStream.rva == 0u || eu4::kVHookSetVarEff.slot_rva == 0u ||

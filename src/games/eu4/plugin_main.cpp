@@ -664,7 +664,6 @@ void InitPlugin(HMODULE hMod) {
                 eng::log::AppendLinePath(acfg.log_path, sbuf);
             }
 
-            // Must initialize AFTER var_accel (chains kVHookAnyProvTrig SemiJoin and uses eu4_accel state)
             if (var_ok && !dis_mt) {
                 mt_custom::MtCustomConfig mcfg{};
                 const bool mt_cap_ok = (!used_dyn_sigs || (sig_rep.caps.mt_custom && sig_rep.caps.bytecode_effects));

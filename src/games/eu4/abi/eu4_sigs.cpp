@@ -3039,8 +3039,6 @@ void ApplyPreTableOverrides(const sig_engine::PeView& pe,
         for (uint32_t i = 0; i < kSymCount; ++i) {
             const char* nm = kSymNames[i];
             if (!nm) continue;
-            // Apply global RVA_* and kCompoundEff* overrides before table binding;
-            // HookSpec and VTableHookSpec overrides are applied post-BodyContract.
             const bool is_global_sym = (std::strncmp(nm, "RVA_", 4u) == 0 ||
                                         std::strncmp(nm, "kCompoundEff", 12u) == 0);
             if (!is_global_sym) continue;
@@ -3307,7 +3305,7 @@ bool RunResolveInternal(uintptr_t module_base,
 
     std::vector<uint32_t> sym_rvas(kSymCount, 0);
     std::vector<uint32_t> off_vals(kOffCount, 0);
-    uint8_t extra_blob[kExtraBlobSize] = {}; // [0..4]: gov_bytes, [5..476]: dynamic extras, [477..513]: body contracts
+    uint8_t extra_blob[kExtraBlobSize] = {};
 
     uint64_t cache_sig_hash = kSigTableHash ^ ComputeContractTableHash();
     if (override_table.matched_pe) {
