@@ -2200,26 +2200,14 @@ bool InitMtCustom(uintptr_t eu4_base, const MtCustomConfig& cfg) {
     g_plan_cache          = new PlanSlot[kPlanCacheSize]();
 
     if (cfg.loop_prefilter) {
-        bool ok1 = perf_hook::InstallVTableHook(eu4::kVHookEveryProvEff.name,
-                                                eu4_base + eu4::kVHookEveryProvEff.slot_rva,
-                                                eu4_base + eu4::kVHookEveryProvEff.fn_rva,
-                                                reinterpret_cast<void*>(&DetourEveryProvEff),
-                                                reinterpret_cast<void**>(&g_orig_every_prov));
-        bool ok2 = perf_hook::InstallVTableHook(eu4::kVHookProvGroupEff.name,
-                                                eu4_base + eu4::kVHookProvGroupEff.slot_rva,
-                                                eu4_base + eu4::kVHookProvGroupEff.fn_rva,
-                                                reinterpret_cast<void*>(&DetourProvGroupEff),
-                                                reinterpret_cast<void**>(&g_orig_prov_group));
-        bool ok3 = perf_hook::InstallVTableHook(eu4::kVHookEveryOwnedEff.name,
-                                                eu4_base + eu4::kVHookEveryOwnedEff.slot_rva,
-                                                eu4_base + eu4::kVHookEveryOwnedEff.fn_rva,
-                                                reinterpret_cast<void*>(&DetourEveryOwnedProvEff),
-                                                reinterpret_cast<void**>(&g_orig_every_owned));
-        bool ok4 = perf_hook::InstallVTableHook(eu4::kVHookProvGroup2Eff.name,
-                                                eu4_base + eu4::kVHookProvGroup2Eff.slot_rva,
-                                                eu4_base + eu4::kVHookProvGroup2Eff.fn_rva,
-                                                reinterpret_cast<void*>(&DetourProvGroup2Eff),
-                                                reinterpret_cast<void**>(&g_orig_prov_group2));
+        auto try_vhook = [&](const eu4::VTableHookSpec& v, void* detour, void** orig) -> bool {
+            if (v.slot_rva == 0u || v.fn_rva == 0u) return false;
+            return perf_hook::InstallVTableHook(v.name, eu4_base + v.slot_rva, eu4_base + v.fn_rva, detour, orig);
+        };
+        bool ok1 = try_vhook(eu4::kVHookEveryProvEff,   reinterpret_cast<void*>(&DetourEveryProvEff),      reinterpret_cast<void**>(&g_orig_every_prov));
+        bool ok2 = try_vhook(eu4::kVHookProvGroupEff,   reinterpret_cast<void*>(&DetourProvGroupEff),      reinterpret_cast<void**>(&g_orig_prov_group));
+        bool ok3 = try_vhook(eu4::kVHookEveryOwnedEff,  reinterpret_cast<void*>(&DetourEveryOwnedProvEff), reinterpret_cast<void**>(&g_orig_every_owned));
+        bool ok4 = try_vhook(eu4::kVHookProvGroup2Eff,  reinterpret_cast<void*>(&DetourProvGroup2Eff),     reinterpret_cast<void**>(&g_orig_prov_group2));
         bool ok5 = true;
         bool any_prov_chained = false;
         if (eu4::kVHookAnyProvTrig.slot_rva != 0 && eu4::kVHookAnyProvTrig.fn_rva != 0) {
@@ -2236,16 +2224,8 @@ bool InitMtCustom(uintptr_t eu4_base, const MtCustomConfig& cfg) {
         } else {
             ok5 = false;
         }
-        bool ok6 = perf_hook::InstallVTableHook(eu4::kVHookRegionEff.name,
-                                                eu4_base + eu4::kVHookRegionEff.slot_rva,
-                                                eu4_base + eu4::kVHookRegionEff.fn_rva,
-                                                reinterpret_cast<void*>(&DetourRegionEff),
-                                                reinterpret_cast<void**>(&g_orig_region_eff));
-        bool ok7 = perf_hook::InstallVTableHook(eu4::kVHookProvList6783E0.name,
-                                                eu4_base + eu4::kVHookProvList6783E0.slot_rva,
-                                                eu4_base + eu4::kVHookProvList6783E0.fn_rva,
-                                                reinterpret_cast<void*>(&DetourProvList6783E0),
-                                                reinterpret_cast<void**>(&g_orig_prov_list_6783e0));
+        bool ok6 = try_vhook(eu4::kVHookRegionEff,      reinterpret_cast<void*>(&DetourRegionEff),         reinterpret_cast<void**>(&g_orig_region_eff));
+        bool ok7 = try_vhook(eu4::kVHookProvList6783E0, reinterpret_cast<void*>(&DetourProvList6783E0),    reinterpret_cast<void**>(&g_orig_prov_list_6783e0));
         char buf[160];
         sprintf_s(buf, "  [mt_custom VTable 0B] CEveryProvEff (O(K) Idx) : %s", ok1 ? "OK" : "MISMATCH");
         eu4_accel::AppendAccelLog(buf);

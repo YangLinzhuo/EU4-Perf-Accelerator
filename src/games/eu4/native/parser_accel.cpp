@@ -1637,9 +1637,10 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
     g_cfg = cfg;
     g_fn_quoted_str        = reinterpret_cast<FnQuotedStr>(eu4_base + eu4::RVA_Fn_LexerQuotedStr);
     g_fn_token_lookup      = reinterpret_cast<FnTokenLookup>(eu4_base + eu4::RVA_Fn_TokenMapLookup);
-    const bool vtbl_ok = perf_hook::CheckVTableSlot(
-        eu4_base + eu4::kVHookTextLexerGnt.slot_rva,
-        eu4_base + eu4::kVHookTextLexerGnt.fn_rva);
+    const bool vtbl_ok = (eu4::kVHookTextLexerGnt.slot_rva != 0u && eu4::kVHookTextLexerGnt.fn_rva != 0u) &&
+                         perf_hook::CheckVTableSlot(
+                             eu4_base + eu4::kVHookTextLexerGnt.slot_rva,
+                             eu4_base + eu4::kVHookTextLexerGnt.fn_rva);
     g_fn_crt_isspace       = vtbl_ok ? reinterpret_cast<FnCrtIsspace>(eu4_base + eu4::RVA_Fn_CrtIsspace) : nullptr;
     g_fn_physfs_ft_to_unix = reinterpret_cast<FnPhysfsFtToUnix>(eu4_base + eu4::RVA_Fn_PhysfsFileTimeToUnix);
     g_fn_physfs_set_err    = reinterpret_cast<FnPhysfsSetErr>(eu4_base + eu4::RVA_Fn_PhysfsSetErr);
@@ -1654,12 +1655,13 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
 
     bool ok = true;
     if (cfg.fast_lexer) {
-        g_lexer_installed = perf_hook::InstallVTableHook(
-            eu4::kVHookTextLexerGnt.name,
-            eu4_base + eu4::kVHookTextLexerGnt.slot_rva,
-            eu4_base + eu4::kVHookTextLexerGnt.fn_rva,
-            reinterpret_cast<void*>(&DetourTextLexerGnt),
-            reinterpret_cast<void**>(&g_orig_lexer_gnt));
+        g_lexer_installed = (eu4::kVHookTextLexerGnt.slot_rva != 0u && eu4::kVHookTextLexerGnt.fn_rva != 0u) &&
+                            perf_hook::InstallVTableHook(
+                                eu4::kVHookTextLexerGnt.name,
+                                eu4_base + eu4::kVHookTextLexerGnt.slot_rva,
+                                eu4_base + eu4::kVHookTextLexerGnt.fn_rva,
+                                reinterpret_cast<void*>(&DetourTextLexerGnt),
+                                reinterpret_cast<void**>(&g_orig_lexer_gnt));
         ok &= g_lexer_installed;
         char buf[220];
         sprintf_s(buf, "  [P1 v2.0] SIMD(%s) CTextLexer + Umbra TokenMap + Unicode-Coexist (%s, 0B .text): %s",

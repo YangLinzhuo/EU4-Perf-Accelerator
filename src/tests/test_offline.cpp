@@ -1197,6 +1197,149 @@ int main(int argc, char** argv) {
         }
         printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract unit tests (RIP/E8 reloc, struct shift, imm, 0xCC)\n");
     }
+
+    // Unit test: AutoWildcard fallback (rescues mutated disp/stack/rel8; rejects ambiguous matches)
+    {
+        // Synthetic x64 function with stack disp8, struct disp32, and rel8 branch:
+        //   48 89 5C 24 08       mov [rsp+0x08], rbx
+        //   48 8B 81 B0 01 00 00 mov rax, [rcx+0x1B0]
+        //   48 85 C0             test rax, rax
+        //   74 06                je +6
+        //   8B 40 14             mov eax, [rax+0x14]
+        //   C3                   ret
+        static constexpr uint8_t kOrigFn[] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08,
+            0x48, 0x8B, 0x81, 0xB0, 0x01, 0x00, 0x00,
+            0x48, 0x85, 0xC0,
+            0x74, 0x06,
+            0x8B, 0x40, 0x14,
+            0xC3
+        };
+        // Mutated function: stack disp 0x08->0x10, struct disp 0x1B0->0x1C8, rel8 0x06->0x0A, disp8 0x14->0x1C
+        static constexpr uint8_t kMutFn[] = {
+            0x48, 0x89, 0x5C, 0x24, 0x10,
+            0x48, 0x8B, 0x81, 0xC8, 0x01, 0x00, 0x00,
+            0x48, 0x85, 0xC0,
+            0x74, 0x0A,
+            0x8B, 0x40, 0x1C,
+            0xC3
+        };
+        static constexpr uint8_t kMutFn2[] = {
+            0x48, 0x89, 0x5C, 0x24, 0x18,
+            0x48, 0x8B, 0x81, 0xD0, 0x01, 0x00, 0x00,
+            0x48, 0x85, 0xC0,
+            0x74, 0x0C,
+            0x8B, 0x40, 0x20,
+            0xC3
+        };
+
+        const auto awm = sig_engine::BuildAutoWildcardMask(kOrigFn, sizeof(kOrigFn));
+        if (!awm.usable || awm.mask.size() != sizeof(kOrigFn) ||
+            awm.mask[4] != 0u || awm.mask[8] != 0u || awm.mask[16] != 0u || awm.mask[19] != 0u) {
+            printf("[FAIL] BuildAutoWildcardMask did not mask stack/struct/rel8 displacements properly!\n");
+            return 1;
+        }
+
+        std::vector<uint8_t> text_buf(0x400u, 0xCCu);
+        std::memcpy(text_buf.data() + 0x40u, kMutFn, sizeof(kMutFn));
+
+        sig_engine::PeView syn_pe{};
+        syn_pe.valid         = true;
+        syn_pe.allow_parallel = false;
+        syn_pe.size_of_image = 0x4000u;
+        syn_pe.text.ptr      = text_buf.data();
+        syn_pe.text.va       = 0x1000u;
+        syn_pe.text.vsize    = static_cast<uint32_t>(text_buf.size());
+        syn_pe.text.raw_size = static_cast<uint32_t>(text_buf.size());
+        syn_pe.text.is_mapped = true;
+        syn_pe.pdata_fns.push_back(sig_engine::RuntimeFn{0x1040u, 0x1040u + static_cast<uint32_t>(sizeof(kMutFn)), 0x1040u});
+
+        // 1) Unique mutated target: exact fails, AutoWildcard rescues uniquely!
+        bool used_fb = false;
+        const uint32_t hit1 = sig_engine::FindUniqueAutoWildcard(
+            syn_pe, kOrigFn, sizeof(kOrigFn), nullptr, &used_fb,
+            sig_engine::AutoWildcardScanMode::EntryFirstThenText);
+        if (hit1 != 0x1040u || !used_fb) {
+            printf("[FAIL] FindUniqueAutoWildcard failed to rescue unique mutated fn (hit=0x%X fb=%d)!\n",
+                   hit1, used_fb ? 1 : 0);
+            return 1;
+        }
+        sig_engine::AutoWildcardBatchItem bitem{};
+        bitem.pat = kOrigFn;
+        bitem.len = sizeof(kOrigFn);
+        const size_t rescued1 = sig_engine::BatchResolveAutoWildcardMisses(
+            syn_pe, &bitem, 1u, sig_engine::AutoWildcardScanMode::EntryFirstThenText);
+        if (rescued1 != 1u || bitem.hit_count != 1u || bitem.hit_rva != 0x1040u || !bitem.used_fallback) {
+            printf("[FAIL] BatchResolveAutoWildcardMisses failed unique rescue (rescued=%zu cnt=%u rva=0x%X)!\n",
+                   rescued1, bitem.hit_count, bitem.hit_rva);
+            return 1;
+        }
+
+        // 2) Ambiguous second mutated copy: MUST reject strictly (return 0 / hit_count >= 2)!
+        std::memcpy(text_buf.data() + 0x120u, kMutFn2, sizeof(kMutFn2));
+        syn_pe.pdata_fns.push_back(sig_engine::RuntimeFn{0x1120u, 0x1120u + static_cast<uint32_t>(sizeof(kMutFn2)), 0x1120u});
+        bool used_fb_amb = false;
+        const uint32_t hit_amb = sig_engine::FindUniqueAutoWildcard(
+            syn_pe, kOrigFn, sizeof(kOrigFn), nullptr, &used_fb_amb,
+            sig_engine::AutoWildcardScanMode::EntryFirstThenText);
+        sig_engine::AutoWildcardBatchItem bitem_amb{};
+        bitem_amb.pat = kOrigFn;
+        bitem_amb.len = sizeof(kOrigFn);
+        const size_t rescued_amb = sig_engine::BatchResolveAutoWildcardMisses(
+            syn_pe, &bitem_amb, 1u, sig_engine::AutoWildcardScanMode::EntryFirstThenText);
+        if (hit_amb != 0u || rescued_amb != 0u || bitem_amb.hit_rva != 0u || bitem_amb.hit_count < 2u) {
+            printf("[FAIL] AutoWildcard failed to reject ambiguous match (hit=0x%X rescued=%zu cnt=%u)!\n",
+                   hit_amb, rescued_amb, bitem_amb.hit_count);
+            return 1;
+        }
+        printf("[PASS] sig_engine AutoWildcard fallback unit test verified (unique disp/stack/rel8 rescue + ambiguous rejection)\n");
+    }
+
+    // Unit test: OverrideTable::ParseFromString (sym/off/force_disable + PE fingerprint mismatch rejection)
+    {
+        sig_engine::PeFingerprint fp{};
+        fp.size_of_image = 0x25E0000u;
+        fp.time_date_stamp = 0x66FE6AB9u;
+        fp.header_sha256 = sig_engine::Sha256("eu4_synthetic_hdr_v1", 20u);
+        char hex[65]{};
+        fp.header_sha256.ToHexLower(hex);
+
+        std::string good_json = std::string(R"({"status":"VERIFIED","size_of_image":")") + "0x25E0000" +
+            R"(","pe_sha256":")" + hex +
+            R"(","sym_overrides":{"Zip_DeflateStream":"0x0","SetVarEff":"0x1C92C28"},"off_overrides":{"OFF_Idler_PopupCount":"0x90"},"force_disable_subsystems":["zip","render"]})";
+
+        sig_engine::OverrideTable ov{};
+        if (!ov.ParseFromString(good_json.data(), good_json.size(), fp, nullptr) || !ov.matched_pe || ov.override_hash == 0ULL) {
+            printf("[FAIL] OverrideTable::ParseFromString rejected valid JSON!\n");
+            return 1;
+        }
+        uint32_t v_zip = 1u, v_sv = 0u, v_off = 0u;
+        if (!ov.LookupSym("Zip_DeflateStream", v_zip) || v_zip != 0u ||
+            !ov.LookupSym("SetVarEff", v_sv) || v_sv != 0x1C92C28u ||
+            !ov.LookupOff("OFF_Idler_PopupCount", v_off) || v_off != 0x90u ||
+            !ov.IsSubsystemForceDisabled("zip") || !ov.IsSubsystemForceDisabled("render") ||
+            ov.IsSubsystemForceDisabled("sim_cache")) {
+            printf("[FAIL] OverrideTable parsed values mismatch!\n");
+            return 1;
+        }
+
+        // Fingerprint mismatch (wrong size_of_image and wrong sha256) MUST fail closed!
+        sig_engine::PeFingerprint bad_sz = fp;
+        bad_sz.size_of_image = 0x25C3000u;
+        sig_engine::OverrideTable ov_bad1{};
+        if (ov_bad1.ParseFromString(good_json.data(), good_json.size(), bad_sz, nullptr) || ov_bad1.matched_pe) {
+            printf("[FAIL] OverrideTable accepted mismatched size_of_image!\n");
+            return 1;
+        }
+        sig_engine::PeFingerprint bad_sha = fp;
+        bad_sha.header_sha256 = sig_engine::Sha256("eu4_other_hdr", 13u);
+        sig_engine::OverrideTable ov_bad2{};
+        if (ov_bad2.ParseFromString(good_json.data(), good_json.size(), bad_sha, nullptr) || ov_bad2.matched_pe) {
+            printf("[FAIL] OverrideTable accepted mismatched pe_sha256!\n");
+            return 1;
+        }
+        printf("[PASS] sig_engine OverrideTable::ParseFromString unit test verified (sym/off/force_disable + PE mismatch rejection)\n");
+    }
     auto d1 = eu4::DecodeEu4Date(55678560);
     auto d2 = eu4::DecodeEu4Date(55678560 + 31 * 24);
     auto d3 = eu4::DecodeEu4Date(55678560 + 364 * 24);
@@ -1517,7 +1660,7 @@ int main(int argc, char** argv) {
             cold.resolved_symbols != cold.total_symbols || cold.unresolved_symbols != 0 ||
             cold.resolved_offsets != cold.total_offsets || cold.safe_near_hooks != cold.total_hooks ||
             !cold.caps.all_resolved ||
-            cold.body_contracts_checked < 188u || cold.body_contracts_slept != 0u ||
+            cold.body_contracts_checked != 241u || cold.body_contracts_slept != 0u ||
             warm.body_contracts_checked != cold.body_contracts_checked || warm.body_contracts_slept != 0u ||
             eu4::RVA_g_GameState != ref_gs || eu4::kHookDailyUpdate.rva != ref_du ||
             eu4::kHookParallelFor.rva != ref_pf || eu4::kHookInGameIdle.rva != ref_idle ||
@@ -1602,6 +1745,118 @@ int main(int argc, char** argv) {
             !cold.caps.mp_transfer || !ok_flt_mp || !fault_mp.caps.core_engine || fault_mp.caps.mp_transfer || !fault_mp.caps.zip_accel) {
             printf("[FAIL] Dynamic SigEngine fault-injection degradation check failed!\n");
             return 1;
+        }
+
+        // Verify VTable Body-Contract Auto-Sleep: mutate one struct-displacement byte inside kVHookSetVarEff.fn_rva
+        // in an isolated PE copy and confirm BOTH slot_rva and fn_rva are zeroed cleanly!
+        {
+            const uint32_t target_fn_rva = static_cast<uint32_t>(eu4::kVHookSetVarEff.fn_rva);
+            if (target_fn_rva == 0u || target_fn_rva + 0x100u >= vimg.size()) {
+                printf("[FAIL] VTable Body-Contract test: kVHookSetVarEff.fn_rva invalid (0x%X)!\n", target_fn_rva);
+                return 1;
+            }
+            std::vector<unsigned char> vimg_vmut = vimg;
+            sig_engine::PeView mut_pe{};
+            if (!mut_pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(vimg_vmut.data()), false)) {
+                printf("[FAIL] VTable Body-Contract test: InitFromMappedImage failed!\n");
+                return 1;
+            }
+            uint32_t fb = 0u, fe = 0u;
+            bool mutated = false;
+            if (mut_pe.LookupFunction(target_fn_rva, fb, fe) && fe > fb) {
+                const size_t fsz = static_cast<size_t>(fe - fb);
+                for (size_t off = 0u; off < fsz; ) {
+                    const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(vimg_vmut.data() + fb + off, fsz - off);
+                    if (ins.len == 0u) break;
+                    if (!ins.has_rip_rel && ins.disp_size > 0u && ins.disp32 > 0 &&
+                        ins.base_reg != 4u && ins.base_reg != 5u && ins.base_reg != 0xFFu &&
+                        static_cast<size_t>(ins.disp_off) < ins.len) {
+                        vimg_vmut[fb + off + ins.disp_off] ^= 0x08u;
+                        mutated = true;
+                        break;
+                    }
+                    off += ins.len;
+                }
+            }
+            if (!mutated) {
+                printf("[FAIL] VTable Body-Contract test: could not locate struct-disp instruction in SetVarEff!\n");
+                return 1;
+            }
+            eu4_sigs::SigResolveReport vmut_rep{};
+            const bool ok_vmut = eu4_sigs::ResolveAllEu4Symbols(
+                reinterpret_cast<uintptr_t>(vimg_vmut.data()), nullptr, vmut_rep, false, 1u);
+            if (!ok_vmut || vmut_rep.body_contracts_checked != 241u || vmut_rep.body_contracts_slept < 1u ||
+                std::strstr(vmut_rep.body_contract_slept_names, "SetVarEff") == nullptr ||
+                eu4::kVHookSetVarEff.slot_rva != 0u || eu4::kVHookSetVarEff.fn_rva != 0u) {
+                printf("[FAIL] VTable Body-Contract Auto-Sleep failed! ok=%d checked=%u slept=%u names=[%s] slot=0x%llX fn=0x%llX\n",
+                       ok_vmut ? 1 : 0, vmut_rep.body_contracts_checked, vmut_rep.body_contracts_slept,
+                       vmut_rep.body_contract_slept_names,
+                       static_cast<unsigned long long>(eu4::kVHookSetVarEff.slot_rva),
+                       static_cast<unsigned long long>(eu4::kVHookSetVarEff.fn_rva));
+                return 1;
+            }
+            printf("[PASS] VTable Body-Contract Auto-Sleep verified (SetVarEff disp mutated -> slept=%u [%s], slot_rva=0 fn_rva=0)\n",
+                   vmut_rep.body_contracts_slept, vmut_rep.body_contract_slept_names);
+        }
+
+        // Verify EU4 OverrideTable integration (sym sleep, vtable sleep, offset override, force_disable, cache invalidation)
+        {
+            sig_engine::PeView ov_pe{};
+            sig_engine::PeFingerprint ov_fp{};
+            if (!ov_pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(vimg.data()), false) ||
+                !sig_engine::ComputePeFingerprint(ov_pe, ov_fp, false, nullptr)) {
+                printf("[FAIL] Override integration test: fingerprint failed!\n");
+                return 1;
+            }
+            char hdr_hex[65]{};
+            ov_fp.header_sha256.ToHexLower(hdr_hex);
+            char sz_buf[32]{};
+            sprintf_s(sz_buf, "0x%X", ov_fp.size_of_image);
+            std::string ov_json = std::string(R"({"status":"VERIFIED","size_of_image":")") + sz_buf +
+                R"(","pe_sha256":")" + hdr_hex +
+                R"(","sym_overrides":{"Zip_DeflateStream":"0x0","SetVarEff":"0x0"},"off_overrides":{"OFF_Idler_PopupCount":"0x98"},"force_disable_subsystems":["zip","render"]})";
+
+            // 1) Populate disk cache with clean (non-override) run
+            eu4_sigs::SigResolveReport base_seed{};
+            (void)eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, base_seed, false);
+
+            // 2) Resolve WITH overrides using same cache_dir: override_hash MUST invalidate stale cache (from_cache==false)
+            eu4_sigs::SigResolveReport ov_rep{};
+            const bool ok_ov = eu4_sigs::ResolveAllEu4SymbolsWithOverrides(
+                reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, ov_rep, false,
+                ov_json.data(), ov_json.size(), 1u);
+            // 3) Second run with identical overrides MUST hit cache (from_cache==true) and still apply all overrides
+            eu4_sigs::SigResolveReport ov_warm{};
+            const bool ok_ov_warm = eu4_sigs::ResolveAllEu4SymbolsWithOverrides(
+                reinterpret_cast<uintptr_t>(vimg.data()), tmp_dir, ov_warm, false,
+                ov_json.data(), ov_json.size(), 1u);
+            DeleteFileW(cache_file);
+            if (!ok_ov || ov_rep.from_cache || !ok_ov_warm || !ov_warm.from_cache ||
+                ov_rep.overrides_applied < 3u || ov_rep.force_disabled_count != 2u ||
+                ov_warm.overrides_applied != ov_rep.overrides_applied ||
+                eu4::kHookZipDeflateStream.rva != 0u ||
+                eu4::kVHookSetVarEff.slot_rva != 0u || eu4::kVHookSetVarEff.fn_rva != 0u ||
+                eu4::OFF_Idler_PopupCount != 0x98u ||
+                !eu4_sigs::IsSubsystemForceDisabled("zip") || !eu4_sigs::IsSubsystemForceDisabled("render") ||
+                eu4_sigs::IsSubsystemForceDisabled("sim_cache")) {
+                printf("[FAIL] EU4 OverrideTable end-to-end integration check failed (ok=%d/%d cache=%d/%d applied=%u/%u fdis=%u zip_rva=0x%llX sv_slot=0x%llX off=0x%zX)!\n",
+                       ok_ov ? 1 : 0, ok_ov_warm ? 1 : 0, ov_rep.from_cache ? 1 : 0, ov_warm.from_cache ? 1 : 0,
+                       ov_rep.overrides_applied, ov_warm.overrides_applied, ov_rep.force_disabled_count,
+                       static_cast<unsigned long long>(eu4::kHookZipDeflateStream.rva),
+                       static_cast<unsigned long long>(eu4::kVHookSetVarEff.slot_rva),
+                       eu4::OFF_Idler_PopupCount);
+                return 1;
+            }
+            // Restore clean state (no overrides)
+            eu4_sigs::SigResolveReport clean_rep{};
+            if (!eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), nullptr, clean_rep, false) ||
+                eu4::kHookZipDeflateStream.rva == 0u || eu4::kVHookSetVarEff.slot_rva == 0u ||
+                eu4::OFF_Idler_PopupCount != ref_o1 || eu4_sigs::IsSubsystemForceDisabled("zip")) {
+                printf("[FAIL] EU4 OverrideTable restore check failed!\n");
+                return 1;
+            }
+            printf("[PASS] EU4 OverrideTable end-to-end integration verified (applied=%u [%s], force_disable=%u, cache-invalidated)\n",
+                   ov_rep.overrides_applied, ov_rep.override_summary, ov_rep.force_disabled_count);
         }
         uint32_t steam_fn_rva = 0u, steam_nagle_rva = 0u;
         const bool found_steam = eu4_mp::ProbeSteamSendPacketInMappedPeForTest(

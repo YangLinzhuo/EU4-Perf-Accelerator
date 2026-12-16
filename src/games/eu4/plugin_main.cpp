@@ -53,6 +53,41 @@ struct ActiveSubsystems {
 };
 ActiveSubsystems g_active{};
 
+using FnFallbackDailyUpdate = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t);
+using FnFallbackChangeTags  = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t);
+FnFallbackDailyUpdate g_orig_fallback_daily_update = nullptr;
+FnFallbackChangeTags  g_orig_fallback_change_tags  = nullptr;
+
+uint64_t __fastcall DetourFallbackDailyUpdate(uint64_t gs, uint64_t a2, uint64_t a3, uint64_t a4) {
+    eu4_simcache::PollWorldInstanceChange(static_cast<uintptr_t>(gs));
+    eu4_frame::NotifySimulationActive();
+    eu4_simcache::InvalidateSimCachesGlobal();
+    eu4_calcmod::NotifyCalcModDayTick();
+    static bool s_startup_done_notified = false;
+    if (!s_startup_done_notified) {
+        s_startup_done_notified = true;
+        eng::log::StartBackgroundDrainThread();
+        eng::os::SteerSimThreadToPerfCores();
+        eu4_parser::OnStartupPhaseDone();
+    }
+    return g_orig_fallback_daily_update(gs, a2, a3, a4);
+}
+
+uint64_t __fastcall DetourFallbackChangeTags(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    uint64_t r = g_orig_fallback_change_tags(a1, a2, a3, a4);
+    eu4_rk::MarkWorldReligDirty();
+    eu4_simcache::NotifyProvOwnerMutated();
+    eu4_simcache::InvalidateSimCachesGlobal();
+    return r;
+}
+
+bool IsSubForceDisabled(const char* a, const char* b = nullptr, const char* c = nullptr) noexcept {
+    if (a && eu4_sigs::IsSubsystemForceDisabled(a)) return true;
+    if (b && eu4_sigs::IsSubsystemForceDisabled(b)) return true;
+    if (c && eu4_sigs::IsSubsystemForceDisabled(c)) return true;
+    return false;
+}
+
 void GetDllDirectory(HMODULE hMod, char* out, size_t out_sz) {
     char path[MAX_PATH] = {};
     GetModuleFileNameA(hMod, path, MAX_PATH);
@@ -319,6 +354,15 @@ void InitPlugin(HMODULE hMod) {
             if (used_dyn_sigs) {
                 _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [SigEngine] %s", sig_rep.summary);
                 eng::log::AppendLinePath(acfg.log_path, pbuf);
+                if (sig_rep.overrides_applied > 0u || sig_rep.force_disabled_count > 0u) {
+                    _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE,
+                                EU4_PERF_LOG_PREFIX " [OVERRIDE] applied=%u force_disabled=%u%s%s%s",
+                                sig_rep.overrides_applied, sig_rep.force_disabled_count,
+                                sig_rep.override_summary[0] ? " [" : "",
+                                sig_rep.override_summary[0] ? sig_rep.override_summary : "",
+                                sig_rep.override_summary[0] ? "]" : "");
+                    eng::log::AppendLinePath(acfg.log_path, pbuf);
+                }
                 if (sig_rep.body_contracts_checked > 0u) {
                     _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE,
                                 EU4_PERF_LOG_PREFIX " [BodyContract] Auto-sleep guard: %u/%u verified, %u slept%s%s%s",
@@ -381,11 +425,59 @@ void InitPlugin(HMODULE hMod) {
         perf_hook::InitNearPool(eu4_base);
         perf_hook::BeginHookBatch();
 
-        const bool var_ok = eu4_accel::InitVarAccel(eu4_base, acfg);
+        const bool dis_var = IsSubForceDisabled("var_accel", "script_accel");
+        const bool var_ok  = !dis_var && eu4_accel::InitVarAccel(eu4_base, acfg);
         g_active.var_accel = var_ok;
 
-        if (var_ok && !is_verify) {
-            if (acfg.fast_parser) {
+        if (!is_verify) {
+            bool daily_tick_ok  = var_ok;
+            bool change_tags_ok = var_ok;
+            if (!var_ok) {
+                char vbuf[256];
+                _snprintf_s(vbuf, sizeof(vbuf), _TRUNCATE,
+                            EU4_PERF_LOG_PREFIX " [Init] InitVarAccel %s — skipping var/script/mt_custom; continuing independent subsystems!",
+                            dis_var ? "force-disabled by override" : "returned false");
+                eng::log::AppendLinePath(acfg.log_path, vbuf);
+
+                if (eu4::kHookDailyUpdate.rva != 0u && eu4::kHookDailyUpdate.near_len >= 5u &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookDailyUpdate.rva,
+                                             eu4::kHookDailyUpdate.prologue, eu4::kHookDailyUpdate.len)) {
+                    daily_tick_ok = perf_hook::InstallHookNear5(
+                        eu4::kHookDailyUpdate.name,
+                        eu4_base + eu4::kHookDailyUpdate.rva,
+                        eu4::kHookDailyUpdate.prologue,
+                        eu4::kHookDailyUpdate.len,
+                        eu4::kHookDailyUpdate.near_len,
+                        reinterpret_cast<void*>(&DetourFallbackDailyUpdate),
+                        reinterpret_cast<void**>(&g_orig_fallback_daily_update));
+                }
+                if (eu4::kHookChangeTags.rva != 0u && eu4::kHookChangeTags.near_len >= 5u &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookChangeTags.rva,
+                                             eu4::kHookChangeTags.prologue, eu4::kHookChangeTags.len)) {
+                    change_tags_ok = perf_hook::InstallHookNear5(
+                        eu4::kHookChangeTags.name,
+                        eu4_base + eu4::kHookChangeTags.rva,
+                        eu4::kHookChangeTags.prologue,
+                        eu4::kHookChangeTags.len,
+                        eu4::kHookChangeTags.near_len,
+                        reinterpret_cast<void*>(&DetourFallbackChangeTags),
+                        reinterpret_cast<void**>(&g_orig_fallback_change_tags));
+                }
+            }
+
+            const bool dis_parser    = IsSubForceDisabled("parser", "parser_accel", "startup");
+            const bool dis_rk        = IsSubForceDisabled("rk", "rk_accel");
+            const bool dis_zip       = IsSubForceDisabled("zip", "zip_accel");
+            const bool dis_mp        = IsSubForceDisabled("mp", "mp_transfer");
+            const bool dis_frame_gov = IsSubForceDisabled("frame_gov", "frame_governor");
+            const bool dis_tpool     = IsSubForceDisabled("thread_pool", "parallel_pool");
+            const bool dis_simcache  = IsSubForceDisabled("sim_cache");
+            const bool dis_pathrange = IsSubForceDisabled("path_range");
+            const bool dis_calcmod   = IsSubForceDisabled("calcmod", "calcmod_accel");
+            const bool dis_render    = IsSubForceDisabled("render", "render_accel");
+            const bool dis_mt        = IsSubForceDisabled("mt_custom");
+
+            if (!dis_parser && acfg.fast_parser) {
                 eu4_parser::ParserConfig pcfg{};
                 pcfg.fast_lexer      = true;
                 pcfg.fast_fixedpoint = true;
@@ -396,7 +488,8 @@ void InitPlugin(HMODULE hMod) {
                 g_active.parser_accel = eu4_parser::InitParserAccel(eu4_base, pcfg);
             }
 
-            if (acfg.fast_refresh_knowledge || acfg.fast_truce_check || acfg.fast_rel_noop || acfg.fast_ai_prov_val) {
+            if (!dis_rk && change_tags_ok &&
+                (acfg.fast_refresh_knowledge || acfg.fast_truce_check || acfg.fast_rel_noop || acfg.fast_ai_prov_val)) {
                 eu4_rk::RkConfig rk_cfg{};
                 rk_cfg.fast_refresh_knowledge = acfg.fast_refresh_knowledge;
                 rk_cfg.fast_truce_check       = acfg.fast_truce_check;
@@ -409,7 +502,8 @@ void InitPlugin(HMODULE hMod) {
             }
 
             eu4_zip::ZipAccelConfig zcfg{};
-            zcfg.enabled          = (GetPrivateProfileIntA("universal", "fast_zip_save", 1, ini) != 0) &&
+            zcfg.enabled          = !dis_zip &&
+                                    (GetPrivateProfileIntA("universal", "fast_zip_save", 1, ini) != 0) &&
                                     (!used_dyn_sigs || sig_rep.caps.zip_accel);
             zcfg.parallel_deflate = zcfg.enabled;
             zcfg.fast_inflate     = zcfg.enabled;
@@ -417,7 +511,8 @@ void InitPlugin(HMODULE hMod) {
             strncpy_s(zcfg.log_path, acfg.log_path, _TRUNCATE);
             g_active.zip_accel = eu4_zip::InitZipAccel(eu4_base, zcfg);
 
-            const bool want_mp_xfer = (GetPrivateProfileIntA("universal", "fast_mp_transfer", 1, ini) != 0) &&
+            const bool want_mp_xfer = !dis_mp &&
+                                      (GetPrivateProfileIntA("universal", "fast_mp_transfer", 1, ini) != 0) &&
                                       (!used_dyn_sigs || sig_rep.caps.mp_transfer);
             if (want_mp_xfer) {
                 ckit::mp::MpTransferPolicy mp_pol{};
@@ -448,7 +543,7 @@ void InitPlugin(HMODULE hMod) {
             }
 
             eu4_frame::FrameGovernorConfig fcfg{};
-            const bool fg_ok           = (!used_dyn_sigs || sig_rep.caps.frame_governor);
+            const bool fg_ok           = !dis_frame_gov && (!used_dyn_sigs || sig_rep.caps.frame_governor);
             const bool dec_ok          = fg_ok && (!used_dyn_sigs || sig_rep.caps.speed5_decouple);
             fcfg.speed5_governor       = fg_ok && (GetPrivateProfileIntA("universal", "speed5_frame_governor", 1, ini) != 0);
             fcfg.unthrottle_background = fg_ok && (GetPrivateProfileIntA("universal", "unthrottle_background", 1, ini) != 0);
@@ -464,7 +559,7 @@ void InitPlugin(HMODULE hMod) {
             g_active.frame_gov = eu4_frame::InitFrameGovernor(eu4_base, fcfg);
 
             eu4_parpool::ThreadPoolAccelConfig tpcfg{};
-            const bool tp_ok               = (!used_dyn_sigs || sig_rep.caps.v4_parallel_pool);
+            const bool tp_ok               = !dis_tpool && (!used_dyn_sigs || sig_rep.caps.v4_parallel_pool);
             tpcfg.fix_main_thread_affinity = tp_ok && (GetPrivateProfileIntA("universal", "fix_main_thread_affinity", 1, ini) != 0);
             tpcfg.hard_pin_perf_cores      = (GetPrivateProfileIntA("universal", "hard_pin_perf_cores", 1, ini) != 0);
             tpcfg.parallel_for_accel       = tp_ok && (GetPrivateProfileIntA("universal", "fast_thread_pool", 1, ini) != 0);
@@ -477,7 +572,8 @@ void InitPlugin(HMODULE hMod) {
             g_active.thread_pool = eu4_parpool::InitThreadPoolAccel(eu4_base, tpcfg);
 
             eu4_simcache::SimCacheConfig scfg{};
-            const bool sc_ok = (!used_dyn_sigs || sig_rep.caps.sim_cache);
+            const bool sc_ok = !dis_simcache && daily_tick_ok && change_tags_ok &&
+                               (!used_dyn_sigs || sig_rep.caps.sim_cache);
             const bool v4_dm_ok = (!used_dyn_sigs || sig_rep.caps.v4_daily_monthly);
             scfg.v4_daily_monthly    = v4_dm_ok;
             scfg.rel_strength_cache  = sc_ok && (GetPrivateProfileIntA("universal", "fast_rel_strength_cache", 1, ini) != 0);
@@ -486,7 +582,7 @@ void InitPlugin(HMODULE hMod) {
             scfg.fort_level_cache    = sc_ok && (GetPrivateProfileIntA("universal", "fast_fort_level_cache", 1, ini) != 0);
             scfg.winter_cache        = sc_ok && (GetPrivateProfileIntA("universal", "fast_winter_cache", 1, ini) != 0);
             scfg.prov_prune_cache    = sc_ok && (GetPrivateProfileIntA("universal", "fast_prov_prune_cache", 1, ini) != 0);
-            scfg.trade_route_clear   = sc_ok && (GetPrivateProfileIntA("universal", "fast_trade_route_clear", 1, ini) != 0);
+            scfg.trade_route_clear   = sc_ok && var_ok && (GetPrivateProfileIntA("universal", "fast_trade_route_clear", 1, ini) != 0);
             scfg.border_dist_fast    = sc_ok && (GetPrivateProfileIntA("universal", "fast_border_dist", 1, ini) != 0);
             scfg.rebel_fac_hoist     = sc_ok && (GetPrivateProfileIntA("universal", "fast_rebel_fac_hoist", 1, ini) != 0);
             scfg.trade_power_cache   = sc_ok && v4_dm_ok &&
@@ -501,7 +597,7 @@ void InitPlugin(HMODULE hMod) {
             g_active.sim_cache = eu4_simcache::InitSimCache(eu4_base, scfg);
 
             eu4_pathrange::PathRangeConfig prcfg{};
-            const bool pr_cap_ok = (!used_dyn_sigs || sig_rep.caps.path_range);
+            const bool pr_cap_ok = !dis_pathrange && (!used_dyn_sigs || sig_rep.caps.path_range);
             const bool pr_on     = pr_cap_ok && (GetPrivateProfileIntA("universal", "fast_path_range", 1, ini) != 0);
             prcfg.enabled            = pr_on;
             prcfg.range_witness      = pr_on;
@@ -516,7 +612,8 @@ void InitPlugin(HMODULE hMod) {
 
             const bool legacy_deep_probes = (GetPrivateProfileIntA("accel", "deep_probes", 0, ini) != 0);
             eu4_calcmod::CalcModAccelConfig cmcfg{};
-            const bool fast_cm_slots = (GetPrivateProfileIntA("universal", "fast_calcmod_slots", 1, ini) != 0) &&
+            const bool fast_cm_slots = !dis_calcmod && daily_tick_ok &&
+                                       (GetPrivateProfileIntA("universal", "fast_calcmod_slots", 1, ini) != 0) &&
                                        (!used_dyn_sigs || sig_rep.caps.calcmod_accel);
             cmcfg.v4_daily_monthly = v4_dm_ok;
             cmcfg.fast_slot4_ai  = fast_cm_slots;
@@ -536,11 +633,11 @@ void InitPlugin(HMODULE hMod) {
             g_active.calcmod = eu4_calcmod::InitCalcModAccel(eu4_base, cmcfg);
 
             eu4_render::RenderAccelConfig rcfg{};
-            const bool ren_ok        = (!used_dyn_sigs || sig_rep.caps.render_accel);
+            const bool ren_ok        = !dis_render && (!used_dyn_sigs || sig_rep.caps.render_accel);
             rcfg.d3d9_state_dedup    = ren_ok && (GetPrivateProfileIntA("universal", "fast_d3d9_state_dedup", 1, ini) != 0);
             rcfg.outliner_throttle   = ren_ok && (GetPrivateProfileIntA("universal", "fast_outliner_throttle", 1, ini) != 0);
             rcfg.disable_vsync_stall = ren_ok && (GetPrivateProfileIntA("universal", "disable_vsync_stall", 0, ini) != 0);
-            rcfg.gov_mech_guard      = (!used_dyn_sigs || sig_rep.caps.gov_mech_guard);
+            rcfg.gov_mech_guard      = !dis_render && (!used_dyn_sigs || sig_rep.caps.gov_mech_guard);
             rcfg.diplo_uaf_guard     = ren_ok;
             rcfg.enabled             = rcfg.d3d9_state_dedup || rcfg.outliner_throttle || rcfg.disable_vsync_stall ||
                                        rcfg.gov_mech_guard || rcfg.diplo_uaf_guard;
@@ -556,9 +653,10 @@ void InitPlugin(HMODULE hMod) {
                 bool has_d3d9   = (GetModuleHandleA("d3d9.dll") != nullptr);
                 bool has_dxgi   = (GetModuleHandleA("dxgi.dll") != nullptr);
                 bool has_dinput = (GetModuleHandleA("dinput8.dll") != nullptr);
-                _snprintf_s(sbuf, sizeof(sbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [SelfCheck] Coexist: d3d9=%d dxgi=%d dinput8=%d | EventKSWI=%d SimCache(Rel=%d,Dev=%d,Mil=%d,Fort=%d) CalcMod=%d Render=%d Zip=%d MpXfer=%d FrameGov=%d",
+                _snprintf_s(sbuf, sizeof(sbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [SelfCheck] Coexist: d3d9=%d dxgi=%d dinput8=%d | VarAccel=%d EventKSWI=%d SimCache(Rel=%d,Dev=%d,Mil=%d,Fort=%d) CalcMod=%d Render=%d Zip=%d MpXfer=%d FrameGov=%d",
                     has_d3d9 ? 1 : 0, has_dxgi ? 1 : 0, has_dinput ? 1 : 0,
-                    acfg.fast_event_triggers ? 1 : 0,
+                    var_ok ? 1 : 0,
+                    (var_ok && acfg.fast_event_triggers) ? 1 : 0,
                     scfg.rel_strength_cache ? 1 : 0, scfg.prov_dev_dbsp_cache ? 1 : 0,
                     scfg.mil_access_cache ? 1 : 0, scfg.fort_level_cache ? 1 : 0,
                     cmcfg.enabled ? 1 : 0, rcfg.enabled ? 1 : 0,
@@ -566,26 +664,30 @@ void InitPlugin(HMODULE hMod) {
                 eng::log::AppendLinePath(acfg.log_path, sbuf);
             }
 
-            // Must initialize AFTER var_accel (chains kVHookAnyProvTrig SemiJoin)
-            mt_custom::MtCustomConfig mcfg{};
-            const bool mt_cap_ok = (!used_dyn_sigs || (sig_rep.caps.mt_custom && sig_rep.caps.bytecode_effects));
-            if (use_custom) {
-                mcfg.enabled        = mt_cap_ok && acfg.fast_variables && (GetPrivateProfileIntA("mt_custom", "enabled", 1, ini) != 0);
-                mcfg.loop_prefilter = (GetPrivateProfileIntA("mt_custom", "loop_prefilter", 1, ini) != 0);
-                mcfg.log_loop_stats = (GetPrivateProfileIntA("mt_custom", "log_loop_stats", 0, ini) != 0);
-            } else {
-                mcfg.enabled        = mt_cap_ok && enable_heavy_script;
-                mcfg.loop_prefilter = enable_heavy_script;
-                mcfg.log_loop_stats = acfg.log_bench && enable_heavy_script;
+            // Must initialize AFTER var_accel (chains kVHookAnyProvTrig SemiJoin and uses eu4_accel state)
+            if (var_ok && !dis_mt) {
+                mt_custom::MtCustomConfig mcfg{};
+                const bool mt_cap_ok = (!used_dyn_sigs || (sig_rep.caps.mt_custom && sig_rep.caps.bytecode_effects));
+                if (use_custom) {
+                    mcfg.enabled        = mt_cap_ok && acfg.fast_variables && (GetPrivateProfileIntA("mt_custom", "enabled", 1, ini) != 0);
+                    mcfg.loop_prefilter = (GetPrivateProfileIntA("mt_custom", "loop_prefilter", 1, ini) != 0);
+                    mcfg.log_loop_stats = (GetPrivateProfileIntA("mt_custom", "log_loop_stats", 0, ini) != 0);
+                } else {
+                    mcfg.enabled        = mt_cap_ok && enable_heavy_script;
+                    mcfg.loop_prefilter = enable_heavy_script;
+                    mcfg.log_loop_stats = acfg.log_bench && enable_heavy_script;
+                }
+                _snprintf_s(mcfg.stats_path, sizeof(mcfg.stats_path), _TRUNCATE, "%seu4_perf_mt_custom.txt", dir);
+                g_active.mt_custom = mt_custom::InitMtCustom(eu4_base, mcfg);
             }
-            _snprintf_s(mcfg.stats_path, sizeof(mcfg.stats_path), _TRUNCATE, "%seu4_perf_mt_custom.txt", dir);
-            g_active.mt_custom = mt_custom::InitMtCustom(eu4_base, mcfg);
         }
 
         perf_hook::EndHookBatch();
 
-        if (var_ok && !is_verify) {
-            if (acfg.fast_slab_alloc) {
+        if (!is_verify) {
+            const bool dis_slab = IsSubForceDisabled("slab", "slab_alloc");
+            const bool dis_xray = IsSubForceDisabled("deep_xray");
+            if (!dis_slab && acfg.fast_slab_alloc) {
                 eng::slab::SlabBinding sb{};
                 sb.host_base            = eu4_base;
                 sb.host_name            = "eu4.exe";
@@ -597,7 +699,7 @@ void InitPlugin(HMODULE hMod) {
                 sb.rva_iat_heap_size    = eu4::RVA_Iat_HeapSize;
                 g_active.slab_alloc = eng::slab::InitSlabAllocator(sb, acfg.log_path);
             }
-            if (acfg.deep_xray) {
+            if (var_ok && !dis_xray && acfg.deep_xray) {
                 g_active.deep_xray = eu4_xray::InitDeepXRay(eu4_base, acfg.xray_path, acfg.log_path, eu4_accel::GetQpcToMs());
             }
             if (legacy_startup_xray) {

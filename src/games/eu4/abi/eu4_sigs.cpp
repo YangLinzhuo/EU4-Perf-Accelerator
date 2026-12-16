@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 namespace eu4_sigs {
@@ -21,9 +22,10 @@ namespace {
 using namespace eu4_sigs_tbl;
 
 SubsystemCaps g_active_caps = {};
+sig_engine::OverrideTable g_active_overrides = {};
 
 static constexpr size_t kExtraBaseBytes    = 477u;
-static constexpr size_t kContractMaskBytes = 24u;
+static constexpr size_t kContractMaskBytes = 32u;
 static constexpr size_t kContractBlobBytes = 5u + kContractMaskBytes;
 static constexpr size_t kExtraBlobSize     = kExtraBaseBytes + kContractBlobBytes;
 
@@ -36,6 +38,7 @@ uint64_t ComputeContractTableHash() noexcept {
 #define EU4_MIX_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
     mix(dh1); mix(dh2); mix(bh1); mix(bh2);
     EU4_BODY_CONTRACT_SLOTS(EU4_MIX_CONTRACT)
+    EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_MIX_CONTRACT)
 #undef EU4_MIX_CONTRACT
     return h;
 }
@@ -58,6 +61,11 @@ void SleepHookSpec(eu4::HookSpec& hs) noexcept {
     hs.len      = 0;
     hs.near_len = 0;
     std::memset(hs.prologue, 0, sizeof(hs.prologue));
+}
+
+void SleepVTableHookSpec(eu4::VTableHookSpec& vhs) noexcept {
+    vhs.slot_rva = 0;
+    vhs.fn_rva   = 0;
 }
 
 void ApplyBodyContractsCold(const sig_engine::PeView& pe,
@@ -95,6 +103,26 @@ void ApplyBodyContractsCold(const sig_engine::PeView& pe,
     check_slot(nm, eu4::hs, dh1, dh2, bh1, bh2);
     EU4_BODY_CONTRACT_SLOTS(EU4_CHECK_CONTRACT)
 #undef EU4_CHECK_CONTRACT
+
+    auto check_vslot = [&](const char* name, eu4::VTableHookSpec& vhs,
+                           uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
+        const size_t idx = slot_idx++;
+        if (vhs.slot_rva == 0u || vhs.fn_rva == 0u || (dh1 == 0ULL && bh1 == 0ULL)) return;
+        ++out.body_contracts_checked;
+        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
+        if (!sig_engine::VerifyBodyContract(pe, static_cast<uint32_t>(vhs.fn_rva), spec, mode)) {
+            SleepVTableHookSpec(vhs);
+            if (idx < kContractMaskBytes * 8u) {
+                slept_mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7u));
+            }
+            ++out.body_contracts_slept;
+            AppendSleptName(out, name_pos, name);
+        }
+    };
+#define EU4_CHECK_VTABLE_CONTRACT(nm, vhs, dh1, dh2, bh1, bh2) \
+    check_vslot(nm, eu4::vhs, dh1, dh2, bh1, bh2);
+    EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_CHECK_VTABLE_CONTRACT)
+#undef EU4_CHECK_VTABLE_CONTRACT
 
     const uint16_t checked16 = static_cast<uint16_t>(out.body_contracts_checked);
     const uint16_t slept16   = static_cast<uint16_t>(out.body_contracts_slept);
@@ -136,6 +164,19 @@ void ApplyBodyContractsWarm(const uint8_t* contract_blob,
     replay_slot(nm, eu4::hs);
     EU4_BODY_CONTRACT_SLOTS(EU4_REPLAY_CONTRACT)
 #undef EU4_REPLAY_CONTRACT
+
+    auto replay_vslot = [&](const char* name, eu4::VTableHookSpec& vhs) noexcept {
+        const size_t idx = slot_idx++;
+        if (idx < kContractMaskBytes * 8u &&
+            (slept_mask[idx >> 3] & static_cast<uint8_t>(1u << (idx & 7u))) != 0u) {
+            SleepVTableHookSpec(vhs);
+            AppendSleptName(out, name_pos, name);
+        }
+    };
+#define EU4_REPLAY_VTABLE_CONTRACT(nm, vhs, dh1, dh2, bh1, bh2) \
+    replay_vslot(nm, eu4::vhs);
+    EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_REPLAY_VTABLE_CONTRACT)
+#undef EU4_REPLAY_VTABLE_CONTRACT
 }
 
 double QpcMs(LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER freq) {
@@ -756,9 +797,11 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                             WaveKExtras& out_wk,
                             WaveLExtras& out_wl,
                             WaveMExtras& out_wm,
-                            WaveNExtras& out_wn) {
-    out_we_fn   = 0;
-    out_we_vtbl = 0;
+                            WaveNExtras& out_wn,
+                            uint32_t& out_aw_rescued) {
+    out_we_fn      = 0;
+    out_we_vtbl    = 0;
+    out_aw_rescued = 0;
     out_wg      = WaveGExtras{};
     out_wh      = WaveHExtras{};
     out_wi      = WaveIExtras{};
@@ -1145,6 +1188,26 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
     if (leaf_ambig) leaf_fn = 0;
+    if (leaf_fn == 0u && !leaf_ambig) {
+        bool used_fb = false;
+        const uint32_t rescued = sig_engine::FindUniqueAutoWildcard(
+            pe, kPatLeaf, sizeof(kPatLeaf), nullptr, &used_fb,
+            sig_engine::AutoWildcardScanMode::PrimaryFnRva);
+        if (rescued != 0u) {
+            leaf_fn = rescued;
+            if (used_fb) ++out_aw_rescued;
+        }
+    }
+    if (!wl_aibld_amb && wl_aibld_fn == 0u) {
+        bool used_fb = false;
+        const uint32_t rescued = sig_engine::FindUniqueAutoWildcard(
+            pe, kPatAiBuildBldgs, sizeof(kPatAiBuildBldgs), nullptr, &used_fb,
+            sig_engine::AutoWildcardScanMode::PrimaryFnRva);
+        if (rescued != 0u) {
+            wl_aibld_fn = rescued;
+            if (used_fb) ++out_aw_rescued;
+        }
+    }
     if (!wl_aibld_amb) out_wl.ai_build_buildings_fn = wl_aibld_fn;
 
     // 1d. g_EstateDb extracted directly from kProbeCtryUpdEstates (0-RVA, <0.01ms).
@@ -1895,6 +1958,22 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                 }
             }
             q = static_cast<const uint8_t*>(hit) + 1;
+        }
+    }
+    if (!act_hit && !act_ambig) {
+        bool used_fb = false;
+        const uint32_t site_rva = sig_engine::FindUniqueAutoWildcard(
+            pe, kPatAddAction, sizeof(kPatAddAction), nullptr, &used_fb,
+            sig_engine::AutoWildcardScanMode::TextExactRva);
+        if (site_rva != 0u) {
+            const uint32_t fn = sig_engine::ResolveRootFunctionRva(pe, site_rva);
+            uint32_t fb_beg = 0, fb_end = 0;
+            if (fn && pe.LookupFunction(fn, fb_beg, fb_end) && fb_end > fb_beg) {
+                act_hit      = fb_beg;
+                act_end      = fb_end;
+                act_site_rva = site_rva;
+                if (used_fb) ++out_aw_rescued;
+            }
         }
     }
     if (act_hit && !act_ambig) {
@@ -2879,13 +2958,331 @@ bool VerifyCacheAnchors(const sig_engine::PeView& pe, const std::vector<uint32_t
     return sig_x64::AutoComputeNearLen(dup, avail < 32 ? avail : 32, 5) >= 5;
 }
 
+void AppendOverrideItem(SigResolveReport& out, size_t& pos, const char* item) noexcept {
+    if (!item || !item[0] || pos + 2u >= sizeof(out.override_summary)) return;
+    if (pos > 0u) out.override_summary[pos++] = ',';
+    const size_t nlen  = std::strlen(item);
+    const size_t avail = sizeof(out.override_summary) - 1u - pos;
+    const size_t cp    = (nlen < avail) ? nlen : avail;
+    std::memcpy(out.override_summary + pos, item, cp);
+    pos += cp;
+    out.override_summary[pos] = '\0';
+}
+
+bool TryLoadOverrideFile(const wchar_t* dir_path,
+                         const sig_engine::PeView& pe,
+                         bool is_live_relocated,
+                         sig_engine::OverrideTable& out_ov) {
+    if (!dir_path || !dir_path[0]) return false;
+    wchar_t json_path[MAX_PATH]{};
+    const size_t dlen = std::wcslen(dir_path);
+    const bool has_sep = (dlen > 0u && (dir_path[dlen - 1u] == L'\\' || dir_path[dlen - 1u] == L'/'));
+    if (swprintf_s(json_path, L"%s%seu4_overrides.json", dir_path, has_sep ? L"" : L"\\") <= 0) {
+        return false;
+    }
+    const DWORD attr = GetFileAttributesW(json_path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        return false;
+    }
+    wchar_t exe_path[MAX_PATH]{};
+    const wchar_t* opt_exe = nullptr;
+    if (is_live_relocated && GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0u) {
+        opt_exe = exe_path;
+    }
+    sig_engine::PeFingerprint fp{};
+    if (!sig_engine::ComputePeFingerprint(pe, fp, opt_exe != nullptr, opt_exe)) {
+        return false;
+    }
+    return out_ov.LoadFromFile(json_path, fp, &pe);
+}
+
+void LoadEu4OverrideTable(const sig_engine::PeView& pe,
+                          const wchar_t* cache_dir,
+                          bool is_live_relocated,
+                          const char* override_json_text,
+                          size_t override_json_len,
+                          sig_engine::OverrideTable& out_ov) {
+    out_ov = sig_engine::OverrideTable{};
+    if (override_json_text != nullptr && override_json_len > 0u) {
+        sig_engine::PeFingerprint fp{};
+        if (sig_engine::ComputePeFingerprint(pe, fp, false, nullptr)) {
+            (void)out_ov.ParseFromString(override_json_text, override_json_len, fp, &pe);
+        }
+        return;
+    }
+    if (TryLoadOverrideFile(cache_dir, pe, is_live_relocated, out_ov)) return;
+
+    if (is_live_relocated) {
+        HMODULE h_self = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&LoadEu4OverrideTable), &h_self) && h_self) {
+            wchar_t dll_dir[MAX_PATH]{};
+            if (GetModuleFileNameW(h_self, dll_dir, MAX_PATH) > 0u) {
+                if (wchar_t* sl = wcsrchr(dll_dir, L'\\')) *(sl + 1) = L'\0';
+                if (!cache_dir || _wcsicmp(dll_dir, cache_dir) != 0) {
+                    (void)TryLoadOverrideFile(dll_dir, pe, is_live_relocated, out_ov);
+                }
+            }
+        }
+    }
+}
+
+void ApplyPreTableOverrides(const sig_engine::PeView& pe,
+                            const sig_engine::OverrideTable& ov,
+                            std::vector<uint32_t>& sym_rvas,
+                            std::vector<uint32_t>& off_vals,
+                            SigResolveReport& out,
+                            size_t& ov_pos) {
+    if (!ov.matched_pe) return;
+    if (!ov.sym_overrides.empty()) {
+        for (uint32_t i = 0; i < kSymCount; ++i) {
+            const char* nm = kSymNames[i];
+            if (!nm) continue;
+            // Apply global RVA_* and kCompoundEff* overrides before table binding;
+            // HookSpec and VTableHookSpec overrides are applied post-BodyContract.
+            const bool is_global_sym = (std::strncmp(nm, "RVA_", 4u) == 0 ||
+                                        std::strncmp(nm, "kCompoundEff", 12u) == 0);
+            if (!is_global_sym) continue;
+            uint32_t rva = 0u;
+            if (ov.LookupSym(nm, rva) && (rva == 0u || rva < pe.size_of_image)) {
+                sym_rvas[i] = rva;
+                ++out.overrides_applied;
+                AppendOverrideItem(out, ov_pos, nm);
+            }
+        }
+    }
+    if (!ov.off_overrides.empty()) {
+        for (uint32_t i = 0; i < kOffCount; ++i) {
+            const char* nm = kOffNames[i];
+            if (!nm) continue;
+            uint32_t val = 0u;
+            if (ov.LookupOff(nm, val) && val <= 0x100000u) {
+                off_vals[i] = val;
+                ++out.overrides_applied;
+                AppendOverrideItem(out, ov_pos, nm);
+            }
+        }
+    }
+}
+
+void ApplyPostContractOverrides(const sig_engine::PeView& pe,
+                                const sig_engine::OverrideTable& ov,
+                                SigResolveReport& out,
+                                size_t& ov_pos) {
+    if (!ov.matched_pe) return;
+
+    auto apply_hook_override = [&](const char* disp_name, const char* spec_name, eu4::HookSpec& hs) {
+        if (ov.sym_overrides.empty()) return;
+        uint32_t rva = 0u;
+        const char* matched = nullptr;
+        if (disp_name && ov.LookupSym(disp_name, rva)) {
+            matched = disp_name;
+        } else if (spec_name && ov.LookupSym(spec_name, rva)) {
+            matched = spec_name;
+        }
+        if (!matched) return;
+        if (rva == 0u) {
+            SleepHookSpec(hs);
+            ++out.overrides_applied;
+            AppendOverrideItem(out, ov_pos, matched);
+            return;
+        }
+        if (!pe.IsTextRva(rva, 5u)) return;
+        const uint8_t* code = pe.RvaToPtr(rva, 24u);
+        if (!code) code = pe.RvaToPtr(rva, 5u);
+        if (!code) return;
+        const size_t avail = static_cast<size_t>(pe.size_of_image - rva);
+        const size_t nl = sig_x64::AutoComputeNearLen(code, avail < 32u ? avail : 32u, 5u);
+        if (nl < 5u || nl > 24u || nl > avail) return;
+        const size_t vlen = (avail < 16u) ? nl : ((nl > 16u) ? nl : 16u);
+        hs.rva      = rva;
+        hs.near_len = nl;
+        hs.len      = (vlen <= 24u) ? vlen : nl;
+        std::memset(hs.prologue, 0, sizeof(hs.prologue));
+        std::memcpy(hs.prologue, code, hs.len);
+        ++out.overrides_applied;
+        AppendOverrideItem(out, ov_pos, matched);
+    };
+#define EU4_OV_HOOK(nm, hs, dh1, dh2, bh1, bh2) \
+    apply_hook_override(nm, #hs, eu4::hs);
+    EU4_BODY_CONTRACT_SLOTS(EU4_OV_HOOK)
+#undef EU4_OV_HOOK
+
+    auto apply_vhook_override = [&](const char* disp_name, const char* spec_name, eu4::VTableHookSpec& vhs) {
+        if (ov.sym_overrides.empty()) return;
+        uint32_t rva = 0u;
+        const char* matched = nullptr;
+        if (disp_name && ov.LookupSym(disp_name, rva)) {
+            matched = disp_name;
+        } else if (spec_name && ov.LookupSym(spec_name, rva)) {
+            matched = spec_name;
+        }
+        if (matched) {
+            if (rva == 0u) {
+                SleepVTableHookSpec(vhs);
+                ++out.overrides_applied;
+                AppendOverrideItem(out, ov_pos, matched);
+            } else if (pe.IsRdataRva(rva, 8u)) {
+                uint32_t fn = 0u;
+                if (pe.ReadPtrRva(rva, fn) && pe.IsTextRva(fn, 5u)) {
+                    vhs.slot_rva = rva;
+                    vhs.fn_rva   = fn;
+                    ++out.overrides_applied;
+                    AppendOverrideItem(out, ov_pos, matched);
+                }
+            } else if (pe.IsTextRva(rva, 5u)) {
+                vhs.fn_rva = rva;
+                ++out.overrides_applied;
+                AppendOverrideItem(out, ov_pos, matched);
+            }
+        }
+
+        auto check_sub = [&](const char* base_nm, bool is_slot) {
+            if (!base_nm) return;
+            char key[96]{};
+            _snprintf_s(key, sizeof(key), _TRUNCATE, "%s_%s", base_nm, is_slot ? "slot" : "fn");
+            uint32_t sub_rva = 0u;
+            if (!ov.LookupSym(key, sub_rva)) return;
+            if (sub_rva == 0u) {
+                SleepVTableHookSpec(vhs);
+                ++out.overrides_applied;
+                AppendOverrideItem(out, ov_pos, key);
+            } else if (is_slot && pe.IsRdataRva(sub_rva, 8u)) {
+                vhs.slot_rva = sub_rva;
+                if (vhs.fn_rva == 0u) {
+                    uint32_t fn = 0u;
+                    if (pe.ReadPtrRva(sub_rva, fn) && pe.IsTextRva(fn, 5u)) vhs.fn_rva = fn;
+                }
+                ++out.overrides_applied;
+                AppendOverrideItem(out, ov_pos, key);
+            } else if (!is_slot && pe.IsTextRva(sub_rva, 5u)) {
+                vhs.fn_rva = sub_rva;
+                ++out.overrides_applied;
+                AppendOverrideItem(out, ov_pos, key);
+            }
+        };
+        check_sub(disp_name, true);
+        check_sub(spec_name, true);
+        check_sub(disp_name, false);
+        check_sub(spec_name, false);
+    };
+#define EU4_OV_VHOOK(nm, vhs, dh1, dh2, bh1, bh2) \
+    apply_vhook_override(nm, #vhs, eu4::vhs);
+    EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_OV_VHOOK)
+#undef EU4_OV_VHOOK
+
+    auto apply_extra_global = [&](const char* nm, uintptr_t& dst) {
+        if (ov.sym_overrides.empty()) return;
+        uint32_t rva = 0u;
+        if (ov.LookupSym(nm, rva) && (rva == 0u || rva < pe.size_of_image)) {
+            dst = rva;
+            ++out.overrides_applied;
+            AppendOverrideItem(out, ov_pos, nm);
+        }
+    };
+    apply_extra_global("RVA_Fn_TrigGovAttrBool", eu4::RVA_Fn_TrigGovAttrBool);
+    apply_extra_global("RVA_Vtbl_TrigGovAttrBool", eu4::RVA_Vtbl_TrigGovAttrBool);
+    apply_extra_global("RVA_Fn_AiFmIsOngoing", eu4::RVA_Fn_AiFmIsOngoing);
+    apply_extra_global("RVA_g_AiFmMinActScore", eu4::RVA_g_AiFmMinActScore);
+    apply_extra_global("RVA_Vtbl_TrigAbsolutism", eu4::RVA_Vtbl_TrigAbsolutism);
+    apply_extra_global("RVA_Vtbl_TrigLightShip", eu4::RVA_Vtbl_TrigLightShip);
+    apply_extra_global("RVA_Vtbl_TrigHeavyShip", eu4::RVA_Vtbl_TrigHeavyShip);
+    apply_extra_global("RVA_Vtbl_SetCtryFlagEff", eu4::RVA_Vtbl_SetCtryFlagEff);
+    apply_extra_global("RVA_Vtbl_ClrCtryFlagEff", eu4::RVA_Vtbl_ClrCtryFlagEff);
+    apply_extra_global("RVA_Vtbl_TrigFormerColonial", eu4::RVA_Vtbl_TrigFormerColonial);
+    apply_extra_global("RVA_Vtbl_TrigIsIsland", eu4::RVA_Vtbl_TrigIsIsland);
+    apply_extra_global("RVA_Vtbl_TrigNumOfLoans", eu4::RVA_Vtbl_TrigNumOfLoans);
+    apply_extra_global("RVA_Vtbl_TrigGovRank", eu4::RVA_Vtbl_TrigGovRank);
+    apply_extra_global("RVA_Vtbl_TrigNormalHist", eu4::RVA_Vtbl_TrigNormalHist);
+    apply_extra_global("RVA_Vtbl_TrigIsReligEnabled", eu4::RVA_Vtbl_TrigIsReligEnabled);
+    apply_extra_global("RVA_Vtbl_TrigUsesDoom", eu4::RVA_Vtbl_TrigUsesDoom);
+    apply_extra_global("RVA_Fn_CtryUsesDoom", eu4::RVA_Fn_CtryUsesDoom);
+    apply_extra_global("RVA_g_EstateDb", eu4::RVA_g_EstateDb);
+    apply_extra_global("RVA_Vtbl_TrigSameTradeNode", eu4::RVA_Vtbl_TrigSameTradeNode);
+    apply_extra_global("RVA_Vtbl_TrigHasOwnerAccCult", eu4::RVA_Vtbl_TrigHasOwnerAccCult);
+    apply_extra_global("RVA_Vtbl_TrigIsPartOfHRE", eu4::RVA_Vtbl_TrigIsPartOfHRE);
+    apply_extra_global("RVA_Vtbl_TrigOwnerCulture", eu4::RVA_Vtbl_TrigOwnerCulture);
+    apply_extra_global("RVA_Vtbl_TrigIsRevolutionary", eu4::RVA_Vtbl_TrigIsRevolutionary);
+    apply_extra_global("RVA_Fn_PowerUpkeepBase", eu4::RVA_Fn_PowerUpkeepBase);
+    apply_extra_global("RVA_Fn_GetMaxFreeDipLeaders", eu4::RVA_Fn_GetMaxFreeDipLeaders);
+    apply_extra_global("RVA_Fn_CModHasMod", eu4::RVA_Fn_CModHasMod);
+    apply_extra_global("RVA_g_LeaderUpkeepCost", eu4::RVA_g_LeaderUpkeepCost);
+    apply_extra_global("RVA_Fn_UpdTotDev_Check", eu4::RVA_Fn_UpdTotDev_Check);
+    apply_extra_global("RVA_Fn_CalcTotalDev", eu4::RVA_Fn_CalcTotalDev);
+    apply_extra_global("RVA_g_DevCapVal", eu4::RVA_g_DevCapVal);
+    apply_extra_global("RVA_Fn_UpdTotDev_E2C", eu4::RVA_Fn_UpdTotDev_E2C);
+    apply_extra_global("RVA_Fn_UpdTotDev_E34", eu4::RVA_Fn_UpdTotDev_E34);
+    apply_extra_global("RVA_g_E34Min", eu4::RVA_g_E34Min);
+    apply_extra_global("RVA_g_E34Max", eu4::RVA_g_E34Max);
+    apply_extra_global("RVA_Vtbl_TrigNonSovSubjHolds", eu4::RVA_Vtbl_TrigNonSovSubjHolds);
+    apply_extra_global("RVA_Fn_DateGetDayOfYear", eu4::RVA_Fn_DateGetDayOfYear);
+    apply_extra_global("RVA_Vtbl_TrigIsHomeOwnerArea", eu4::RVA_Vtbl_TrigIsHomeOwnerArea);
+    apply_extra_global("RVA_Vtbl_TrigIsCore", eu4::RVA_Vtbl_TrigIsCore);
+    apply_extra_global("RVA_Vtbl_TrigDevelopment", eu4::RVA_Vtbl_TrigDevelopment);
+    apply_extra_global("RVA_Vtbl_TrigHasOpinion", eu4::RVA_Vtbl_TrigHasOpinion);
+    apply_extra_global("RVA_Fn_TokenToStr", eu4::RVA_Fn_TokenToStr);
+    apply_extra_global("RVA_Fn_CoalitionFallback", eu4::RVA_Fn_CoalitionFallback);
+    apply_extra_global("RVA_Fn_CoalitionPushPtr", eu4::RVA_Fn_CoalitionPushPtr);
+    apply_extra_global("RVA_Fn_CountsTowardsRelLimit", eu4::RVA_Fn_CountsTowardsRelLimit);
+    apply_extra_global("RVA_Fn_CListPushTag", eu4::RVA_Fn_CListPushTag);
+    apply_extra_global("RVA_Fn_S33_A07320", eu4::RVA_Fn_S33_A07320);
+    apply_extra_global("RVA_CtryDailyUpd_FlushSite", eu4::RVA_CtryDailyUpd_FlushSite);
+    apply_extra_global("RVA_CtryDailyUpd_FlushRes", eu4::RVA_CtryDailyUpd_FlushRes);
+    apply_extra_global("RVA_CtryDailyUpd_ReasonStr", eu4::RVA_CtryDailyUpd_ReasonStr);
+    apply_extra_global("RVA_Fn_CtryCachedDataUpd", eu4::RVA_Fn_CtryCachedDataUpd);
+    apply_extra_global("RVA_RK_BorderDivStart", eu4::RVA_RK_BorderDivStart);
+    apply_extra_global("RVA_RK_BorderDivExit", eu4::RVA_RK_BorderDivExit);
+    apply_extra_global("RVA_RK_Zero1C38Start", eu4::RVA_RK_Zero1C38Start);
+    apply_extra_global("RVA_RK_Zero1C38Exit", eu4::RVA_RK_Zero1C38Exit);
+    apply_extra_global("RVA_RK_Zero2060Start", eu4::RVA_RK_Zero2060Start);
+    apply_extra_global("RVA_RK_Zero2060Exit", eu4::RVA_RK_Zero2060Exit);
+    apply_extra_global("RVA_Fn_EffResolveEventTgt", eu4::RVA_Fn_EffResolveEventTgt);
+    apply_extra_global("RVA_g_EventTgtNames", eu4::RVA_g_EventTgtNames);
+    apply_extra_global("RVA_g_EventTgtEmptyStr", eu4::RVA_g_EventTgtEmptyStr);
+    apply_extra_global("RVA_Vtbl_SaveEventTgtEff", eu4::RVA_Vtbl_SaveEventTgtEff);
+    apply_extra_global("RVA_Fn_SaveEventTgtScope", eu4::RVA_Fn_SaveEventTgtScope);
+    apply_extra_global("RVA_Vtbl_RemBuildingEff", eu4::RVA_Vtbl_RemBuildingEff);
+    apply_extra_global("RVA_Fn_TrigIsPartOfHRE", eu4::RVA_Fn_TrigIsPartOfHRE);
+    apply_extra_global("RVA_Fn_TrigCulture", eu4::RVA_Fn_TrigCulture);
+    apply_extra_global("RVA_Str_EvOptRKReason", eu4::RVA_Str_EvOptRKReason);
+    apply_extra_global("RVA_Fn_ResolveEventHandle", eu4::RVA_Fn_ResolveEventHandle);
+    apply_extra_global("RVA_Vtbl_TrigIsNeighborOf", eu4::RVA_Vtbl_TrigIsNeighborOf);
+    apply_extra_global("RVA_Vtbl_TrigDynasty", eu4::RVA_Vtbl_TrigDynasty);
+    apply_extra_global("RVA_Fn_RulerHasDynasty", eu4::RVA_Fn_RulerHasDynasty);
+    apply_extra_global("RVA_Fn_GetDatabase1F9210", eu4::RVA_Fn_GetDatabase1F9210);
+    apply_extra_global("RVA_Fn_VecPushTagDFDE0", eu4::RVA_Fn_VecPushTagDFDE0);
+    apply_extra_global("RVA_Fn_CalcTotalUnrest", eu4::RVA_Fn_CalcTotalUnrest);
+    apply_extra_global("RVA_Fn_RebelAddA85650", eu4::RVA_Fn_RebelAddA85650);
+    apply_extra_global("RVA_g_AeCacheEts", eu4::RVA_g_AeCacheEts);
+
+    auto apply_extra_off = [&](const char* nm, uint32_t& dst) {
+        if (ov.off_overrides.empty()) return;
+        uint32_t val = 0u;
+        if (ov.LookupOff(nm, val) && val <= 0x100000u) {
+            dst = val;
+            ++out.overrides_applied;
+            AppendOverrideItem(out, ov_pos, nm);
+        }
+    };
+    apply_extra_off("OFF_Ctry_RKDirty", eu4::OFF_Ctry_RKDirty);
+    apply_extra_off("OFF_Ctry_RKReason", eu4::OFF_Ctry_RKReason);
+    apply_extra_off("OFF_Ctry_CachedData", eu4::OFF_Ctry_CachedData);
+    apply_extra_off("OFF_StaticMods_ArmyTrad", eu4::OFF_StaticMods_ArmyTrad);
+    apply_extra_off("OFF_StaticMods_NavyTrad", eu4::OFF_StaticMods_NavyTrad);
+
+    out.force_disabled_count = static_cast<uint32_t>(ov.force_disable_subsystems.size());
+}
+
 bool RunResolveInternal(uintptr_t module_base,
                         const wchar_t* cache_dir,
                         SigResolveReport& out,
                         bool is_live_relocated,
                         const char* const* fail_sym_names,
                         size_t fail_sym_count,
-                        uint8_t body_contract_mode) {
+                        uint8_t body_contract_mode,
+                        const char* override_json_text = nullptr,
+                        size_t override_json_len = 0u) {
     out = SigResolveReport{};
     out.total_symbols = kSymCount;
     out.total_offsets = kOffCount;
@@ -2904,12 +3301,19 @@ bool RunResolveInternal(uintptr_t module_base,
     out.pe_timestamp = pe.timestamp;
     out.pe_size_of_image = pe.size_of_image;
 
+    sig_engine::OverrideTable override_table{};
+    LoadEu4OverrideTable(pe, cache_dir, is_live_relocated, override_json_text, override_json_len, override_table);
+    g_active_overrides = override_table;
+
     std::vector<uint32_t> sym_rvas(kSymCount, 0);
     std::vector<uint32_t> off_vals(kOffCount, 0);
-    uint8_t extra_blob[kExtraBlobSize] = {}; // [0..4]: gov_bytes, [5..476]: dynamic extras, [477..505]: body contracts
+    uint8_t extra_blob[kExtraBlobSize] = {}; // [0..4]: gov_bytes, [5..476]: dynamic extras, [477..513]: body contracts
 
-    const uint64_t cache_sig_hash = kSigTableHash ^ ComputeContractTableHash();
-    const sig_engine::DiskCacheConfig cache_cfg{ cache_dir, L"eu4_sigs", 0x43533445u , 14u };
+    uint64_t cache_sig_hash = kSigTableHash ^ ComputeContractTableHash();
+    if (override_table.matched_pe) {
+        cache_sig_hash ^= (override_table.override_hash * 0x9E3779B97F4A7C15ULL);
+    }
+    const sig_engine::DiskCacheConfig cache_cfg{ cache_dir, L"eu4_sigs", 0x43533445u , 15u };
     const bool use_cache = (cache_dir != nullptr && cache_dir[0] != L'\0' && fail_sym_count == 0 && body_contract_mode != 0u);
     if (use_cache &&
         sig_engine::RvaDiskCache::Load(
@@ -3030,7 +3434,7 @@ bool RunResolveInternal(uintptr_t module_base,
         WaveLExtras wl{};
         WaveMExtras wm{};
         WaveNExtras wn{};
-        ResolveWaveEAndGExtras(pe, sym_rvas, is_live_relocated, we_fn, we_vtbl, wg, wh, wi, wj, wk, wl, wm, wn);
+        ResolveWaveEAndGExtras(pe, sym_rvas, is_live_relocated, we_fn, we_vtbl, wg, wh, wi, wj, wk, wl, wm, wn, out.auto_wildcard_rescued);
         std::memcpy(extra_blob + 5,   &we_fn,              4);
         std::memcpy(extra_blob + 9,   &we_vtbl,            4);
         std::memcpy(extra_blob + 13,  &wg.ld_fn,           4);
@@ -3115,6 +3519,9 @@ bool RunResolveInternal(uintptr_t module_base,
             }
         }
     }
+
+    size_t ov_pos = 0u;
+    ApplyPreTableOverrides(pe, override_table, sym_rvas, off_vals, out, ov_pos);
 
     ApplyAllResolvedToEu4(pe, sym_rvas.data(), off_vals.data(), extra_blob,
                           out.total_hooks, out.safe_near_hooks);
@@ -3344,6 +3751,8 @@ bool RunResolveInternal(uintptr_t module_base,
         ApplyBodyContractsCold(pe, out, body_contract_mode, extra_blob + kExtraBaseBytes);
     }
 
+    ApplyPostContractOverrides(pe, override_table, out, ov_pos);
+
     for (uint32_t i = 0; i < kSymCount; ++i) {
         if (sym_rvas[i] != 0) {
             ++out.resolved_symbols;
@@ -3373,15 +3782,28 @@ bool RunResolveInternal(uintptr_t module_base,
     QueryPerformanceCounter(&t_cur);
     out.elapsed_ms = QpcMs(t_start, t_cur, freq);
 
-    _snprintf_s(
-        out.summary, sizeof(out.summary), _TRUNCATE,
-        "PE=0x%X/ts=0x%X | %s | syms=%u/%u offs=%u/%u hooks=%u/%u | %.2fms (T0=%.1f AOB=%.1f CTFI=%.1f Graph=%.1f)",
-        pe.size_of_image, pe.timestamp,
-        out.from_cache ? "CACHE_HIT" : "COLD_SCAN",
-        out.resolved_symbols, out.total_symbols,
-        out.resolved_offsets, out.total_offsets,
-        out.safe_near_hooks, out.total_hooks,
-        out.elapsed_ms, out.t0_ms, out.t2_aob_ms, out.t1_ctfi_ms, out.t3_graph_ms);
+    if (out.auto_wildcard_rescued > 0u) {
+        _snprintf_s(
+            out.summary, sizeof(out.summary), _TRUNCATE,
+            "PE=0x%X/ts=0x%X | %s | syms=%u/%u offs=%u/%u hooks=%u/%u | auto_wildcard_rescued=%u | %.2fms (T0=%.1f AOB=%.1f CTFI=%.1f Graph=%.1f)",
+            pe.size_of_image, pe.timestamp,
+            out.from_cache ? "CACHE_HIT" : "COLD_SCAN",
+            out.resolved_symbols, out.total_symbols,
+            out.resolved_offsets, out.total_offsets,
+            out.safe_near_hooks, out.total_hooks,
+            out.auto_wildcard_rescued,
+            out.elapsed_ms, out.t0_ms, out.t2_aob_ms, out.t1_ctfi_ms, out.t3_graph_ms);
+    } else {
+        _snprintf_s(
+            out.summary, sizeof(out.summary), _TRUNCATE,
+            "PE=0x%X/ts=0x%X | %s | syms=%u/%u offs=%u/%u hooks=%u/%u | %.2fms (T0=%.1f AOB=%.1f CTFI=%.1f Graph=%.1f)",
+            pe.size_of_image, pe.timestamp,
+            out.from_cache ? "CACHE_HIT" : "COLD_SCAN",
+            out.resolved_symbols, out.total_symbols,
+            out.resolved_offsets, out.total_offsets,
+            out.safe_near_hooks, out.total_hooks,
+            out.elapsed_ms, out.t0_ms, out.t2_aob_ms, out.t1_ctfi_ms, out.t3_graph_ms);
+    }
 
     return out.caps.core_engine;
 }
@@ -3394,6 +3816,17 @@ bool ResolveAllEu4Symbols(uintptr_t module_base,
                           bool is_live_relocated,
                           uint8_t body_contract_mode) {
     return RunResolveInternal(module_base, cache_dir, out, is_live_relocated, nullptr, 0, body_contract_mode);
+}
+
+bool ResolveAllEu4SymbolsWithOverrides(uintptr_t module_base,
+                                       const wchar_t* cache_dir,
+                                       SigResolveReport& out,
+                                       bool is_live_relocated,
+                                       const char* override_json_text,
+                                       size_t override_json_len,
+                                       uint8_t body_contract_mode) {
+    return RunResolveInternal(module_base, cache_dir, out, is_live_relocated, nullptr, 0,
+                              body_contract_mode, override_json_text, override_json_len);
 }
 
 bool DumpEu4BodyContractsHeader(uintptr_t module_base,
@@ -3422,27 +3855,40 @@ bool DumpEu4BodyContractsHeader(uintptr_t module_base,
         uint64_t    prev_dh;
         uint64_t    prev_bh;
     };
+    auto emit_rows = [&](const std::vector<Row>& rows) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& r = rows[i];
+            const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
+                                 : sig_engine::BodyContractDigest{};
+            const uint64_t sec_dh = (r.prev_dh != 0ULL && r.prev_dh != d.disp_hash) ? r.prev_dh : 0ULL;
+            const uint64_t sec_bh = (r.prev_bh != 0ULL && r.prev_bh != d.body_hash) ? r.prev_bh : 0ULL;
+            const char* cont = (i + 1u < rows.size()) ? " \\" : "";
+            fprintf(fp, "    X(\"%s\", %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
+                    r.name, r.spec_name,
+                    static_cast<unsigned long long>(d.disp_hash),
+                    static_cast<unsigned long long>(sec_dh),
+                    static_cast<unsigned long long>(d.body_hash),
+                    static_cast<unsigned long long>(sec_bh),
+                    cont);
+        }
+    };
+
     std::vector<Row> rows;
 #define EU4_COLLECT_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
     rows.push_back(Row{nm, #hs, static_cast<uint32_t>(eu4::hs.rva), dh1, bh1});
     EU4_BODY_CONTRACT_SLOTS(EU4_COLLECT_CONTRACT)
 #undef EU4_COLLECT_CONTRACT
+    emit_rows(rows);
 
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const auto& r = rows[i];
-        const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
-                             : sig_engine::BodyContractDigest{};
-        const uint64_t sec_dh = (r.prev_dh != 0ULL && r.prev_dh != d.disp_hash) ? r.prev_dh : 0ULL;
-        const uint64_t sec_bh = (r.prev_bh != 0ULL && r.prev_bh != d.body_hash) ? r.prev_bh : 0ULL;
-        const char* cont = (i + 1u < rows.size()) ? " \\" : "";
-        fprintf(fp, "    X(\"%s\", %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
-                r.name, r.spec_name,
-                static_cast<unsigned long long>(d.disp_hash),
-                static_cast<unsigned long long>(sec_dh),
-                static_cast<unsigned long long>(d.body_hash),
-                static_cast<unsigned long long>(sec_bh),
-                cont);
-    }
+    fprintf(fp, "\n// Format: X(name, vhook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
+    fprintf(fp, "#define EU4_VTABLE_BODY_CONTRACT_SLOTS(X) \\\n");
+    std::vector<Row> vrows;
+#define EU4_COLLECT_VTABLE_CONTRACT(nm, vhs, dh1, dh2, bh1, bh2) \
+    vrows.push_back(Row{nm, #vhs, static_cast<uint32_t>(eu4::vhs.fn_rva), dh1, bh1});
+    EU4_VTABLE_BODY_CONTRACT_SLOTS(EU4_COLLECT_VTABLE_CONTRACT)
+#undef EU4_COLLECT_VTABLE_CONTRACT
+    emit_rows(vrows);
+
     fclose(fp);
     return true;
 }
@@ -3453,6 +3899,10 @@ bool ResolveAllEu4SymbolsWithFaults(uintptr_t module_base,
                                     const char* const* fail_sym_names,
                                     size_t fail_sym_count) {
     return RunResolveInternal(module_base, nullptr, out, is_live_relocated, fail_sym_names, fail_sym_count, 1u);
+}
+
+bool IsSubsystemForceDisabled(const char* name) {
+    return g_active_overrides.matched_pe && g_active_overrides.IsSubsystemForceDisabled(name);
 }
 
 const SubsystemCaps& GetActiveCaps() {
