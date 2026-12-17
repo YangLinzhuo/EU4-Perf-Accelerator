@@ -3072,7 +3072,79 @@ void TestSdkHardeningRegressions() {
               "TickCadenceTracker ctor sanitizes config identically to Configure()");
     }
 
-    std::printf("[PASS] SDK Hardening Regressions (CCH random+delta+packed, PGM dup+tail, PurityLattice cycle+topo, KSWI2 cols=0, PLL/IWCOJ bounds, Spool SyncDirect, Coalescer re-entrancy) verified\n");
+    {
+        ckit::ir::JitRuntime rt{};
+        rt.alloc_chunk = [](ckit::ir::FlatTable* tbl, uint32_t ci) -> ckit::ir::VarChunk* {
+            if (ci >= ckit::ir::kMaxChunks) return nullptr;
+            ckit::ir::VarChunk* c = tbl->chunks[ci].load(std::memory_order_relaxed);
+            if (!c) {
+                c = new ckit::ir::VarChunk{};
+                tbl->chunks[ci].store(c, std::memory_order_relaxed);
+            }
+            return c;
+        };
+
+        ckit::ir::MicroOp skip_ops[5]{};
+        skip_ops[0].op = ckit::ir::MOP_JZ_CHECK_IMM; skip_ops[0].lhs_id = 1; skip_ops[0].imm = 5000; skip_ops[0].target_ip = 4;
+        skip_ops[1].op = ckit::ir::MOP_LOOP_INIT;    skip_ops[1].imm = 10;
+        skip_ops[2].op = ckit::ir::MOP_ADD_IMM;      skip_ops[2].lhs_id = 0; skip_ops[2].imm = 1000;
+        skip_ops[3].op = ckit::ir::MOP_LOOP_DEC_JNZ; skip_ops[3].target_ip = 2;
+        skip_ops[4].op = ckit::ir::MOP_SET_IMM;      skip_ops[4].lhs_id = 2; skip_ops[4].imm = 1000;
+        auto fn_skip = ckit::jit::CompileBlockToX64Ex(skip_ops, 5u, false, ckit::jit::BlockOptTier::SsaGvnLinearScan);
+        CHECK(fn_skip != nullptr, "JIT compiles skipped promoted loop");
+        if (fn_skip) {
+            ckit::ir::FlatTable tbl{};
+            auto* c0 = rt.alloc_chunk(&tbl, 0u);
+            c0->val[0] = 42000; c0->val[1] = 0; c0->val[2] = 0;
+            c0->present[0] = 0x7ULL;
+            fn_skip(&tbl, &tbl, nullptr, 0, &rt);
+            CHECK(c0->val[0] == 42000 && c0->val[2] == 1000, "JIT skipped promoted loop preserves v0 without flushing garbage GPR");
+            c0->val[1] = 6000;
+            fn_skip(&tbl, &tbl, nullptr, 0, &rt);
+            CHECK(c0->val[0] == 52000, "JIT taken promoted loop accumulates v0 accurately");
+            for (auto& cp : tbl.chunks) delete cp.load(std::memory_order_relaxed);
+        }
+
+        ckit::ir::MicroOp wrap_ops[3]{};
+        wrap_ops[0].op = ckit::ir::MOP_SUB_IMM; wrap_ops[0].lhs_id = 0; wrap_ops[0].imm = INT32_MIN;
+        wrap_ops[1].op = ckit::ir::MOP_SUB_IMM; wrap_ops[1].lhs_id = 0; wrap_ops[1].imm = 1;
+        wrap_ops[2].op = ckit::ir::MOP_ADD_IMM; wrap_ops[2].lhs_id = 0; wrap_ops[2].imm = 1;
+        auto fn_wrap = ckit::jit::CompileBlockToX64Ex(wrap_ops, 3u, false, ckit::jit::BlockOptTier::BoundedEGraph);
+        CHECK(fn_wrap != nullptr, "JIT BoundedEGraph compiles INT32_MIN wrap sequence");
+        if (fn_wrap) {
+            ckit::ir::FlatTable tbl{};
+            auto* c0 = rt.alloc_chunk(&tbl, 0u);
+            c0->val[0] = 0; c0->present[0] = 1ULL;
+            fn_wrap(&tbl, &tbl, nullptr, 0, &rt);
+            CHECK(c0->val[0] == -2147483647, "JIT BoundedEGraph preserves legacy INT32_MIN wrap semantics");
+            for (auto& cp : tbl.chunks) delete cp.load(std::memory_order_relaxed);
+        }
+
+        sig_engine::PeView pv{};
+        pv.valid = true;
+        pv.size_of_image = 0x10000u;
+        pv.base = 0x10000000ULL;
+        CHECK(pv.RvaToPtr(0x1000u, static_cast<size_t>(0xFFFFFFFFFFFFF000ULL)) == nullptr,
+              "PeView::RvaToPtr rejects 64-bit wraparound min_bytes");
+        sig_engine::PeSection ps{};
+        ps.is_mapped = false; ps.vsize = 0u; ps.raw_size = 512u;
+        CHECK(ps.SpanSize() == 512u, "PeSection::SpanSize returns raw_size when unmapped and vsize == 0");
+
+        sig_engine::PeFingerprint fp{};
+        fp.size_of_image = 0x10000u;
+        fp.header_sha256 = sig_engine::Sha256("test_hdr", 8u);
+        char fp_hex[65]{};
+        fp.header_sha256.ToHexLower(fp_hex);
+        std::string hdr = std::string("{\"status\":\"VERIFIED\",\"size_of_image\":\"0x10000\",\"pe_sha256\":\"") + fp_hex + "\",\"note\":\"";
+        std::string bad_surr = hdr + "\\uD800\"}";
+        std::string ok_surr  = hdr + "\\uD83D\\uDE00\"}";
+        sig_engine::OverrideTable ot_bad{};
+        CHECK(!ot_bad.ParseFromString(bad_surr.data(), bad_surr.size(), fp), "HardenedJsonParser rejects lone UTF-16 surrogate");
+        sig_engine::OverrideTable ot_ok{};
+        CHECK(ot_ok.ParseFromString(ok_surr.data(), ok_surr.size(), fp), "HardenedJsonParser accepts valid UTF-16 surrogate pair");
+    }
+
+    std::printf("[PASS] SDK Hardening Regressions (CCH random+delta+packed, PGM dup+tail, PurityLattice cycle+topo, KSWI2 cols=0, PLL/IWCOJ bounds, Spool SyncDirect, Coalescer re-entrancy, JIT skip-loop/INT32_MIN, SigEngine wrap/UTF16) verified\n");
 }
 
 
