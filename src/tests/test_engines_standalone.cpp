@@ -356,11 +356,11 @@ void TestEngineCorePrimitives() {
         // Exception-safety barrier check: throwing on caller thread must drain workers cleanly without hang/UAF
         bool caught = false;
         try {
-            pool.Dispatch(0, 1024, nullptr, [](void*, int32_t, std::atomic<int32_t>*) {
+            pool.Dispatch(0, 4096, nullptr, [](void*, int32_t, std::atomic<int32_t>*) {
                 if (eng::par::DeterministicPool::CurrentWorkerIndex() == 0u) {
                     throw 42;
                 }
-                for (volatile int k = 0; k < 256; ++k) {}
+                for (volatile int k = 0; k < 4096; ++k) {}
             });
         } catch (int v) {
             caught = (v == 42);
