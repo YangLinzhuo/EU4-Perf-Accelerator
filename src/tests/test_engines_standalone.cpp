@@ -359,12 +359,17 @@ void TestEngineCorePrimitives() {
               "DeterministicPool + CurrentWorkerIndex + CommitUniqueKeysInOrder exact across 4096 items");
 
         bool caught = false;
+        std::atomic<bool> caller_entered{ false };
         try {
-            pool.Dispatch(0, 4096, nullptr, [](void*, int32_t, std::atomic<int32_t>*) {
+            pool.Dispatch(0, 4096, &caller_entered, [](void* ctx, int32_t, std::atomic<int32_t>*) {
+                auto* flag = reinterpret_cast<std::atomic<bool>*>(ctx);
                 if (eng::par::DeterministicPool::CurrentWorkerIndex() == 0u) {
+                    flag->store(true, std::memory_order_release);
                     throw 42;
                 }
-                for (volatile int k = 0; k < 4096; ++k) {}
+                for (int w = 0; w < 50 && !flag->load(std::memory_order_acquire); ++w) {
+                    Sleep(1);
+                }
             });
         } catch (int v) {
             caught = (v == 42);
