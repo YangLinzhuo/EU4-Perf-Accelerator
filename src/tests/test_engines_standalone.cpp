@@ -65,6 +65,12 @@
 #include "large_page_alloc.h"
 #include "ioring_reader.h"
 #include "bool_dag_fold.h"
+#include "cch_graph.h"
+#include "pgm_index.h"
+#include "kswi_v2.h"
+#include "iwcoj_reljoin.h"
+#include "batch_coalescer.h"
+#include "csr_dijkstra.h"
 
 #include <atomic>
 #include <cstdio>
@@ -2840,6 +2846,236 @@ void TestLargePageIoRingAndBoolFold() {
 }
 
 
+void TestSdkHardeningRegressions() {
+    {
+        using namespace algo_core;
+        std::mt19937 rng(20261217u);
+        for (int trial = 0; trial < 20; ++trial) {
+            const int32_t n = 14 + (trial % 7);
+            std::vector<CchUndirectedEdge> edges;
+            std::vector<int64_t> weights;
+            edges.push_back({ 0, 0 });
+            weights.push_back(7LL);
+            for (int32_t i = 0; i < n - 1; ++i) {
+                edges.push_back({ i, i + 1 });
+                weights.push_back((trial % 3 == 0) ? static_cast<int64_t>(rng() % 5u) : static_cast<int64_t>(1u + (rng() % 20u)));
+            }
+            for (int k = 0; k < n * 2; ++k) {
+                int32_t u = static_cast<int32_t>(rng() % static_cast<uint32_t>(n));
+                int32_t v = static_cast<int32_t>(rng() % static_cast<uint32_t>(n));
+                edges.push_back({ u, v });
+                weights.push_back((trial % 3 == 0) ? static_cast<int64_t>(rng() % 6u) : static_cast<int64_t>(1u + (rng() % 30u)));
+            }
+
+            auto floyd_all_pairs = [&](const std::vector<int64_t>& wv) {
+                std::vector<std::vector<int64_t>> d(static_cast<size_t>(n), std::vector<int64_t>(static_cast<size_t>(n), CchMetric::kInf));
+                for (int32_t i = 0; i < n; ++i) d[static_cast<size_t>(i)][static_cast<size_t>(i)] = 0LL;
+                for (size_t i = 0; i < edges.size(); ++i) {
+                    if (edges[i].u == edges[i].v) continue;
+                    const size_t u = static_cast<size_t>(edges[i].u), v = static_cast<size_t>(edges[i].v);
+                    if (wv[i] < d[u][v]) { d[u][v] = wv[i]; d[v][u] = wv[i]; }
+                }
+                for (int32_t k = 0; k < n; ++k)
+                    for (int32_t i = 0; i < n; ++i)
+                        for (int32_t j = 0; j < n; ++j)
+                            if (d[static_cast<size_t>(i)][static_cast<size_t>(k)] < CchMetric::kInf &&
+                                d[static_cast<size_t>(k)][static_cast<size_t>(j)] < CchMetric::kInf) {
+                                int64_t cand = d[static_cast<size_t>(i)][static_cast<size_t>(k)] + d[static_cast<size_t>(k)][static_cast<size_t>(j)];
+                                if (cand < d[static_cast<size_t>(i)][static_cast<size_t>(j)]) d[static_cast<size_t>(i)][static_cast<size_t>(j)] = cand;
+                            }
+                return d;
+            };
+
+            CchHierarchy h;
+            CHECK(h.BuildFromUndirectedGraph(n, edges), "CchHierarchy builds random graph");
+            CchMetric m_basic(h), m_perf(h);
+            CHECK(m_basic.Customize(weights), "CchMetric basic Customize succeeds");
+            CHECK(m_perf.Customize(weights) && m_perf.CustomizePerfect(trial % 3 != 0), "CchMetric CustomizePerfect succeeds");
+
+            CchQueryScratch sc;
+            auto ref = floyd_all_pairs(weights);
+            for (int32_t u = 0; u < n; ++u) {
+                for (int32_t v = 0; v < n; ++v) {
+                    const int64_t db = m_basic.Query(u, v, sc);
+                    const int64_t dp = m_perf.Query(u, v, sc);
+                    const int64_t dr = ref[static_cast<size_t>(u)][static_cast<size_t>(v)];
+                    CHECK(db == dr && dp == dr, "CchMetric basic & perfect match all-pairs shortest path");
+                }
+            }
+
+            std::vector<CchEdgeDelta> batch;
+            for (int d = 0; d < 4; ++d) {
+                size_t ei = 1u + (rng() % (edges.size() - 1u));
+                int64_t nw = (trial % 3 == 0) ? static_cast<int64_t>(rng() % 8u) : static_cast<int64_t>(1u + (rng() % 40u));
+                weights[ei] = nw;
+                CHECK(m_basic.CustomizeEdgeDelta(ei, nw), "CchMetric CustomizeEdgeDelta succeeds");
+                batch.push_back({ ei, nw });
+            }
+            CHECK(m_perf.CustomizeBatchDelta(batch), "CchMetric CustomizeBatchDelta succeeds");
+            auto ref2 = floyd_all_pairs(weights);
+            for (int32_t u = 0; u < n; ++u) {
+                for (int32_t v = 0; v < n; ++v) {
+                    const int64_t db = m_basic.Query(u, v, sc);
+                    const int64_t dp = m_perf.Query(u, v, sc);
+                    const int64_t dr = ref2[static_cast<size_t>(u)][static_cast<size_t>(v)];
+                    CHECK(db == dr && dp == dr, "CchMetric delta & batch-delta match all-pairs shortest path");
+                }
+            }
+
+            CchMultiMetric8 m8(h);
+            std::vector<CchEdgeWeights8> packed(edges.size());
+            for (size_t i = 0; i < edges.size(); ++i)
+                for (int k = 0; k < 8; ++k) packed[i].w[k] = static_cast<int32_t>(weights[i] + k);
+            CHECK(m8.CustomizeFromPacked(packed.data(), packed.size()) && m8.CustomizePerfect(), "CchMultiMetric8 CustomizeFromPacked succeeds");
+            packed[0].w[3] = -1;
+            CHECK(!m8.CustomizeFromPacked(packed.data(), packed.size()), "CchMultiMetric8 CustomizeFromPacked rejects negative ignored self-loop");
+        }
+    }
+
+    {
+        std::vector<uint32_t> k1 = { 1, 2, 10, 10, 10, 10, 10, 10, 10, 20, 30, 40, 50 };
+        eng::algo::PgmIndexU32<4u> pgm1;
+        pgm1.Build(k1.data(), k1.size());
+        for (uint32_t q : { 0u, 1u, 2u, 9u, 10u, 11u, 20u, 35u, 50u, 100u }) {
+            const size_t got = pgm1.LowerBound(k1.data(), k1.size(), q);
+            const size_t exp = static_cast<size_t>(std::lower_bound(k1.begin(), k1.end(), q) - k1.begin());
+            CHECK(got == exp, "PgmIndexU32 exact on duplicate run length 2*eps+1");
+        }
+
+        std::vector<uint32_t> k2(50u, 10u);
+        eng::algo::PgmIndexU32<4u> pgm2;
+        pgm2.Build(k2.data(), k2.size());
+        for (uint32_t q : { 0u, 9u, 10u, 11u, 100u, 0xFFFFFFFFu }) {
+            const size_t got = pgm2.LowerBound(k2.data(), k2.size(), q);
+            const size_t exp = static_cast<size_t>(std::lower_bound(k2.begin(), k2.end(), q) - k2.begin());
+            CHECK(got == exp, "PgmIndexU32 exact on trailing giant duplicate run");
+        }
+    }
+
+    {
+        using namespace algo_core;
+        PredicatePurity cyc_p[2] = { PredicatePurity::P0_StrictPure, PredicatePurity::P0_StrictPure };
+        uint64_t cyc_pre[2] = { 2ULL, 1ULL };
+        uint64_t cyc_pass[2] = { 0xFULL, 0xFULL };
+        uint32_t cyc_w[2] = { 10u, 10u };
+        uint32_t cyc_out[2]{};
+        CHECK(!ScheduleConjunctionWithPurityLattice(2u, cyc_p, cyc_pre, cyc_pass, 4u, cyc_w, cyc_out),
+              "ScheduleConjunctionWithPurityLattice rejects cyclic prereq_masks");
+
+        PredicatePurity big_p[14]{};
+        uint64_t big_pre[14]{};
+        uint64_t big_pass[14]{};
+        uint32_t big_w[14]{};
+        for (uint32_t i = 0; i < 14u; ++i) {
+            big_p[i] = PredicatePurity::P0_StrictPure;
+            big_pass[i] = 0xFFULL;
+            big_w[i] = 10u;
+        }
+        big_pre[0] = (1ULL << 13);
+        uint32_t big_out[14]{};
+        CHECK(ScheduleConjunctionWithPurityLattice(14u, big_p, big_pre, big_pass, 8u, big_w, big_out),
+              "ScheduleConjunctionWithPurityLattice topologically orders seg_len > 12");
+        uint32_t pos0 = 99u, pos13 = 99u;
+        for (uint32_t i = 0; i < 14u; ++i) {
+            if (big_out[i] == 0u) pos0 = i;
+            if (big_out[i] == 13u) pos13 = i;
+        }
+        CHECK(pos13 < pos0, "ScheduleConjunctionWithPurityLattice respects forward prereq in seg_len > 12");
+
+        eng::algo::MultiPlaneBitMatrix mp;
+        mp.Resize(4u, 0u);
+        mp.ValidateRow(0u);
+        eng::algo::HierBitset hb(64u);
+        hb.Set(0u);
+        uint32_t hits[4]{};
+        CHECK(mp.RowAny(0u, 0u) == 0 && mp.QueryRowAnd(0u, 0u, 1u, 0u) == 0 &&
+                  mp.QueryRowAnd(0u, 0u, hb) == 0 && mp.QueryRowAndCollect(0u, 0u, 1u, 0u, hits, 4u) == 0,
+              "MultiPlaneBitMatrix safe when rows > 0 && cols == 0");
+
+        algo_core::PrunedLandmarkLabeling2Hop pll;
+        CHECK(pll.Query(-1, -1) == algo_core::PrunedLandmarkLabeling2Hop::kInf &&
+                  pll.Query(0, 0) == algo_core::PrunedLandmarkLabeling2Hop::kInf,
+              "PrunedLandmarkLabeling2Hop rejects invalid/unbuilt Query(u, u)");
+
+        eng::algo::IwcojAttrBitplanes bp;
+        bp.Initialize(8u, 4u);
+        bp.Set(0u, 0u);
+        CHECK(!bp.MatchesMask(0u, (1ULL << 10), 0ULL) && bp.MatchesMask(0u, 1ULL, (1ULL << 10)),
+              "IwcojAttrBitplanes guards out-of-range plane masks");
+    }
+
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        std::wstring p_async = std::wstring(tmp_dir) + L"pdx_spool_async_test.bin";
+        std::wstring p_sync  = std::wstring(tmp_dir) + L"pdx_spool_sync_test.bin";
+        DeleteFileW(p_async.c_str());
+        DeleteFileW(p_sync.c_str());
+
+        eng::save::AsyncCommitSpool spool;
+        std::atomic<bool> gate{ false };
+        eng::save::SaveCommitRequest r1{};
+        r1.target_path = p_async;
+        r1.mode = eng::save::SaveCommitMode::AsyncBackground;
+        r1.transform_fn = [&](const eng::save::ShardedSavePayload&, std::vector<uint8_t>& buf) {
+            while (!gate.load(std::memory_order_acquire)) Sleep(1);
+            buf = { 'A', 'B', 'C', '!' };
+            return true;
+        };
+        CHECK(spool.submit(std::move(r1)), "AsyncCommitSpool async submit");
+        std::thread releaser([&]() { Sleep(25); gate.store(true, std::memory_order_release); });
+        eng::save::SaveCommitRequest r2{};
+        r2.target_path = p_sync;
+        r2.mode = eng::save::SaveCommitMode::SyncDirect;
+        r2.transform_fn = [](const eng::save::ShardedSavePayload&, std::vector<uint8_t>& buf) {
+            buf = { 'X', 'Y', 'Z' };
+            return true;
+        };
+        CHECK(spool.submit(std::move(r2)), "AsyncCommitSpool SyncDirect while async pending does not self-deadlock");
+        releaser.join();
+        CHECK(spool.barrier_flush_timeout(5000u), "AsyncCommitSpool barrier_flush_timeout succeeds");
+        spool.shutdown(false);
+        DeleteFileW(p_async.c_str());
+        DeleteFileW(p_sync.c_str());
+    }
+
+    {
+        struct CascadeCtx {
+            ckit::TemporalCascadeCoalescer* tc;
+            uint32_t cnt[4]{};
+        };
+        ckit::TemporalCascadeCoalescer tc;
+        CascadeCtx ctx{ &tc, {} };
+        tc.AddDependency(0u, 1u);
+        tc.AddDependency(1u, 2u);
+        tc.RegisterGlobalDomain(0u, [](void* p) {
+            auto* c = static_cast<CascadeCtx*>(p);
+            ++c->cnt[0];
+            c->tc->TryCoalesce(1u);
+        }, &ctx);
+        tc.RegisterGlobalDomain(1u, [](void* p) { ++static_cast<CascadeCtx*>(p)->cnt[1]; }, &ctx);
+        tc.RegisterGlobalDomain(2u, [](void* p) { ++static_cast<CascadeCtx*>(p)->cnt[2]; }, &ctx);
+        tc.Enter();
+        tc.TryCoalesce(0u);
+        tc.ReadBarrier(2u);
+        CHECK(ctx.cnt[0] == 1u && ctx.cnt[1] == 1u && (tc.DirtyDomainsMask() & (1ULL << 1u)) == 0ULL,
+              "TemporalCascadeCoalescer flushes cascaded dirty ancestor during ReadBarrier");
+        tc.Leave();
+
+        ckit::frame::TickCadenceConfig bad_cfg{};
+        bad_cfg.ema_alpha = -5.0;
+        bad_cfg.fast_streak_activate = 0;
+        bad_cfg.slow_streak_deactivate = 0;
+        ckit::frame::TickCadenceTracker tracker(bad_cfg);
+        CHECK(tracker.Config().ema_alpha > 0.0 && tracker.Config().fast_streak_activate >= 1 &&
+                  tracker.Config().slow_streak_deactivate >= 1,
+              "TickCadenceTracker ctor sanitizes config identically to Configure()");
+    }
+
+    std::printf("[PASS] SDK Hardening Regressions (CCH random+delta+packed, PGM dup+tail, PurityLattice cycle+topo, KSWI2 cols=0, PLL/IWCOJ bounds, Spool SyncDirect, Coalescer re-entrancy) verified\n");
+}
+
+
 }
 
 int main() {
@@ -2863,6 +3099,7 @@ int main() {
     TestWaveCPrimitives();
     TestCombinatorialAlgoCore();
     TestLargePageIoRingAndBoolFold();
+    TestSdkHardeningRegressions();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);
