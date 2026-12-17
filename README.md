@@ -1,4 +1,4 @@
-# EU4 Performance Accelerator `v3.3.0` (`1.37.5 x64`)
+# EU4 Performance Accelerator `v3.3.1` (`1.37.5 x64`)
 
 **English** | [简体中文](README_CN.md)
 
