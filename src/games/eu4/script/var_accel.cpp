@@ -2774,8 +2774,10 @@ bool HasProvinceFlagFast(int32_t pid, uint16_t flag_id) {
     return CheckProvFlagSimd(pid, flag_id);
 }
 bool IsVerifyMode() { return g_cfg.verify_mode; }
+bool IsAnyFlatBypass() { return AnyFlatBypass(); }
 bool IsInParallelWorker() { return t_in_parallel_worker; }
 bool IsParallelPoolActive() { return g_parallel_active_cnt.load(std::memory_order_acquire) > 0u; }
+uint32_t GetProvFlagIndexGen() { return g_prov_flag_idx_gen.load(std::memory_order_acquire); }
 void NoteParInnerProvStep() noexcept {
     if (t_in_parallel_worker) {
         ++t_par_inner_prov_idx;
@@ -2815,14 +2817,14 @@ void ExecuteCompoundFast(void* compound_eff, void* scope, uint64_t arg3) {
 }
 
 CompiledBlock* PrepareCompoundBlock(void* compound_eff) {
-    if (g_cfg.bytecode_effects && !g_cfg.verify_mode && FastGetLocalVarDepth() == 0) {
+    if (g_cfg.bytecode_effects && !g_cfg.verify_mode && !AnyFlatBypass() && FastGetLocalVarDepth() == 0) {
         return GetOrCompileBlock(compound_eff, false, true);
     }
     return nullptr;
 }
 
 void ExecutePreparedBlock(CompiledBlock* blk, void* compound_eff, void* scope, uint64_t arg3) {
-    if (blk && blk->pure_var_ops >= 2u && RunCompiledBlock(blk, scope, arg3)) return;
+    if (blk && blk->pure_var_ops >= 2u && !AnyFlatBypass() && RunCompiledBlock(blk, scope, arg3)) return;
     auto* ce = reinterpret_cast<const uint8_t*>(compound_eff);
     auto* beg = *reinterpret_cast<void* const* const*>(ce + 0x10);
     auto* end = *reinterpret_cast<void* const* const*>(ce + 0x18);
@@ -3102,10 +3104,14 @@ __forceinline bool IsParallelSafeExportVar(const void* eff_void, int region_dept
                   (who_no_et &&
                    (who_tok == 0 || who_tok == 0xF || who_tok == 0x29C6 ||
                     who_tok == 0x2841 || who_tok == 0x2842 ||
-                    who_tok == 0x2D98 || who_tok == 0x2992 ||
-                    who_tok == 0x2A01 || who_tok == 0x2CB6 ||
+                    who_tok == 0x2CB6 ||
                     who_tok == 0x2CAC || who_tok == 0x35B4 || who_tok == 0x2939 ||
+                    (who_tok == 0x2A01 && !ExportVarDependsOnProvMod(eff_void)) ||
                     ((region_depth >= 1 || scope_sp >= 2u) && who_tok == 0x2D99)));
+    if (!who_ok && who_no_et && (who_tok == 0x2D98 || who_tok == 0x2992) && info != nullptr) {
+        info->reads_root_from = true;
+        who_ok = true;
+    }
     if (!who_ok && who_no_et && who_tok == 0xC && info != nullptr) {
         const int32_t spid = *reinterpret_cast<const int32_t*>(ce + 0x78u + 0x208u);
         who_ok = RecordStaticProvRead(*info, spid);
@@ -3167,6 +3173,13 @@ struct ParWalkState {
     SmallVarIdSet ctry_flag_writes{};
     bool          seen_ctry_mod_read   = false;
     bool          seen_ctry_mod_mut    = false;
+    bool          outer_limit_other_prov_read = false;
+    SmallVarIdSet outer_prov_var_reads{};
+    SmallVarIdSet outer_prov_flag_reads{};
+    bool          outer_seen_prov_mod_read = false;
+    SmallVarIdSet inner_prov_var_writes{};
+    SmallVarIdSet inner_prov_flag_writes{};
+    bool          inner_seen_prov_mod_mut = false;
 
     __forceinline ParScopeKind Top() const noexcept { return stack[sp - 1u]; }
     __forceinline bool Push(ParScopeKind k) noexcept {
@@ -3313,6 +3326,10 @@ static void RecordOuterLimitTriggerReads(const void* trig_void, ParWalkState& st
         st.ctry_var_reads.any  = true;
         st.ctry_flag_reads.any = true;
         st.seen_ctry_mod_read  = true;
+        st.outer_prov_var_reads.any  = true;
+        st.outer_prov_flag_reads.any = true;
+        st.outer_seen_prov_mod_read  = true;
+        st.outer_limit_other_prov_read = true;
         return;
     }
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(trig_void);
@@ -3325,16 +3342,50 @@ static void RecordOuterLimitTriggerReads(const void* trig_void, ParWalkState& st
             st.ctry_var_reads.any  = true;
             st.ctry_flag_reads.any = true;
             st.seen_ctry_mod_read  = true;
+            st.outer_prov_var_reads.any  = true;
+            st.outer_prov_flag_reads.any = true;
+            st.outer_seen_prov_mod_read  = true;
+            st.outer_limit_other_prov_read = true;
             return;
         }
         for (int32_t k = 0; k < cnt; ++k) RecordOuterLimitTriggerReads(arr[k], st, d + 1);
         return;
     }
+    if (vt == g_vtbl_chk || vt == g_vtbl_iseq) {
+        const auto* tb = reinterpret_cast<const uint8_t*>(trig_void);
+        const uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tb + 0x68u));
+        if (lhs_id != 0u) st.outer_prov_var_reads.Insert(lhs_id);
+        else st.outer_prov_var_reads.any = true;
+        if (*reinterpret_cast<const uint64_t*>(tb + 0x98u) != 0ULL) {
+            const uint16_t rhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tb + 0x88u));
+            if (rhs_id != 0u) st.outer_prov_var_reads.Insert(rhs_id);
+            else st.outer_prov_var_reads.any = true;
+        }
+    } else if (vt == g_vtbl_prov_flag) {
+        const auto* tb = reinterpret_cast<const uint8_t*>(trig_void);
+        if (*reinterpret_cast<const uint64_t*>(tb + 0x80u) == 0ULL) {
+            st.outer_prov_flag_reads.InsertFlagId(*reinterpret_cast<const uint16_t*>(tb + 0x68u));
+        } else {
+            st.outer_prov_flag_reads.any = true;
+        }
+    } else if (vt == g_vtbl_trig_had_pflag) {
+        st.outer_prov_flag_reads.any = true;
+    } else if (vt == g_vtbl_has_prov_mod) {
+        st.outer_seen_prov_mod_read = true;
+    }
     OuterRegionInfo lim_dummy{};
-    if (WalkParallelTrigSafe(const_cast<void*>(trig_void), 0, d, lim_dummy, st)) return;
+    if (WalkParallelTrigSafe(const_cast<void*>(trig_void), 0, d, lim_dummy, st)) {
+        if (lim_dummy.static_prov_read_cnt > 0u || lim_dummy.reads_root_from ||
+            lim_dummy.reads_prev || lim_dummy.has_region) {
+            st.outer_limit_other_prov_read = true;
+        }
+        return;
+    }
     if (IsBatchSafeTriggerVtbl(vt)) {
         if (vt == g_vtbl_chk || vt == g_vtbl_iseq) {
             const auto* tb = reinterpret_cast<const uint8_t*>(trig_void);
+            const uint32_t flags = *reinterpret_cast<const uint32_t*>(tb + 0x60u);
+            const uint32_t sb = flags & ~0x4000u;
             const uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tb + 0x68u));
             if (lhs_id != 0u) st.ctry_var_reads.Insert(lhs_id);
             else st.ctry_var_reads.any = true;
@@ -3342,6 +3393,10 @@ static void RecordOuterLimitTriggerReads(const void* trig_void, ParWalkState& st
                 const uint16_t rhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tb + 0x88u));
                 if (rhs_id != 0u) st.ctry_var_reads.Insert(rhs_id);
                 else st.ctry_var_reads.any = true;
+            }
+            if ((flags & 0x4000u) != 0u && sb != 0x0020u &&
+                (d > 0 || !(sb == 0x0002u || sb == 0x0004u || sb == 0x0008u || sb == 0x0010u))) {
+                st.outer_limit_other_prov_read = true;
             }
         } else if (vt == g_vtbl_ctry_flag) {
             const auto* tb = reinterpret_cast<const uint8_t*>(trig_void);
@@ -3358,6 +3413,10 @@ static void RecordOuterLimitTriggerReads(const void* trig_void, ParWalkState& st
     st.ctry_var_reads.any  = true;
     st.ctry_flag_reads.any = true;
     st.seen_ctry_mod_read  = true;
+    st.outer_prov_var_reads.any  = true;
+    st.outer_prov_flag_reads.any = true;
+    st.outer_seen_prov_mod_read  = true;
+    st.outer_limit_other_prov_read = true;
 }
 
 static void RecordOuterLimitReadsForEffect(const void* eff_void, ParWalkState& st) {
@@ -3370,6 +3429,10 @@ static void RecordOuterLimitReadsForEffect(const void* eff_void, ParWalkState& s
         st.ctry_var_reads.any  = true;
         st.ctry_flag_reads.any = true;
         st.seen_ctry_mod_read  = true;
+        st.outer_prov_var_reads.any  = true;
+        st.outer_prov_flag_reads.any = true;
+        st.outer_seen_prov_mod_read  = true;
+        st.outer_limit_other_prov_read = true;
         return;
     }
     for (int32_t i = 0; i < lcnt; ++i) {
@@ -3486,9 +3549,10 @@ static bool IsWorkerSafeCompiledBlock(void* eff_void, CompiledBlock* blk, uintpt
                 OuterRegionInfo sub_info{};
                 sub_info.tier = 0u;
                 WalkParallelEffAst(m.native_ptr, 0, 0, sub_info, blk_pst);
-                if (sub_info.tier == 0u && !sub_info.static_prov_overflow) {
+                if (sub_info.tier == 0u && !sub_info.static_prov_overflow && !sub_info.has_region) {
                     bool merged_ok = true;
                     if (sub_info.reads_root_from) req_info.reads_root_from = true;
+                    if (sub_info.reads_prev) req_info.reads_prev = true;
                     for (uint8_t s = 0; s < sub_info.static_prov_read_cnt && merged_ok; ++s) {
                         merged_ok = RecordStaticProvRead(req_info, sub_info.static_prov_reads[s]);
                     }
@@ -3539,6 +3603,8 @@ static bool IsWorkerSafeCompiledBlock(void* eff_void, CompiledBlock* blk, uintpt
                 if (WalkParallelTrigSafe(m.native_ptr, 0, 0, sub_info, blk_pst) &&
                     sub_info.tier == 0u && !sub_info.static_prov_overflow) {
                     bool merged_ok = true;
+                    if (sub_info.reads_root_from) req_info.reads_root_from = true;
+                    if (sub_info.reads_prev) req_info.reads_prev = true;
                     for (uint8_t s = 0; s < sub_info.static_prov_read_cnt && merged_ok; ++s) {
                         merged_ok = RecordStaticProvRead(req_info, sub_info.static_prov_reads[s]);
                     }
@@ -3557,8 +3623,8 @@ static bool IsWorkerSafeCompiledBlock(void* eff_void, CompiledBlock* blk, uintpt
     if (req_info.static_prov_overflow) {
         if (tier < 3u) tier = 3u;
     }
-    // Enforce exact per-var_id, per-flag_id, and country-mod R/W disjointness across compiled block!
-    if (blk_pst.ctry_var_writes.Intersects(blk_pst.ctry_var_reads) ||
+    if (blk_pst.outer_limit_other_prov_read ||
+        blk_pst.ctry_var_writes.Intersects(blk_pst.ctry_var_reads) ||
         blk_pst.ctry_flag_writes.Intersects(blk_pst.ctry_flag_reads) ||
         (blk_pst.seen_ctry_mod_mut && blk_pst.seen_ctry_mod_read)) {
         if (tier < 3u) tier = 3u;
@@ -3861,7 +3927,14 @@ static bool WalkParallelTrigSafe(void* trig, int region_depth, int depth, OuterR
         }
         if ((flags & 0x4000u) == 0) return true;
         uint32_t sb = flags & ~0x4000u;
-        if (cur_kind == PSK_EXCL_PROV && region_depth >= 1 && sb == 0x0004u) return true;
+        if (cur_kind == PSK_EXCL_PROV && sb == 0x0004u && st.sp >= 2u) {
+            const ParScopeKind pk = st.stack[st.sp - 2u];
+            if (pk == PSK_EXCL_PROV) return true;
+            if (pk == PSK_SHARED_CTRY) {
+                st.ctry_var_reads.Insert(lhs_id);
+                return true;
+            }
+        }
         if (cur_kind == PSK_EXCL_PROV && sb == 0x0020u) {
             st.ctry_var_reads.Insert(lhs_id);
             return true;
@@ -3950,22 +4023,19 @@ static bool WalkParallelTrigSafe(void* trig, int region_depth, int depth, OuterR
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0x2A01 && cur_kind == PSK_SHARED_CTRY) {
-                    // capital_scope
-                    next_kind = PSK_SHARED_PROV;
+                    next_kind = PSK_SHARED_IMMUT;
                     ok_tok = true;
                 } else if (tok == 0x2CAC || tok == 0x35B4 || tok == 0x2939) {
-                    // emperor / emperor_of_china / revolution_target
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0xC) {
-                    // Static province ID scope switch (proven from eu4.exe +0x6FDF4B: *(int32_t*)(td + 0x208))
                     const int32_t spid = *reinterpret_cast<const int32_t*>(td + 0x208u);
                     if (RecordStaticProvRead(info, spid)) {
                         next_kind = PSK_SHARED_PROV;
                         ok_tok = true;
                     }
                 } else if (tok == 0x2D98 || tok == 0x2992) {
-                    // ROOT / FROM (read-only shared scope)
+                    info.reads_root_from = true;
                     next_kind = PSK_SHARED_UNK;
                     ok_tok = true;
                 } else if (tok == 0xF && td[0x216u] != 0u) {
@@ -4213,22 +4283,19 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0x2A01 && cur_kind == PSK_SHARED_CTRY) {
-                    // capital_scope
-                    next_kind = PSK_SHARED_PROV;
+                    next_kind = PSK_SHARED_IMMUT;
                     ok_tok = true;
                 } else if (tok == 0x2CAC || tok == 0x35B4 || tok == 0x2939) {
-                    // emperor / emperor_of_china / revolution_target
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0xC) {
-                    // Static province ID scope switch (read-only PSK_SHARED_PROV; writes rejected below)
                     const int32_t spid = *reinterpret_cast<const int32_t*>(td + 0x208u);
                     if (RecordStaticProvRead(info, spid)) {
                         next_kind = PSK_SHARED_PROV;
                         ok_tok = true;
                     }
                 } else if (tok == 0x2D98 || tok == 0x2992) {
-                    // ROOT / FROM
+                    info.reads_root_from = true;
                     next_kind = PSK_SHARED_UNK;
                     ok_tok = true;
                 } else if (tok == 0xF && td[0x216u] != 0u) {
@@ -4260,7 +4327,9 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
         // + I2: Pre-compile CTriggerSwitchEffect on Main thread before parallel dispatch
         // and walk every mutually-exclusive branch effect recursively with isolated seen_prov_mod_mut.
         TrigSwitchCompiled* comp = PreCompileTriggerSwitchForParallel(eff);
-        if (comp && IsWorkerSafeTswKind(comp->kind)) {
+        const bool tsw_scope_ok = comp && IsWorkerSafeTswKind(comp->kind) &&
+            !(cur_kind == PSK_SHARED_IMMUT && (comp->kind == TSW_PROV_FLAG || comp->kind == TSW_PROV_MOD));
+        if (tsw_scope_ok) {
             NoteTswCountryReads(comp, st);
             const bool before_mod_mut = st.seen_prov_mod_mut;
             bool any_branch_mod_mut = before_mod_mut;
@@ -4348,11 +4417,23 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
 
     if (vt == g_vtbl_set || vt == g_vtbl_chg || vt == g_vtbl_sub || vt == g_vtbl_mul ||
         vt == g_vtbl_div || vt == g_vtbl_round || vt == g_vtbl_mod || vt == g_vtbl_sqrt) {
+        if (region_depth >= 1) {
+            const uint16_t w_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ce + 0x38u));
+            st.inner_prov_var_writes.Insert(w_id);
+        }
         uint32_t flags = (vt == g_vtbl_sqrt) ? 0u : *reinterpret_cast<const uint32_t*>(ce + 0x2C);
         if ((flags & 0x400u) == 0) return;
         uint32_t sb = flags & ~0x400u;
         if (sb == 0x0001u) return;
-        if (region_depth >= 1 && sb == 0x0004u) return;
+        if (sb == 0x0004u && st.sp >= 2u) {
+            const ParScopeKind pk = st.stack[st.sp - 2u];
+            if (pk == PSK_EXCL_PROV) return;
+            if (pk == PSK_SHARED_CTRY) {
+                const uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ce + 0x38u));
+                st.ctry_var_reads.Insert(lhs_id);
+                return;
+            }
+        }
         if (sb == 0x0010u || sb == 0x0020u || sb == 0x0040u || sb == 0x0100u) {
             const uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ce + 0x38u));
             st.ctry_var_reads.Insert(lhs_id);
@@ -4408,6 +4489,10 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
         return;
     }
     if (vt == g_vtbl_export_var) {
+        if (region_depth >= 1) {
+            const uint16_t w_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ce + 0x58u));
+            st.inner_prov_var_writes.Insert(w_id);
+        }
         if (ExportVarReadsCtryMod(eff)) st.seen_ctry_mod_read = true;
         const bool dep_pmod = ExportVarDependsOnProvMod(eff);
         if (IsParallelSafeExportVar(eff, region_depth, st.sp, &info) && (!st.seen_prov_mod_mut || !dep_pmod)) {
@@ -4419,19 +4504,25 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
         return;
     }
     if (vt == g_vtbl_set_prov_flag || vt == g_vtbl_clr_prov_flag) {
-        if (*reinterpret_cast<const uint64_t*>(ce + 0x50) == 0) return;
+        if (*reinterpret_cast<const uint64_t*>(ce + 0x50) == 0) {
+            if (region_depth >= 1) {
+                st.inner_prov_flag_writes.InsertFlagId(*reinterpret_cast<const uint16_t*>(ce + 0x38u));
+            }
+            return;
+        }
         if (info.tier < 2) info.tier = 2;
         AddRegionBlocker(info, PackBlockerKey(vt, 1u, false));
         return;
     }
     if (vt == g_vtbl_rem_prov_mod && g_cfg.prov_mod_opt && g_fn_prov_rem_mod && g_fn_prov_calc_mod) {
         st.seen_prov_mod_mut = true;
+        if (region_depth >= 1) st.inner_seen_prov_mod_mut = true;
         st.used_deferred_mut = true;
         return;
     }
     if (vt == g_vtbl_add_prov_mod && g_cfg.prov_mod_opt && g_fn_prov_add_mod && g_fn_prov_calc_mod && g_fn_prov_calc_revolt) {
-        // Lock-free per-worker two-phase CAddProvinceModifierEffect + deterministic Main-thread apply
         st.seen_prov_mod_mut = true;
+        if (region_depth >= 1) st.inner_seen_prov_mod_mut = true;
         st.used_deferred_mut = true;
         return;
     }
@@ -4471,6 +4562,13 @@ void AnalyzeOuterRegionLoop(void* eff_void, OuterRegionInfo& out) {
     if (st.seen_ctry_mod_mut && st.seen_ctry_mod_read) {
         if (out.tier < 2) out.tier = 2;
         AddRegionBlocker(out, PackBlockerKey(g_vtbl_add_ctry_mod, 0xC3u, false));
+    }
+    if (st.outer_limit_other_prov_read ||
+        st.inner_prov_var_writes.Intersects(st.outer_prov_var_reads) ||
+        st.inner_prov_flag_writes.Intersects(st.outer_prov_flag_reads) ||
+        (st.inner_seen_prov_mod_mut && st.outer_seen_prov_mod_read)) {
+        if (out.tier < 2) out.tier = 2;
+        AddRegionBlocker(out, PackBlockerKey(g_vtbl_set, 0xC4u, false));
     }
     if (out.static_prov_overflow) {
         if (out.tier < 2) out.tier = 2;

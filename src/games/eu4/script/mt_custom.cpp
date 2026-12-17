@@ -542,7 +542,7 @@ __forceinline bool TestAndRunProvince(void* eff_void, eu4_accel::CompiledBlock* 
 
 void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t arg3, uint64_t a4) {
     ++g_every_prov_calls;
-    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || !eff_void || !parent_scope ||
+    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || eu4_accel::IsAnyFlatBypass() || !eff_void || !parent_scope ||
         eu4_accel::GetLocalVarDepthFast() > 0) {
         g_orig_every_prov(eff_void, parent_scope, arg3, a4);
         return;
@@ -616,7 +616,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
     bool oreg_disjoint = false;
     bool batch_active = eu4_accel::EnterBatchScope();
 
-    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross) {
+    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross && !plan->rest_needs_batch_flush) {
         std::vector<int32_t> reg_pids;
         reg_pids.reserve(256);
         if (lim_cnt == 0) {
@@ -781,9 +781,17 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
                                 static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
             }
         } else {
+            uint32_t bgen = eu4_accel::GetProvFlagIndexGen();
             for (uint32_t w = 0; w < nwords; ++w) {
                 uint32_t bit_cursor = 0;
                 for (;;) {
+                    const uint32_t cur_bgen = eu4_accel::GetProvFlagIndexGen();
+                    if (cur_bgen != bgen) {
+                        bgen = cur_bgen;
+                        for (uint32_t fi = 0; fi < plan->flag_cnt; ++fi) {
+                            bsets[fi] = eu4_accel::GetOrBuildProvFlagBitset(plan->flag_ids[fi], all_provs, prov_cnt);
+                        }
+                    }
                     uint64_t mask = bsets[0]->words[w].load(std::memory_order_acquire);
                     for (uint32_t fi = 1; fi < plan->flag_cnt; ++fi) {
                         mask &= bsets[fi]->words[w].load(std::memory_order_acquire);
@@ -878,9 +886,17 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
                                 static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
             }
         } else {
+            uint32_t bgen = eu4_accel::GetProvFlagIndexGen();
             for (uint32_t w = 0; w < nwords; ++w) {
                 uint32_t bit_cursor = 0;
                 for (;;) {
+                    const uint32_t cur_bgen = eu4_accel::GetProvFlagIndexGen();
+                    if (cur_bgen != bgen) {
+                        bgen = cur_bgen;
+                        for (uint32_t fi = 0; fi < plan->body_or_flag_cnt; ++fi) {
+                            bsets[fi] = eu4_accel::GetOrBuildProvFlagBitset(plan->body_or_flag_ids[fi], all_provs, prov_cnt);
+                        }
+                    }
                     uint64_t mask = 0ULL;
                     for (uint32_t fi = 0; fi < plan->body_or_flag_cnt; ++fi) {
                         mask |= bsets[fi]->words[w].load(std::memory_order_acquire);
@@ -969,7 +985,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
 
 void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t arg3, uint64_t a4) {
     ++g_prov_group_calls;
-    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || !eff_void || !parent_scope ||
+    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || eu4_accel::IsAnyFlatBypass() || !eff_void || !parent_scope ||
         eu4_accel::GetLocalVarDepthFast() > 0) {
         g_orig_prov_group(eff_void, parent_scope, arg3, a4);
         return;
@@ -1048,7 +1064,7 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
     bool oreg_disjoint = false;
     bool batch_active = eu4_accel::EnterBatchScope();
 
-    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross) {
+    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross && !plan->rest_needs_batch_flush) {
         std::vector<int32_t> reg_pids;
         reg_pids.reserve(static_cast<size_t>(pid_cnt > 0 ? pid_cnt : 16));
         for (int32_t i = 0; i < pid_cnt; ++i) {
@@ -1149,7 +1165,7 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
 
 void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint64_t arg3, uint64_t a4) {
     ++g_every_owned_calls;
-    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || !eff_void || !parent_scope ||
+    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || eu4_accel::IsAnyFlatBypass() || !eff_void || !parent_scope ||
         eu4_accel::GetLocalVarDepthFast() > 0) {
         g_orig_every_owned(eff_void, parent_scope, arg3, a4);
         return;
@@ -1314,7 +1330,7 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
 
 void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t arg3, uint64_t a4) {
     ++g_prov_group2_calls;
-    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || !eff_void || !parent_scope ||
+    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || eu4_accel::IsAnyFlatBypass() || !eff_void || !parent_scope ||
         eu4_accel::GetLocalVarDepthFast() > 0) {
         g_orig_prov_group2(eff_void, parent_scope, arg3, a4);
         return;
@@ -1409,7 +1425,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
     bool oreg_disjoint = false;
     bool batch_active = eu4_accel::EnterBatchScope();
 
-    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross) {
+    if (plan && plan->oreg.has_region && plan->oreg.tier <= 1 && !any_cross && !plan->rest_needs_batch_flush) {
         std::vector<int32_t> reg_pids;
         reg_pids.reserve(static_cast<size_t>(cnt > 0 ? cnt : 16));
         for (ptrdiff_t i = 0; i < cnt; ++i) {
@@ -1511,7 +1527,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
 
 void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg3, uint64_t a4) {
     g_region_eff_calls.fetch_add(1u, std::memory_order_relaxed);
-    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || !eff_void || !parent_scope ||
+    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || eu4_accel::IsAnyFlatBypass() || !eff_void || !parent_scope ||
         eu4_accel::GetLocalVarDepthFast() > 0) {
         g_orig_region_eff(eff_void, parent_scope, arg3, a4);
         return;
@@ -1781,7 +1797,7 @@ void __fastcall DetourRegionEff(void* eff_void, void* parent_scope, uint64_t arg
 void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_t arg3, uint64_t a4) {
     const bool in_worker = eu4_accel::IsInParallelWorker();
     if (!in_worker) ++g_prov_list_6783e0_calls;
-    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || !eff_void || !parent_scope ||
+    if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || eu4_accel::IsAnyFlatBypass() || !eff_void || !parent_scope ||
         eu4_accel::GetLocalVarDepthFast() > 0) {
         g_orig_prov_list_6783e0(eff_void, parent_scope, arg3, a4);
         return;
@@ -1908,31 +1924,6 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
             RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
                             static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
         }
-    } else if (!any_cross && par_tier == 0 && plan && !plan->rest_needs_batch_flush) {
-        int32_t matched_stack[128];
-        uint32_t mcnt = 0;
-        std::vector<int32_t> heap_pl_match;
-        bool use_vec = (cnt > 128);
-        if (use_vec) heap_pl_match.reserve(static_cast<size_t>(cnt));
-
-        for (ptrdiff_t i = 0; i < cnt; ++i) {
-            int32_t pid = beg[i];
-            if (TestProvinceFiltersOnly(plan, child_scope, pid, resolved_rhs, true, l_scan, l_skip_v, l_skip_f)) {
-                if (!use_vec) matched_stack[mcnt++] = pid;
-                else heap_pl_match.push_back(pid);
-            }
-        }
-        const int32_t* run_ptr = use_vec ? heap_pl_match.data() : matched_stack;
-        uint32_t run_cnt = use_vec ? static_cast<uint32_t>(heap_pl_match.size()) : mcnt;
-        for (uint32_t i = 0; i < run_cnt; ++i) {
-            if (in_worker) eu4_accel::NoteParInnerProvStep();
-            *reinterpret_cast<int32_t*>(child_scope + 0x28) = run_ptr[i];
-            *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
-            *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
-            *reinterpret_cast<uint16_t*>(child_scope + 0x32) = 0;
-            ++l_exec;
-            eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
-        }
     } else {
         int32_t snap_stack[128];
         std::vector<int32_t> snap_vec;
@@ -1945,6 +1936,7 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
         }
         for (ptrdiff_t i = 0; i < cnt; ++i) {
             int32_t pid = snap_ptr[i];
+            if (pid <= 0) continue;
             if (in_worker) eu4_accel::NoteParInnerProvStep();
             TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
                                resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
@@ -2006,7 +1998,7 @@ EveryProvPlan* GetOrBuildTrigPlan(void* trig_void) {
 
 bool EvalAnyProvFlagIndexedImpl(void* trig_void, void* parent_scope, bool& out_res) {
     if (!g_cfg.enabled || !g_cfg.loop_prefilter || !g_eu4_base || !g_plan_cache ||
-        eu4_accel::IsVerifyMode() || !trig_void || !parent_scope ||
+        eu4_accel::IsVerifyMode() || eu4_accel::IsAnyFlatBypass() || !trig_void || !parent_scope ||
         eu4_accel::GetLocalVarDepthFast() > 0) {
         return false;
     }
