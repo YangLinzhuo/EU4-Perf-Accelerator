@@ -3308,11 +3308,81 @@ static bool ClassifyStaticCrossScopeVarEff(void* eff, int32_t& out_spid, bool& o
 static bool WalkParallelTrigSafe(void* trig, int region_depth, int depth, OuterRegionInfo& info, ParWalkState& st);
 static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegionInfo& info, ParWalkState& st);
 
-static bool IsWorkerSafeCompiledBlock(CompiledBlock* blk, uintptr_t* out_blocker_vtbl = nullptr,
+static void RecordOuterLimitTriggerReads(const void* trig_void, ParWalkState& st, int d) {
+    if (!trig_void || d > 8) {
+        st.ctry_var_reads.any  = true;
+        st.ctry_flag_reads.any = true;
+        st.seen_ctry_mod_read  = true;
+        return;
+    }
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(trig_void);
+    if (vt == g_vtbl_or || vt == g_vtbl_not || vt == g_vtbl_and_bool_wrap ||
+        (g_fn_and_eval != 0u && *reinterpret_cast<const uintptr_t*>(vt + 0x30u) == g_fn_and_eval)) {
+        const auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
+        auto* arr = *reinterpret_cast<void* const* const*>(tr + 0x08u);
+        const int32_t cnt = *reinterpret_cast<const int32_t*>(tr + 0x14u);
+        if (!arr || cnt < 0 || cnt > 64) {
+            st.ctry_var_reads.any  = true;
+            st.ctry_flag_reads.any = true;
+            st.seen_ctry_mod_read  = true;
+            return;
+        }
+        for (int32_t k = 0; k < cnt; ++k) RecordOuterLimitTriggerReads(arr[k], st, d + 1);
+        return;
+    }
+    OuterRegionInfo lim_dummy{};
+    if (WalkParallelTrigSafe(const_cast<void*>(trig_void), 0, d, lim_dummy, st)) return;
+    if (IsBatchSafeTriggerVtbl(vt)) {
+        if (vt == g_vtbl_chk || vt == g_vtbl_iseq) {
+            const auto* tb = reinterpret_cast<const uint8_t*>(trig_void);
+            const uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tb + 0x68u));
+            if (lhs_id != 0u) st.ctry_var_reads.Insert(lhs_id);
+            else st.ctry_var_reads.any = true;
+            if (*reinterpret_cast<const uint64_t*>(tb + 0x98u) != 0ULL) {
+                const uint16_t rhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tb + 0x88u));
+                if (rhs_id != 0u) st.ctry_var_reads.Insert(rhs_id);
+                else st.ctry_var_reads.any = true;
+            }
+        } else if (vt == g_vtbl_ctry_flag) {
+            const auto* tb = reinterpret_cast<const uint8_t*>(trig_void);
+            if (*reinterpret_cast<const uint64_t*>(tb + 0x80u) == 0ULL) {
+                st.ctry_flag_reads.InsertFlagId(*reinterpret_cast<const uint16_t*>(tb + 0x68u));
+            } else {
+                st.ctry_flag_reads.any = true;
+            }
+        } else if (vt == g_vtbl_has_ctry_mod) {
+            st.seen_ctry_mod_read = true;
+        }
+        return;
+    }
+    st.ctry_var_reads.any  = true;
+    st.ctry_flag_reads.any = true;
+    st.seen_ctry_mod_read  = true;
+}
+
+static void RecordOuterLimitReadsForEffect(const void* eff_void, ParWalkState& st) {
+    if (!eff_void) return;
+    const auto* ce = reinterpret_cast<const uint8_t*>(eff_void);
+    auto* larr = *reinterpret_cast<void* const* const*>(ce + 0x40u);
+    const int32_t lcnt = *reinterpret_cast<const int32_t*>(ce + 0x4Cu);
+    if (lcnt <= 0) return;
+    if (!larr || lcnt > 64) {
+        st.ctry_var_reads.any  = true;
+        st.ctry_flag_reads.any = true;
+        st.seen_ctry_mod_read  = true;
+        return;
+    }
+    for (int32_t i = 0; i < lcnt; ++i) {
+        RecordOuterLimitTriggerReads(larr[i], st, 0);
+    }
+}
+
+static bool IsWorkerSafeCompiledBlock(void* eff_void, CompiledBlock* blk, uintptr_t* out_blocker_vtbl = nullptr,
                                       uint8_t* out_tier = nullptr, OuterRegionInfo* out_req = nullptr) {
     if (!blk) return false;
     ParWalkState blk_pst{};
     blk_pst.allow_ctry_mut = true;
+    RecordOuterLimitReadsForEffect(eff_void, blk_pst);
     OuterRegionInfo req_info{};
     req_info.tier = 0u;
     bool seen_loop_back = false;
@@ -3500,7 +3570,7 @@ static bool IsWorkerSafeCompiledBlock(CompiledBlock* blk, uintptr_t* out_blocker
     return (tier == 0u);
 }
 
-bool TryExecuteParallelPureProvLoop(CompiledBlock* blk, const int32_t* pids, uint32_t cnt,
+bool TryExecuteParallelPureProvLoop(void* eff_void, CompiledBlock* blk, const int32_t* pids, uint32_t cnt,
                                     const uint8_t* template_child_scope, uint64_t arg3) {
     if (t_in_parallel_worker || !blk || !pids ||
         (cnt < 128u && !(cnt >= 32u && blk->count >= 40u) && !(cnt >= 12u && blk->count >= 250u)) ||
@@ -3509,9 +3579,8 @@ bool TryExecuteParallelPureProvLoop(CompiledBlock* blk, const int32_t* pids, uin
         AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return false;
     }
-    // + N8.5: Validate block worker-safety + collect FROM/ROOT/PREV/event_target/static-prov reads.
     OuterRegionInfo req{};
-    if (!IsWorkerSafeCompiledBlock(blk, nullptr, nullptr, &req)) return false;
+    if (!IsWorkerSafeCompiledBlock(eff_void, blk, nullptr, nullptr, &req)) return false;
 
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (!gs) return false;
@@ -3683,7 +3752,7 @@ uint8_t ClassifyLoopBlockPurity(void* eff_void, CompiledBlock* blk, uintptr_t& o
     out_pure_ops = blk->pure_var_ops;
     uintptr_t first_blk = 0;
     uint8_t tier = 0;
-    if (IsWorkerSafeCompiledBlock(blk, &first_blk, &tier)) {
+    if (IsWorkerSafeCompiledBlock(eff_void, blk, &first_blk, &tier)) {
         out_blocker_vtbl = 0;
         return 0;
     }
@@ -4385,62 +4454,7 @@ void AnalyzeOuterRegionLoop(void* eff_void, OuterRegionInfo& out) {
     if (!beg || end <= beg || (end - beg) > 4096) { out.tier = 2; return; }
     ParWalkState st{};
     st.allow_ctry_mut = true;
-
-    // Walk outer CLimitEffect limit triggers so deferred country writes can NEVER invalidate
-    // outer-limit predicates that would have changed on later serial iterations!
-    // Avoid triple-poisoning 0xC1/0xC2/0xC3 when an outer-limit trigger is a known
-    // batch-safe province/global/non-mutated trigger tree that does not read country vars/flags/mods!
-    auto record_outer_limit_reads = [&](auto&& self_fn, const void* trig_void, int d) -> void {
-        if (!trig_void || d > 8) {
-            st.ctry_var_reads.any  = true;
-            st.ctry_flag_reads.any = true;
-            st.seen_ctry_mod_read  = true;
-            return;
-        }
-        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(trig_void);
-        if (vt == g_vtbl_or || vt == g_vtbl_not || vt == g_vtbl_and_bool_wrap ||
-            (g_fn_and_eval != 0u && *reinterpret_cast<const uintptr_t*>(vt + 0x30u) == g_fn_and_eval)) {
-            const auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
-            auto* arr = *reinterpret_cast<void* const* const*>(tr + 0x08u);
-            const int32_t cnt = *reinterpret_cast<const int32_t*>(tr + 0x14u);
-            if (!arr || cnt < 0 || cnt > 64) {
-                st.ctry_var_reads.any  = true;
-                st.ctry_flag_reads.any = true;
-                st.seen_ctry_mod_read  = true;
-                return;
-            }
-            for (int32_t k = 0; k < cnt; ++k) self_fn(self_fn, arr[k], d + 1);
-            return;
-        }
-        OuterRegionInfo lim_dummy{};
-        if (WalkParallelTrigSafe(const_cast<void*>(trig_void), 0, d, lim_dummy, st)) return;
-        if (IsBatchSafeTriggerVtbl(vt)) {
-            if (vt == g_vtbl_chk || vt == g_vtbl_iseq) {
-                st.ctry_var_reads.any = true;
-            } else if (vt == g_vtbl_ctry_flag) {
-                const auto* tb = reinterpret_cast<const uint8_t*>(trig_void);
-                if (*reinterpret_cast<const uint64_t*>(tb + 0x80u) == 0ULL) {
-                    st.ctry_flag_reads.InsertFlagId(*reinterpret_cast<const uint16_t*>(tb + 0x68u));
-                } else {
-                    st.ctry_flag_reads.any = true;
-                }
-            } else if (vt == g_vtbl_has_ctry_mod) {
-                st.seen_ctry_mod_read = true;
-            }
-            return;
-        }
-        // Unknown outer-limit trigger could read any country state: conservatively mark all 3 read domains.
-        st.ctry_var_reads.any  = true;
-        st.ctry_flag_reads.any = true;
-        st.seen_ctry_mod_read  = true;
-    };
-    auto* larr = *reinterpret_cast<void* const* const*>(ce + 0x40);
-    int32_t lcnt = *reinterpret_cast<const int32_t*>(ce + 0x4C);
-    if (larr && lcnt > 0 && lcnt <= 64) {
-        for (int32_t i = 0; i < lcnt; ++i) {
-            record_outer_limit_reads(record_outer_limit_reads, larr[i], 0);
-        }
-    }
+    RecordOuterLimitReadsForEffect(eff_void, st);
 
     for (auto* p = beg; p < end; ++p) {
         WalkParallelEffAst(*p, 0, 0, out, st);

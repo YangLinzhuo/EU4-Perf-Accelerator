@@ -130,7 +130,7 @@ __forceinline bool IsCrossSafeForPureProvList(const EveryProvPlan* plan, const i
     for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
         if (!plan->filters[f].is_cross_scope || !cross_valid[f]) continue;
         const int32_t spid = cross_src_pid[f];
-        if (spid <= 0) continue; // Country scope: par_tier==0 never mutates country state!
+        if (spid <= 0) continue;
         for (size_t i = 0; i < cnt; ++i) {
             if (pids[i] == spid) return false;
         }
@@ -144,7 +144,7 @@ __forceinline bool IsCrossSafeForEveryProv(const EveryProvPlan* plan, const int3
     for (uint32_t f = 0; f < plan->filter_cnt; ++f) {
         if (!plan->filters[f].is_cross_scope || !cross_valid[f]) continue;
         const int32_t spid = cross_src_pid[f];
-        if (spid <= 0) continue; // Country scope: par_tier==0 never mutates country state!
+        if (spid <= 0) continue;
         bool excluded = false;
         for (uint32_t fi = 0; fi < plan->flag_cnt; ++fi) {
             if (!eu4_accel::HasProvinceFlagFast(spid, plan->flag_ids[fi])) {
@@ -175,7 +175,7 @@ void RunPureProvList(void* eff_void, eu4_accel::CompiledBlock* prep_blk, uint8_t
                      const int32_t* pids, uint32_t n, uint8_t* child_scope, uint64_t arg3) {
     if (n == 0) return;
     if (ShouldTryPureProvPar(par_tier, prep_blk, n) &&
-        eu4_accel::TryExecuteParallelPureProvLoop(prep_blk, pids, n, child_scope, arg3)) {
+        eu4_accel::TryExecuteParallelPureProvLoop(eff_void, prep_blk, pids, n, child_scope, arg3)) {
         return;
     }
     for (uint32_t i = 0; i < n; ++i) {
@@ -1908,7 +1908,7 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
             RunPureProvList(eff_void, prep_blk, par_tier, tl_filt_pids.data(),
                             static_cast<uint32_t>(tl_filt_pids.size()), child_scope, arg3);
         }
-    } else if (!any_cross) {
+    } else if (!any_cross && par_tier == 0 && plan && !plan->rest_needs_batch_flush) {
         int32_t matched_stack[128];
         uint32_t mcnt = 0;
         std::vector<int32_t> heap_pl_match;
@@ -1934,8 +1934,17 @@ void __fastcall DetourProvList6783E0(void* eff_void, void* parent_scope, uint64_
             eu4_accel::ExecutePreparedBlock(prep_blk, eff_void, child_scope, arg3);
         }
     } else {
-        std::vector<int32_t> snap(beg, end);
-        for (int32_t pid : snap) {
+        int32_t snap_stack[128];
+        std::vector<int32_t> snap_vec;
+        const int32_t* snap_ptr = snap_stack;
+        if (cnt <= 128) {
+            memcpy(snap_stack, beg, static_cast<size_t>(cnt) * sizeof(int32_t));
+        } else {
+            snap_vec.assign(beg, end);
+            snap_ptr = snap_vec.data();
+        }
+        for (ptrdiff_t i = 0; i < cnt; ++i) {
+            int32_t pid = snap_ptr[i];
             if (in_worker) eu4_accel::NoteParInnerProvStep();
             TestAndRunProvince(eff_void, prep_blk, plan, child_scope, pid, arg3,
                                resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,

@@ -94,7 +94,7 @@ uint8_t ClassifyLoopBlockPurity(void* eff_void, CompiledBlock* blk, uintptr_t& o
 void RecordLoopParallelCensus(uint8_t tier, uint64_t iters, uint64_t ops, int64_t qpc, uintptr_t blocker_vtbl);
 void AnalyzeOuterRegionLoop(void* eff_void, OuterRegionInfo& out);
 void RecordOuterRegionAudit(const OuterRegionInfo& info, uint64_t outer_iters, bool disjoint, int64_t qpc);
-bool TryExecuteParallelPureProvLoop(CompiledBlock* blk, const int32_t* pids, uint32_t cnt,
+bool TryExecuteParallelPureProvLoop(void* eff_void, CompiledBlock* blk, const int32_t* pids, uint32_t cnt,
                                     const uint8_t* template_child_scope, uint64_t arg3);
 bool TryExecuteParallelDisjointRegions(void* eff_void, CompiledBlock* prep_blk, const int32_t* outer_pids, uint32_t cnt,
                                        const uint8_t* template_child_scope, uint64_t arg3,
