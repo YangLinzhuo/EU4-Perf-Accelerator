@@ -1919,7 +1919,6 @@ struct TrigModBitsetIndex {
     std::unordered_map<uintptr_t, std::vector<uint64_t>> cmod_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> mis_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> age_masks;
-    Tier0FlagAtomMap tier0_flag_map{};
 };
 
 TrigModBitsetIndex   g_tm_idx;
@@ -4883,7 +4882,7 @@ static void ExtractProvMtthConjunction(void* node, bool force_and, int depth, vo
         }
         return;
     }
-    // Strictly cnt == 1 for NOT (NOT = { A B } is !(A && B), never !A && !B!)
+    // Strictly cnt == 1 for NOT (multi-child NOT = { A B } is NOR !(A || B))
     if (vt == g_vtbl_not) {
         auto* arr = *reinterpret_cast<void* const* const*>(tb + 0x08);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(tb + 0x14);
