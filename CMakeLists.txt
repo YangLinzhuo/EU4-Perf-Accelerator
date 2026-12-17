@@ -8,6 +8,7 @@ if(POLICY CMP0091)
 endif()
 
 set(OUT_DIR "${CMAKE_SOURCE_DIR}/src/build")
+set(PDX_PGO_MODE "OFF" CACHE STRING "Optional MSVC PGO mode: OFF|GEN|USE")
 
 # Shared baseline x86-64 C++20 compiler flags (NEVER add /arch:AVX2 or /fp:fast here!)
 add_library(perf_baseline_opts INTERFACE)
@@ -63,6 +64,16 @@ target_link_libraries(eu4_perf_accel PRIVATE
     advapi32 psapi user32
 )
 target_link_options(eu4_perf_accel PRIVATE /NOIMPLIB /NOEXP)
+if(MSVC)
+    string(TOUPPER "${PDX_PGO_MODE}" _pdx_pgo_mode)
+    if(_pdx_pgo_mode STREQUAL "GEN")
+        target_compile_options(eu4_perf_accel PRIVATE /GL)
+        target_link_options(eu4_perf_accel PRIVATE "/LTCG:PGI" "/PGD:${CMAKE_CURRENT_BINARY_DIR}/eu4_perf_accel.pgd")
+    elseif(_pdx_pgo_mode STREQUAL "USE")
+        target_compile_options(eu4_perf_accel PRIVATE /GL)
+        target_link_options(eu4_perf_accel PRIVATE "/LTCG:PGO" "/PGD:${CMAKE_CURRENT_BINARY_DIR}/eu4_perf_accel.pgd")
+    endif()
+endif()
 set_target_properties(eu4_perf_accel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
 )

@@ -34,9 +34,14 @@ set "CMAKE_GEN=NMake Makefiles"
 where ninja >nul 2>&1
 if not errorlevel 1 set "CMAKE_GEN=Ninja"
 
-echo [1/2] Configuring EU4 Thin-Layer + 4-SDK CMake build ^(Generator: %CMAKE_GEN%^) ...
+set "PGO_MODE=OFF"
+if /I "%~1"=="pgo-gen" set "PGO_MODE=GEN"
+if /I "%~1"=="pgo-opt" set "PGO_MODE=USE"
+
+echo [1/2] Configuring EU4 Thin-Layer + 4-SDK CMake build ^(Generator: %CMAKE_GEN%, PGO: %PGO_MODE%^) ...
 cmake -S ".." -B "build\cmake" -G "%CMAKE_GEN%" ^
-    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_BUILD_TYPE=Release ^
+    -DPDX_PGO_MODE=%PGO_MODE%
 if errorlevel 1 (popd & exit /b 1)
 
 echo [2/2] Building eu4_perf_accel.dll + version.dll + test_offline.exe + test_engines_standalone.exe ...

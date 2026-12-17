@@ -24,6 +24,8 @@
 #include "parser_accel.h"
 #include "rk_accel.h"
 #include "slab_alloc.h"
+#include "large_page_alloc.h"
+#include "mimalloc.h"
 #include "deep_xray.h"
 #include <cstdio>
 #include <cstdlib>
@@ -698,6 +700,9 @@ void InitPlugin(HMODULE hMod) {
             const bool dis_slab = IsSubForceDisabled("slab", "slab_alloc");
             const bool dis_xray = IsSubForceDisabled("deep_xray");
             if (!dis_slab && acfg.fast_slab_alloc) {
+                if (engine_core::TryEnableLockMemoryPrivilege()) {
+                    mi_option_set(mi_option_allow_large_os_pages, 1);
+                }
                 eng::slab::SlabBinding sb{};
                 sb.host_base            = eu4_base;
                 sb.host_name            = "eu4.exe";

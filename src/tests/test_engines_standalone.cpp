@@ -62,6 +62,9 @@
 #include "graph_coloring.h"
 #include "boolean_lattice.h"
 #include "vertical_bitset_index.h"
+#include "large_page_alloc.h"
+#include "ioring_reader.h"
+#include "bool_dag_fold.h"
 
 #include <atomic>
 #include <cstdio>
@@ -2521,6 +2524,321 @@ void TestCombinatorialAlgoCore() {
     std::printf("[PASS] algo_core combinatorial primitives (BlockCutTree + GraphColoring D1/D2 + BooleanLattice Zeta/Mobius/Conv + SpernerAntichainPruner/PrefixFactoredRuleTrie) verified\n");
 }
 
+void TestLargePageIoRingAndBoolFold() {
+    {
+        engine_core::LargePageBuffer buf;
+        CHECK(!buf && buf.data() == nullptr && buf.size() == 0u && buf.alloc_size() == 0u && !buf.used_large_pages(),
+              "LargePageBuffer default state empty");
+        CHECK(!buf.Alloc(0u), "LargePageBuffer rejects zero-byte alloc");
+
+        constexpr size_t kBytes = 512u * 1024u + 137u;
+        CHECK(buf.Alloc(kBytes), "LargePageBuffer::Alloc succeeded");
+        CHECK(static_cast<bool>(buf) && buf.data() != nullptr && buf.size() == kBytes && buf.alloc_size() >= kBytes,
+              "LargePageBuffer alloc invariants");
+        if (buf.used_large_pages()) {
+            CHECK(buf.alloc_size() >= 2u * 1024u * 1024u, "LargePageBuffer large-page alloc_size >= 2MB");
+        } else {
+            CHECK((buf.alloc_size() & 4095u) == 0u, "LargePageBuffer fallback alloc_size 4KB-aligned");
+        }
+
+        auto* bytes = static_cast<uint8_t*>(buf.data());
+        for (size_t i = 0u; i < kBytes; ++i) {
+            bytes[i] = static_cast<uint8_t>((i * 73u + (i >> 7) + 19u) & 0xFFu);
+        }
+        bool integrity_ok = true;
+        for (size_t i = 0u; i < kBytes; ++i) {
+            if (bytes[i] != static_cast<uint8_t>((i * 73u + (i >> 7) + 19u) & 0xFFu)) {
+                integrity_ok = false;
+                break;
+            }
+        }
+        CHECK(integrity_ok, "LargePageBuffer write/read integrity");
+
+        void* const  orig_ptr   = buf.data();
+        const size_t orig_alloc = buf.alloc_size();
+        const bool   orig_lp    = buf.used_large_pages();
+
+        engine_core::LargePageBuffer moved(std::move(buf));
+        CHECK(!buf && buf.data() == nullptr && buf.size() == 0u && buf.alloc_size() == 0u && !buf.used_large_pages(),
+              "LargePageBuffer move-ctor empties source");
+        CHECK(moved.data() == orig_ptr && moved.size() == kBytes && moved.alloc_size() == orig_alloc &&
+                  moved.used_large_pages() == orig_lp,
+              "LargePageBuffer move-ctor preserves state");
+
+        engine_core::LargePageBuffer assigned;
+        CHECK(assigned.Alloc(8192u), "LargePageBuffer target pre-alloc");
+        assigned = std::move(moved);
+        CHECK(!moved && moved.data() == nullptr && moved.size() == 0u, "LargePageBuffer move-assign empties source");
+        CHECK(assigned.data() == orig_ptr && assigned.size() == kBytes && assigned.alloc_size() == orig_alloc,
+              "LargePageBuffer move-assign transfers ownership");
+
+        const auto* moved_bytes = static_cast<const uint8_t*>(assigned.data());
+        bool moved_ok = true;
+        for (size_t i = 0u; i < kBytes; ++i) {
+            if (moved_bytes[i] != static_cast<uint8_t>((i * 73u + (i >> 7) + 19u) & 0xFFu)) {
+                moved_ok = false;
+                break;
+            }
+        }
+        CHECK(moved_ok, "LargePageBuffer data intact after moves");
+
+        assigned.Release();
+        CHECK(!assigned && assigned.data() == nullptr && assigned.size() == 0u && assigned.alloc_size() == 0u &&
+                  !assigned.used_large_pages(),
+              "LargePageBuffer::Release clears state");
+        assigned.Release();
+    }
+
+    {
+        wchar_t tmp_dir[MAX_PATH] = {};
+        const DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_dir);
+        CHECK(tmp_len > 0u && tmp_len < MAX_PATH, "IoRing test GetTempPathW succeeded");
+
+        constexpr size_t kFiles = 4u;
+        const size_t     kSizes[kFiles]   = { 4096u, 17321u, 65536u, 131583u };
+        const uint64_t   kOffsets[kFiles] = { 0u, 123u, 4096u, 777u };
+        const uint32_t   kReadLen[kFiles] = { 4096u, 10000u, 32768u, 65536u };
+
+        wchar_t paths[kFiles][MAX_PATH]{};
+        HANDLE  handles[kFiles] = {
+            INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE
+        };
+        std::vector<uint8_t> ref_bufs[kFiles];
+        const DWORD pid = GetCurrentProcessId();
+
+        for (size_t i = 0u; i < kFiles; ++i) {
+            _snwprintf_s(paths[i], MAX_PATH, _TRUNCATE, L"%stest_eu4_ioring_%lu_%zu.bin", tmp_dir, pid, i);
+            std::vector<uint8_t> payload(kSizes[i]);
+            for (size_t b = 0u; b < kSizes[i]; ++b) {
+                payload[b] = static_cast<uint8_t>(((b * 131u) ^ (i * 53u) ^ (b >> 5)) & 0xFFu);
+            }
+
+            HANDLE wf = CreateFileW(paths[i], GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(wf != INVALID_HANDLE_VALUE, "IoRing test temp file created");
+            if (wf != INVALID_HANDLE_VALUE) {
+                DWORD written = 0u;
+                BOOL  wok     = WriteFile(wf, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
+                CHECK(wok && written == payload.size(), "IoRing test temp file written");
+                CloseHandle(wf);
+            }
+
+            handles[i] = CreateFileW(paths[i], GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(handles[i] != INVALID_HANDLE_VALUE, "IoRing test temp file opened for read");
+
+            ref_bufs[i].assign(kReadLen[i], 0u);
+            if (handles[i] != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER li{};
+                li.QuadPart = static_cast<LONGLONG>(kOffsets[i]);
+                CHECK(SetFilePointerEx(handles[i], li, nullptr, FILE_BEGIN) != 0, "ReadFile reference seek");
+                DWORD got = 0u;
+                CHECK(ReadFile(handles[i], ref_bufs[i].data(), kReadLen[i], &got, nullptr) && got == kReadLen[i],
+                      "ReadFile reference read exact");
+            }
+        }
+
+        auto run_batch_check = [&](bool allow_ioring, const char* label) {
+            engine_core::IoRingBatchReader reader;
+            CHECK(reader.Init(64u, allow_ioring), label);
+            if (!allow_ioring) {
+                CHECK(!reader.IsUsingIoRing(), "IoRingBatchReader forced fallback disables IoRing");
+            }
+            CHECK(reader.ReadBatch(nullptr, 0u), "IoRingBatchReader empty batch succeeds");
+
+            std::vector<uint8_t>                       out_bufs[kFiles];
+            engine_core::IoRingBatchReader::ReadRequest reqs[kFiles]{};
+            for (size_t i = 0u; i < kFiles; ++i) {
+                out_bufs[i].assign(kReadLen[i], 0xCCu);
+                reqs[i].file_handle = handles[i];
+                reqs[i].offset      = kOffsets[i];
+                reqs[i].dst         = out_bufs[i].data();
+                reqs[i].num_bytes   = kReadLen[i];
+            }
+
+            CHECK(reader.ReadBatch(reqs, kFiles), "IoRingBatchReader::ReadBatch succeeded");
+            for (size_t i = 0u; i < kFiles; ++i) {
+                CHECK(reqs[i].ok && reqs[i].bytes_read == kReadLen[i], "IoRingBatchReader item bytes_read exact");
+                CHECK(out_bufs[i] == ref_bufs[i], "IoRingBatchReader item matches ReadFile bit-exact");
+            }
+            reader.Shutdown();
+        };
+
+        run_batch_check(true, "IoRingBatchReader::Init(default)");
+        run_batch_check(false, "IoRingBatchReader::Init(forced fallback)");
+
+        for (size_t i = 0u; i < kFiles; ++i) {
+            if (handles[i] != INVALID_HANDLE_VALUE) {
+                CloseHandle(handles[i]);
+                handles[i] = INVALID_HANDLE_VALUE;
+            }
+            DeleteFileW(paths[i]);
+        }
+    }
+
+    {
+        using namespace ckit::jit;
+
+        {
+            BoolExprTree t;
+            const uint16_t a   = t.AddLeaf(0u, 101u);
+            const uint16_t b   = t.AddLeaf(1u, 102u);
+            const uint16_t c   = t.AddLeaf(2u, 103u);
+            const uint16_t d   = t.AddLeaf(3u, 104u);
+            const uint16_t cd  = t.AddAnd({ c, d });
+            const uint16_t bcd = t.AddAnd({ b, cd });
+            const uint16_t root = t.AddAnd({ a, bcd });
+
+            const FoldedBoolPlan plan = FlattenAndFoldBoolExpr(t, root);
+            CHECK(!plan.overflowed && plan.kind == FoldResultKind::kEvalList && plan.eval_op == BoolOp::kAnd &&
+                      plan.count == 4u,
+                  "FlattenAndFoldBoolExpr associative AND flattening");
+            CHECK(plan.items[0].leaf_id == 0u && plan.items[1].leaf_id == 1u &&
+                      plan.items[2].leaf_id == 2u && plan.items[3].leaf_id == 3u,
+                  "FlattenAndFoldBoolExpr AND flattened order");
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                auto eval = [m](uint32_t id) noexcept { return ((m >> id) & 1u) != 0u; };
+                CHECK(EvaluateFoldedBoolPlan(plan, t, eval) == EvaluateBoolExprTree(t, root, eval),
+                      "FlattenAndFoldBoolExpr AND parity");
+            }
+        }
+
+        {
+            BoolExprTree t;
+            const uint16_t a    = t.AddLeaf(0u, 201u);
+            const uint16_t b    = t.AddLeaf(1u, 202u);
+            const uint16_t c    = t.AddLeaf(2u, 203u);
+            const uint16_t d    = t.AddLeaf(3u, 204u);
+            const uint16_t cd   = t.AddOr({ c, d });
+            const uint16_t bcd  = t.AddOr({ b, cd });
+            const uint16_t root = t.AddOr({ a, bcd });
+
+            const FoldedBoolPlan plan = FlattenAndFoldBoolExpr(t, root);
+            CHECK(!plan.overflowed && plan.kind == FoldResultKind::kEvalList && plan.eval_op == BoolOp::kOr &&
+                      plan.count == 4u,
+                  "FlattenAndFoldBoolExpr associative OR flattening");
+            CHECK(plan.items[0].leaf_id == 0u && plan.items[1].leaf_id == 1u &&
+                      plan.items[2].leaf_id == 2u && plan.items[3].leaf_id == 3u,
+                  "FlattenAndFoldBoolExpr OR flattened order");
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                auto eval = [m](uint32_t id) noexcept { return ((m >> id) & 1u) != 0u; };
+                CHECK(EvaluateFoldedBoolPlan(plan, t, eval) == EvaluateBoolExprTree(t, root, eval),
+                      "FlattenAndFoldBoolExpr OR parity");
+            }
+        }
+
+        {
+            BoolExprTree t;
+            const uint16_t x     = t.AddLeaf(0u, 301u);
+            const uint16_t n1    = t.AddNot(x);
+            const uint16_t n2    = t.AddNot(n1);
+            const uint16_t n3    = t.AddNot(n2);
+
+            const FoldedBoolPlan p2 = FlattenAndFoldBoolExpr(t, n2);
+            CHECK(!p2.overflowed && p2.kind == FoldResultKind::kEvalList && p2.count == 1u &&
+                      p2.items[0].leaf_id == 0u && !p2.items[0].invert,
+                  "FlattenAndFoldBoolExpr NOT(NOT(x)) cancels");
+
+            const FoldedBoolPlan p3 = FlattenAndFoldBoolExpr(t, n3);
+            CHECK(!p3.overflowed && p3.kind == FoldResultKind::kEvalList && p3.count == 1u &&
+                      p3.items[0].leaf_id == 0u && p3.items[0].invert,
+                  "FlattenAndFoldBoolExpr triple NOT keeps single inversion");
+
+            for (uint32_t m = 0u; m < 2u; ++m) {
+                auto eval = [m](uint32_t id) noexcept { return ((m >> id) & 1u) != 0u; };
+                CHECK(EvaluateFoldedBoolPlan(p2, t, eval) == EvaluateBoolExprTree(t, n2, eval),
+                      "NOT(NOT(x)) eval parity");
+                CHECK(EvaluateFoldedBoolPlan(p3, t, eval) == EvaluateBoolExprTree(t, n3, eval),
+                      "NOT(NOT(NOT(x))) eval parity");
+            }
+        }
+
+        {
+            BoolExprTree t;
+            const uint16_t a1   = t.AddLeaf(0u, 401u, 1u, true);
+            const uint16_t b1   = t.AddLeaf(1u, 402u, 1u, true);
+            const uint16_t a2   = t.AddLeaf(0u, 401u, 1u, true);
+            const uint16_t bar  = t.AddLeaf(2u, 403u, 1u, false);
+            const uint16_t a3   = t.AddLeaf(0u, 401u, 1u, true);
+            const uint16_t a4   = t.AddLeaf(0u, 401u, 1u, true);
+            const uint16_t root = t.AddAnd({ a1, b1, a2, bar, a3, a4 });
+
+            const FoldedBoolPlan plan = FlattenAndFoldBoolExpr(t, root);
+            CHECK(!plan.overflowed && plan.kind == FoldResultKind::kEvalList && plan.eval_op == BoolOp::kAnd &&
+                      plan.has_barrier && plan.count == 4u,
+                  "FlattenAndFoldBoolExpr pure-segment dedup stops at barrier");
+            CHECK(plan.items[0].leaf_id == 0u && plan.items[1].leaf_id == 1u &&
+                      plan.items[2].leaf_id == 2u && !plan.items[2].is_pure && plan.items[3].leaf_id == 0u,
+                  "FlattenAndFoldBoolExpr pure-segment dedup preserves post-barrier copy");
+
+            BoolExprTree t_contra;
+            const uint16_t p  = t_contra.AddLeaf(0u, 501u);
+            const uint16_t np = t_contra.AddNot(t_contra.AddLeaf(0u, 501u));
+            const uint16_t r_and = t_contra.AddAnd({ p, np });
+            const FoldedBoolPlan p_contra = FlattenAndFoldBoolExpr(t_contra, r_and);
+            CHECK(p_contra.kind == FoldResultKind::kConstFalse && p_contra.count == 0u,
+                  "FlattenAndFoldBoolExpr pure AND(x, NOT(x)) folds to ConstFalse");
+        }
+
+        {
+            BoolExprTree t_and;
+            const uint16_t a    = t_and.AddLeaf(0u, 601u, 1u, true);
+            const uint16_t bar  = t_and.AddLeaf(1u, 602u, 1u, false);
+            const uint16_t b    = t_and.AddLeaf(2u, 603u, 1u, true);
+            const uint16_t cf   = t_and.AddConstFalse();
+            const uint16_t c    = t_and.AddLeaf(3u, 604u, 1u, true);
+            const uint16_t root = t_and.AddAnd({ a, bar, b, cf, c });
+
+            const FoldedBoolPlan plan = FlattenAndFoldBoolExpr(t_and, root);
+            CHECK(!plan.overflowed && plan.kind == FoldResultKind::kEvalList && plan.eval_op == BoolOp::kAnd &&
+                      plan.has_barrier && plan.force_short_circuit_tail && !plan.DefaultReturnValue() &&
+                      plan.count == 2u && plan.items[0].leaf_id == 0u && plan.items[1].leaf_id == 1u,
+                  "FlattenAndFoldBoolExpr AND absorbing ConstFalse preserves barrier prefix");
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                uint32_t ref_bar = 0u, fold_bar = 0u;
+                const bool ref_res = EvaluateBoolExprTree(t_and, root, [&](uint32_t id) noexcept {
+                    if (id == 1u) ++ref_bar;
+                    return ((m >> id) & 1u) != 0u;
+                });
+                const bool fold_res = EvaluateFoldedBoolPlan(plan, t_and, [&](uint32_t id) noexcept {
+                    if (id == 1u) ++fold_bar;
+                    return ((m >> id) & 1u) != 0u;
+                });
+                CHECK(fold_res == ref_res && fold_bar == ref_bar,
+                      "FlattenAndFoldBoolExpr AND barrier-preserving absorbing fold exact parity");
+            }
+
+            BoolExprTree t_or;
+            const uint16_t oa    = t_or.AddLeaf(0u, 701u, 1u, true);
+            const uint16_t obar  = t_or.AddLeaf(1u, 702u, 1u, false);
+            const uint16_t ob    = t_or.AddLeaf(2u, 703u, 1u, true);
+            const uint16_t ct    = t_or.AddConstTrue();
+            const uint16_t oc    = t_or.AddLeaf(3u, 704u, 1u, true);
+            const uint16_t oroot = t_or.AddOr({ oa, obar, ob, ct, oc });
+
+            const FoldedBoolPlan oplan = FlattenAndFoldBoolExpr(t_or, oroot);
+            CHECK(!oplan.overflowed && oplan.kind == FoldResultKind::kEvalList && oplan.eval_op == BoolOp::kOr &&
+                      oplan.has_barrier && oplan.force_short_circuit_tail && oplan.DefaultReturnValue() &&
+                      oplan.count == 2u && oplan.items[0].leaf_id == 0u && oplan.items[1].leaf_id == 1u,
+                  "FlattenAndFoldBoolExpr OR absorbing ConstTrue preserves barrier prefix");
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                uint32_t ref_bar = 0u, fold_bar = 0u;
+                const bool ref_res = EvaluateBoolExprTree(t_or, oroot, [&](uint32_t id) noexcept {
+                    if (id == 1u) ++ref_bar;
+                    return ((m >> id) & 1u) != 0u;
+                });
+                const bool fold_res = EvaluateFoldedBoolPlan(oplan, t_or, [&](uint32_t id) noexcept {
+                    if (id == 1u) ++fold_bar;
+                    return ((m >> id) & 1u) != 0u;
+                });
+                CHECK(fold_res == ref_res && fold_bar == ref_bar,
+                      "FlattenAndFoldBoolExpr OR barrier-preserving absorbing fold exact parity");
+            }
+        }
+    }
+
+    std::printf("[PASS] engine_core::(LargePageBuffer + IoRingBatchReader) + clausewitz_kit::FlattenAndFoldBoolExpr verified\n");
+}
+
 
 }
 
@@ -2544,6 +2862,7 @@ int main() {
     TestWaveBPrimitives();
     TestWaveCPrimitives();
     TestCombinatorialAlgoCore();
+    TestLargePageIoRingAndBoolFold();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);
