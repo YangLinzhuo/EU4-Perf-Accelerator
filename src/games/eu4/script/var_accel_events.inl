@@ -26,7 +26,190 @@ __forceinline bool CheckEventDlcMaskExact(uint16_t mask) {
     return true;
 }
 
-__forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
+struct Tier0FlagAtomMap {
+    static constexpr uint32_t kFixedAtoms  = 6u;
+    static constexpr uint32_t kMaxDynAtoms = 58u;
+    static constexpr uint32_t kHashSize    = 128u;
+    static constexpr uint32_t kHashMask    = kHashSize - 1u;
+
+    uint32_t keys[kHashSize]{};
+    uint8_t  atom_ids[kHashSize]{};
+    uint32_t count = 0u;
+
+    static constexpr uint32_t PackKey(uint8_t kind, uint16_t fid) noexcept {
+        return (static_cast<uint32_t>(kind) << 16) | static_cast<uint32_t>(fid);
+    }
+
+    static constexpr uint32_t HashKey(uint32_t key) noexcept {
+        return ((key * 2654435761u) >> 25) & kHashMask;
+    }
+
+    void Clear() noexcept {
+        std::memset(keys, 0, sizeof(keys));
+        std::memset(atom_ids, 0xFF, sizeof(atom_ids));
+        count = 0u;
+    }
+
+    uint8_t InsertKey(uint32_t key) noexcept {
+        if (count >= kMaxDynAtoms || key == 0u) return 0xFFu;
+        const uint32_t h = HashKey(key);
+        for (uint32_t p = 0u; p < kHashSize; ++p) {
+            const uint32_t slot = (h + p) & kHashMask;
+            if (keys[slot] == key) return atom_ids[slot];
+            if (keys[slot] == 0u) {
+                const uint8_t aid = static_cast<uint8_t>(kFixedAtoms + count++);
+                keys[slot] = key;
+                atom_ids[slot] = aid;
+                return aid;
+            }
+        }
+        return 0xFFu;
+    }
+
+    __forceinline uint8_t Find(uint8_t kind, uint16_t fid) const noexcept {
+        if (count == 0u || fid == 0xFFFFu || kind == 0u) return 0xFFu;
+        const uint32_t key = PackKey(kind, fid);
+        const uint32_t h = HashKey(key);
+        for (uint32_t p = 0u; p < kHashSize; ++p) {
+            const uint32_t slot = (h + p) & kHashMask;
+            const uint32_t k = keys[slot];
+            if (k == key) return atom_ids[slot];
+            if (k == 0u) return 0xFFu;
+        }
+        return 0xFFu;
+    }
+};
+
+static inline void BuildTier0FlagAtomMap(std::vector<uint32_t>& raw_keys, Tier0FlagAtomMap& out_map) {
+    out_map.Clear();
+    if (raw_keys.empty()) return;
+    std::sort(raw_keys.begin(), raw_keys.end());
+    struct KeyFreq {
+        uint32_t key;
+        uint32_t freq;
+    };
+    std::vector<KeyFreq> counts;
+    counts.reserve(raw_keys.size());
+    for (size_t i = 0u; i < raw_keys.size(); ) {
+        size_t j = i + 1u;
+        while (j < raw_keys.size() && raw_keys[j] == raw_keys[i]) ++j;
+        counts.push_back(KeyFreq{raw_keys[i], static_cast<uint32_t>(j - i)});
+        i = j;
+    }
+    std::sort(counts.begin(), counts.end(), [](const KeyFreq& a, const KeyFreq& b) noexcept {
+        if (a.freq != b.freq) return a.freq > b.freq;
+        return a.key < b.key;
+    });
+    const size_t lim = (counts.size() < Tier0FlagAtomMap::kMaxDynAtoms) ? counts.size() : Tier0FlagAtomMap::kMaxDynAtoms;
+    for (size_t i = 0u; i < lim; ++i) {
+        (void)out_map.InsertKey(counts[i].key);
+    }
+}
+
+struct EventSweepTier0Pruner {
+    static constexpr uint32_t kAtomAiTrue    = 0u;
+    static constexpr uint32_t kAtomAiFalse   = 1u;
+    static constexpr uint32_t kAtomWarTrue   = 2u;
+    static constexpr uint32_t kAtomWarFalse  = 3u;
+    static constexpr uint32_t kAtomSubjTrue  = 4u;
+    static constexpr uint32_t kAtomSubjFalse = 5u;
+
+    static constexpr uint8_t kKindReqGFlag    = 1u;
+    static constexpr uint8_t kKindForbGFlag   = 2u;
+    static constexpr uint8_t kKindReqCFlag    = 3u;
+    static constexpr uint8_t kKindForbCFlag   = 4u;
+    static constexpr uint8_t kKindReqPFlag    = 5u;
+    static constexpr uint8_t kKindForbPFlag   = 6u;
+    static constexpr uint8_t kKindOwnReqCFlag = 7u;
+
+    algo_core::SpernerAntichainPruner<64u, 16u> pruner;
+    const Tier0FlagAtomMap* flag_map = nullptr;
+    int32_t  bound_pid = -1;
+    int16_t  bound_cid = -1;
+    uint8_t  has_bound_cid = 0u;
+    uint8_t  has_bound_pid = 0u;
+    uint32_t extra_failed_keys[16]{};
+    uint8_t  extra_failed_cnt = 0u;
+
+    __forceinline void Reset(const Tier0FlagAtomMap* fmap = nullptr,
+                             int16_t cid = -1, bool bind_cid = false,
+                             int32_t pid = -1, bool bind_pid = false) noexcept {
+        pruner.Reset();
+        flag_map = fmap;
+        bound_cid = cid;
+        has_bound_cid = bind_cid ? 1u : 0u;
+        bound_pid = pid;
+        has_bound_pid = bind_pid ? 1u : 0u;
+        extra_failed_cnt = 0u;
+    }
+
+    __forceinline void Invalidate() noexcept {
+        pruner.Reset();
+        extra_failed_cnt = 0u;
+    }
+
+    __forceinline bool MatchesCid(int16_t cid) const noexcept {
+        return has_bound_cid != 0u && cid == bound_cid;
+    }
+
+    __forceinline bool MatchesPid(int32_t pid) const noexcept {
+        return has_bound_pid != 0u && pid == bound_pid;
+    }
+
+    __forceinline bool IsPrunedMask(uint64_t rule_mask) const noexcept {
+        return rule_mask != 0ULL && pruner.IsPruned(rule_mask);
+    }
+
+    __forceinline void RecordFailedAtom(uint32_t atom_id) noexcept {
+        if (atom_id < 64u) {
+            pruner.RecordFailedAtom(atom_id);
+        }
+    }
+
+    __forceinline bool IsExtraFailed(uint8_t kind, uint16_t fid) const noexcept {
+        if (extra_failed_cnt == 0u) return false;
+        const uint32_t key = Tier0FlagAtomMap::PackKey(kind, fid);
+        for (uint8_t i = 0u; i < extra_failed_cnt; ++i) {
+            if (extra_failed_keys[i] == key) return true;
+        }
+        return false;
+    }
+
+    __forceinline bool IsFlagPruned(uint8_t kind, uint16_t fid) const noexcept {
+        if (flag_map) {
+            const uint8_t aid = flag_map->Find(kind, fid);
+            if (aid < 64u) {
+                return pruner.IsPruned(1ULL << aid);
+            }
+        }
+        return IsExtraFailed(kind, fid);
+    }
+
+    __forceinline void RecordFailedFlag(uint8_t kind, uint16_t fid, uint8_t pre_atom_id = 0xFFu) noexcept {
+        if (pre_atom_id < 64u) {
+            pruner.RecordFailedAtom(pre_atom_id);
+            return;
+        }
+        if (flag_map) {
+            const uint8_t aid = flag_map->Find(kind, fid);
+            if (aid < 64u) {
+                pruner.RecordFailedAtom(aid);
+                return;
+            }
+        }
+        const uint32_t key = Tier0FlagAtomMap::PackKey(kind, fid);
+        for (uint8_t i = 0u; i < extra_failed_cnt; ++i) {
+            if (extra_failed_keys[i] == key) return;
+        }
+        if (extra_failed_cnt < 16u) {
+            extra_failed_keys[extra_failed_cnt++] = key;
+        }
+    }
+};
+static_assert(alignof(EventSweepTier0Pruner) <= 8u, "EventSweepTier0Pruner must not require >=16B alignment");
+
+__forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope,
+                                         EventSweepTier0Pruner* sweep_pruner = nullptr) {
     if (!slot.has_tier0_guards) return false;
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (!gs) return false;
@@ -46,6 +229,9 @@ __forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
         }
     }
     if (slot.req_gflag_id != 0xFFFFu) {
+        if (sweep_pruner && sweep_pruner->IsFlagPruned(EventSweepTier0Pruner::kKindReqGFlag, slot.req_gflag_id)) {
+            return true;
+        }
         uint32_t ep = g_global_flag_epoch.load(std::memory_order_acquire);
         bool has_gf = false;
         uint64_t packed = slot.cached_gflag_packed.load(std::memory_order_acquire);
@@ -60,20 +246,36 @@ __forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
                 slot.cached_gflag_packed.store(np, std::memory_order_release);
             }
         }
-        if (!has_gf) return true;
+        if (!has_gf) {
+            if (sweep_pruner) sweep_pruner->RecordFailedFlag(EventSweepTier0Pruner::kKindReqGFlag, slot.req_gflag_id);
+            return true;
+        }
     }
     if (slot.forb_gflag_id != 0xFFFFu) {
+        if (sweep_pruner && sweep_pruner->IsFlagPruned(EventSweepTier0Pruner::kKindForbGFlag, slot.forb_gflag_id)) {
+            return true;
+        }
         const auto* b = *reinterpret_cast<const uint16_t* const*>(gs + 0xB48);
         const auto* e = *reinterpret_cast<const uint16_t* const*>(gs + 0xB50);
-        if (SimdScanU16Array(b, e, slot.forb_gflag_id)) return true;
+        if (SimdScanU16Array(b, e, slot.forb_gflag_id)) {
+            if (sweep_pruner) sweep_pruner->RecordFailedFlag(EventSweepTier0Pruner::kKindForbGFlag, slot.forb_gflag_id);
+            return true;
+        }
     }
     if (slot.req_pflag_id != 0xFFFFu) {
         int32_t pid = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(scope) + 0x28);
         if (pid > 0) {
+            const bool pid_ok = (sweep_pruner != nullptr && sweep_pruner->MatchesPid(pid));
+            if (pid_ok && sweep_pruner->IsFlagPruned(EventSweepTier0Pruner::kKindReqPFlag, slot.req_pflag_id)) {
+                return true;
+            }
             bool bres = false;
             bool has_pf = TryQueryProvFlagBitsetImpl(pid, slot.req_pflag_id, bres)
                 ? bres : CheckProvFlagSimd(pid, slot.req_pflag_id);
-            if (!has_pf) return true;
+            if (!has_pf) {
+                if (pid_ok) sweep_pruner->RecordFailedFlag(EventSweepTier0Pruner::kKindReqPFlag, slot.req_pflag_id);
+                return true;
+            }
         }
     }
     if (slot.req_cflag_id != 0xFFFFu || slot.forb_cflag_id != 0xFFFFu) {
@@ -82,8 +284,25 @@ __forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
         uint64_t tag = *reinterpret_cast<const uint64_t*>(sc + off);
         if ((tag >> 56) != 0) {
             int16_t cid = static_cast<int16_t>(tag >> 32);
-            if (slot.req_cflag_id != 0xFFFFu && !CheckCountryFlagSimd(cid, slot.req_cflag_id)) return true;
-            if (slot.forb_cflag_id != 0xFFFFu && CheckCountryFlagSimd(cid, slot.forb_cflag_id)) return true;
+            const bool cid_ok = (sweep_pruner != nullptr && sweep_pruner->MatchesCid(cid));
+            if (slot.req_cflag_id != 0xFFFFu) {
+                if (cid_ok && sweep_pruner->IsFlagPruned(EventSweepTier0Pruner::kKindReqCFlag, slot.req_cflag_id)) {
+                    return true;
+                }
+                if (!CheckCountryFlagSimd(cid, slot.req_cflag_id)) {
+                    if (cid_ok) sweep_pruner->RecordFailedFlag(EventSweepTier0Pruner::kKindReqCFlag, slot.req_cflag_id);
+                    return true;
+                }
+            }
+            if (slot.forb_cflag_id != 0xFFFFu) {
+                if (cid_ok && sweep_pruner->IsFlagPruned(EventSweepTier0Pruner::kKindForbCFlag, slot.forb_cflag_id)) {
+                    return true;
+                }
+                if (CheckCountryFlagSimd(cid, slot.forb_cflag_id)) {
+                    if (cid_ok) sweep_pruner->RecordFailedFlag(EventSweepTier0Pruner::kKindForbCFlag, slot.forb_cflag_id);
+                    return true;
+                }
+            }
         }
     }
     if (slot.req_ai | slot.req_war | slot.req_subj) {
@@ -92,6 +311,10 @@ __forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
         uint64_t tag = *reinterpret_cast<const uint64_t*>(sc + off);
         if ((tag >> 56) != 0) {
             int16_t cid = static_cast<int16_t>(tag >> 32);
+            const bool cid_ok = (sweep_pruner != nullptr && sweep_pruner->MatchesCid(cid));
+            if (cid_ok && sweep_pruner->IsPrunedMask(static_cast<uint64_t>(slot.tier0_fixed_mask))) {
+                return true;
+            }
             if (slot.req_ai != 0) {
                 uintptr_t beg = *reinterpret_cast<const uintptr_t*>(gs + 0x1D48);
                 uintptr_t end = *reinterpret_cast<const uintptr_t*>(gs + 0x1D50);
@@ -99,7 +322,13 @@ __forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
                 if (cnt > 0 && cid >= 0 && cid < cnt) {
                     uint8_t is_ai = (*reinterpret_cast<const int32_t*>(beg + static_cast<int64_t>(cid) * 4) == 0) ? 1u : 0u;
                     uint8_t want  = (slot.req_ai == 1u) ? 1u : 0u;
-                    if (is_ai != want) return true;
+                    if (is_ai != want) {
+                        if (cid_ok) {
+                            sweep_pruner->RecordFailedAtom(slot.req_ai == 1u
+                                ? EventSweepTier0Pruner::kAtomAiTrue : EventSweepTier0Pruner::kAtomAiFalse);
+                        }
+                        return true;
+                    }
                 }
             }
             if (slot.req_war | slot.req_subj) {
@@ -107,12 +336,24 @@ __forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
                 if (c) {
                     if (slot.req_war != 0) {
                         uint8_t want = (slot.req_war == 1u) ? 1u : 0u;
-                        if (c[0x289B] != want) return true;
+                        if (c[0x289B] != want) {
+                            if (cid_ok) {
+                                sweep_pruner->RecordFailedAtom(slot.req_war == 1u
+                                    ? EventSweepTier0Pruner::kAtomWarTrue : EventSweepTier0Pruner::kAtomWarFalse);
+                            }
+                            return true;
+                        }
                     }
                     if (slot.req_subj != 0) {
                         uint8_t has_ov = static_cast<uint8_t>((*reinterpret_cast<const uint64_t*>(c + 0x18F0)) >> 56);
                         uint8_t want = (slot.req_subj == 1u) ? 1u : 0u;
-                        if (has_ov != want) return true;
+                        if (has_ov != want) {
+                            if (cid_ok) {
+                                sweep_pruner->RecordFailedAtom(slot.req_subj == 1u
+                                    ? EventSweepTier0Pruner::kAtomSubjTrue : EventSweepTier0Pruner::kAtomSubjFalse);
+                            }
+                            return true;
+                        }
                     }
                 }
             }
@@ -243,6 +484,14 @@ bool ExtractEventTier0Cert(const uint8_t* ev, void* live_scope, EventCacheSlot& 
             }
         }
     }
+    uint8_t fmask = 0u;
+    if (out_cert.req_ai == 1u) fmask |= static_cast<uint8_t>(1u << EventSweepTier0Pruner::kAtomAiTrue);
+    else if (out_cert.req_ai == 2u) fmask |= static_cast<uint8_t>(1u << EventSweepTier0Pruner::kAtomAiFalse);
+    if (out_cert.req_war == 1u) fmask |= static_cast<uint8_t>(1u << EventSweepTier0Pruner::kAtomWarTrue);
+    else if (out_cert.req_war == 2u) fmask |= static_cast<uint8_t>(1u << EventSweepTier0Pruner::kAtomWarFalse);
+    if (out_cert.req_subj == 1u) fmask |= static_cast<uint8_t>(1u << EventSweepTier0Pruner::kAtomSubjTrue);
+    else if (out_cert.req_subj == 2u) fmask |= static_cast<uint8_t>(1u << EventSweepTier0Pruner::kAtomSubjFalse);
+    out_cert.tier0_fixed_mask = fmask;
     out_cert.has_tier0_guards = any_guard ? 1u : 0u;
     return perm_false;
 }
@@ -750,7 +999,8 @@ void LearnEventWitness(EventCacheSlot& slot, const uint8_t* ev, void* scope) {
     }
 }
 
-bool EvalEventSlotFast(EventCacheSlot& slot, void* ev_void, void* scope, uint64_t a3, uint64_t a4, bool& out_used_fast) {
+bool EvalEventSlotFast(EventCacheSlot& slot, void* ev_void, void* scope, uint64_t a3, uint64_t a4, bool& out_used_fast,
+                       EventSweepTier0Pruner* sweep_pruner = nullptr) {
     HOT_INC(g_fast_event_can_trig);
     if (slot.dlc_mask != 0 && !CheckEventDlcMaskExact(slot.dlc_mask)) {
         HOT_INC(g_fast_event_dlc_skips);
@@ -759,7 +1009,7 @@ bool EvalEventSlotFast(EventCacheSlot& slot, void* ev_void, void* scope, uint64_
     uint8_t st = slot.state;
     if (st == EV_FALSE) { HOT_INC(g_fast_event_dlc_skips); return false; }
     if (st == EV_TRUE)  return true;
-    if (CheckEventTier0Reject(slot, scope)) {
+    if (CheckEventTier0Reject(slot, scope, sweep_pruner)) {
         HOT_INC(g_kswi_tier0_skips);
         return false;
     }
@@ -814,7 +1064,8 @@ bool EvalEventSlotFast(EventCacheSlot& slot, void* ev_void, void* scope, uint64_
     return res;
 }
 
-bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a4, bool& out_used_fast) {
+bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a4, bool& out_used_fast,
+                             EventSweepTier0Pruner* sweep_pruner = nullptr) {
     out_used_fast = true;
     auto* ev = reinterpret_cast<const uint8_t*>(ev_void);
     uintptr_t k = reinterpret_cast<uintptr_t>(ev_void);
@@ -823,7 +1074,7 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
         EventCacheSlot& slot = g_event_cache[(idx + probe) & kEventCacheMask];
         uintptr_t cur = slot.key.load(std::memory_order_acquire);
         if (cur == k) {
-            return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast);
+            return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast, sweep_pruner);
         }
         if (cur == 0) {
             EventCacheSlot tmp{};
@@ -861,24 +1112,25 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
                 slot.req_war          = tmp.req_war;
                 slot.req_subj         = tmp.req_subj;
                 slot.has_tier0_guards = tmp.has_tier0_guards;
+                slot.tier0_fixed_mask = tmp.tier0_fixed_mask;
                 slot.witness_packed.store(0, std::memory_order_relaxed);
                 slot.witness2_packed.store(0, std::memory_order_relaxed);
                 slot.witness_misses.store(0, std::memory_order_relaxed);
                 slot.key.store(k, std::memory_order_release);
-                return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast);
+                return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast, sweep_pruner);
             } else if (expected == 1) {
                 while (slot.key.load(std::memory_order_acquire) == 1) { _mm_pause(); }
             }
             if (slot.key.load(std::memory_order_acquire) == k) {
-                return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast);
+                return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast, sweep_pruner);
             }
             tmp.state = st;
             tmp.trig = ct;
-            return EvalEventSlotFast(tmp, ev_void, scope, a3, a4, out_used_fast);
+            return EvalEventSlotFast(tmp, ev_void, scope, a3, a4, out_used_fast, sweep_pruner);
         } else if (cur == 1) {
             while (slot.key.load(std::memory_order_acquire) == 1) { _mm_pause(); }
             if (slot.key.load(std::memory_order_acquire) == k) {
-                return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast);
+                return EvalEventSlotFast(slot, ev_void, scope, a3, a4, out_used_fast, sweep_pruner);
             }
         }
     }

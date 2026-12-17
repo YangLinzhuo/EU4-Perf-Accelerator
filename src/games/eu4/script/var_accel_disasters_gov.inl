@@ -1919,6 +1919,7 @@ struct TrigModBitsetIndex {
     std::unordered_map<uintptr_t, std::vector<uint64_t>> cmod_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> mis_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> age_masks;
+    Tier0FlagAtomMap tier0_flag_map{};
 };
 
 TrigModBitsetIndex   g_tm_idx;
@@ -4622,6 +4623,12 @@ struct ProvMtthEntry {
     int8_t   own_req_at_war = -1;
     int8_t   own_req_is_eoc = -1;
     int8_t   own_req_rev_target = -1;
+    uint8_t  atom_req_gflag = 0xFFu;
+    uint8_t  atom_forb_gflag = 0xFFu;
+    uint8_t  atom_req_pflag = 0xFFu;
+    uint8_t  atom_forb_pflag = 0xFFu;
+    uint8_t  atom_own_req_cflag = 0xFFu;
+    uint64_t tier0_atom_mask = 0ULL;
 };
 
 struct ProvMtthIndex {
@@ -4672,6 +4679,7 @@ struct ProvMtthIndex {
     std::unordered_map<uintptr_t, std::vector<uint64_t>> own_rg_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> own_cult_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> own_cg_masks;
+    Tier0FlagAtomMap tier0_flag_map{};
 };
 
 std::atomic<ProvMtthIndex*> g_pmtth_idx_ptr{nullptr};
@@ -5105,6 +5113,38 @@ static ProvMtthIndex* EnsureProvMtthIndex(void* const* ev_arr, uint32_t n, void*
         }
     }
 
+    {
+        std::vector<uint32_t> flag_keys;
+        flag_keys.reserve(valid_cnt * 2u);
+        for (uint32_t i = 0; i < n; ++i) {
+            if ((idx->mask_valid[i >> 6] & (1ULL << (i & 63u))) == 0ULL) continue;
+            const ProvMtthEntry& e = idx->entries[i];
+            if (e.req_gflag_id != 0xFFFFu)     flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindReqGFlag, e.req_gflag_id));
+            if (e.forb_gflag_id != 0xFFFFu)    flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindForbGFlag, e.forb_gflag_id));
+            if (e.req_pflag_id != 0xFFFFu)     flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindReqPFlag, e.req_pflag_id));
+            if (e.forb_pflag_id != 0xFFFFu)    flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindForbPFlag, e.forb_pflag_id));
+            if (e.own_req_cflag_id != 0xFFFFu) flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindOwnReqCFlag, e.own_req_cflag_id));
+        }
+        BuildTier0FlagAtomMap(flag_keys, idx->tier0_flag_map);
+        for (uint32_t i = 0; i < n; ++i) {
+            if ((idx->mask_valid[i >> 6] & (1ULL << (i & 63u))) == 0ULL) continue;
+            ProvMtthEntry& e = idx->entries[i];
+            uint64_t m = 0ULL;
+            auto bind_atom = [&](uint8_t kind, uint16_t fid, uint8_t& out_aid) {
+                if (fid == 0xFFFFu) return;
+                const uint8_t aid = idx->tier0_flag_map.Find(kind, fid);
+                out_aid = aid;
+                if (aid < 64u) m |= (1ULL << aid);
+            };
+            bind_atom(EventSweepTier0Pruner::kKindReqGFlag,    e.req_gflag_id,     e.atom_req_gflag);
+            bind_atom(EventSweepTier0Pruner::kKindForbGFlag,   e.forb_gflag_id,    e.atom_forb_gflag);
+            bind_atom(EventSweepTier0Pruner::kKindReqPFlag,    e.req_pflag_id,     e.atom_req_pflag);
+            bind_atom(EventSweepTier0Pruner::kKindForbPFlag,   e.forb_pflag_id,    e.atom_forb_pflag);
+            bind_atom(EventSweepTier0Pruner::kKindOwnReqCFlag, e.own_req_cflag_id, e.atom_own_req_cflag);
+            e.tier0_atom_mask = m;
+        }
+    }
+
     if (cur) g_pmtth_retired.push_back(cur);
     g_pmtth_idx_ptr.store(idx, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_pmtth_idx_lock);
@@ -5401,6 +5441,8 @@ void __fastcall DetourDailyProvTbb1(void* prov_void, const int32_t* rand_table) 
     const ProvMtthEntry* entries = idx->entries.data();
     const uint32_t n = idx->n;
     bool has_a60 = false;
+    EventSweepTier0Pruner sweep_pruner{};
+    sweep_pruner.Reset(&idx->tier0_flag_map, -1, false, pid, true);
 
     for (uint32_t w = 0; w < W; ++w) {
         uint64_t bits = cand_words[w];
@@ -5413,24 +5455,64 @@ void __fastcall DetourDailyProvTbb1(void* prov_void, const int32_t* rand_table) 
 
             const ProvMtthEntry& e = entries[ev_i];
             if (has_a60 && e.has_a60) continue;
+            if (sweep_pruner.IsPrunedMask(e.tier0_atom_mask)) {
+                if (g_cfg.log_bench) g_kswi_tier0_skips.fetch_add(1u, std::memory_order_relaxed);
+                continue;
+            }
 
             if (cur_year < e.min_year || cur_year > e.max_year) continue;
-            if (e.req_gflag_id != 0xFFFFu && (!gf_beg || !SimdScanU16Array(gf_beg, gf_end, e.req_gflag_id))) continue;
-            if (e.forb_gflag_id != 0xFFFFu && gf_beg && SimdScanU16Array(gf_beg, gf_end, e.forb_gflag_id)) continue;
+            if (e.req_gflag_id != 0xFFFFu) {
+                if (e.atom_req_gflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindReqGFlag, e.req_gflag_id)) {
+                    continue;
+                }
+                if (!gf_beg || !SimdScanU16Array(gf_beg, gf_end, e.req_gflag_id)) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindReqGFlag, e.req_gflag_id, e.atom_req_gflag);
+                    continue;
+                }
+            }
+            if (e.forb_gflag_id != 0xFFFFu) {
+                if (e.atom_forb_gflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindForbGFlag, e.forb_gflag_id)) {
+                    continue;
+                }
+                if (gf_beg && SimdScanU16Array(gf_beg, gf_end, e.forb_gflag_id)) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindForbGFlag, e.forb_gflag_id, e.atom_forb_gflag);
+                    continue;
+                }
+            }
             if (e.req_pflag_id != 0xFFFFu) {
+                if (e.atom_req_pflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindReqPFlag, e.req_pflag_id)) {
+                    continue;
+                }
                 bool bres = false;
                 const bool has_pf = TryQueryProvFlagBitsetImpl(pid, e.req_pflag_id, bres)
                     ? bres : CheckProvFlagSimd(pid, e.req_pflag_id);
-                if (!has_pf) continue;
+                if (!has_pf) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindReqPFlag, e.req_pflag_id, e.atom_req_pflag);
+                    continue;
+                }
             }
             if (e.forb_pflag_id != 0xFFFFu) {
+                if (e.atom_forb_pflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindForbPFlag, e.forb_pflag_id)) {
+                    continue;
+                }
                 bool bres = false;
                 const bool has_pf = TryQueryProvFlagBitsetImpl(pid, e.forb_pflag_id, bres)
                     ? bres : CheckProvFlagSimd(pid, e.forb_pflag_id);
-                if (has_pf) continue;
+                if (has_pf) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindForbPFlag, e.forb_pflag_id, e.atom_forb_pflag);
+                    continue;
+                }
             }
             if (owner_ctry) {
-                if (e.own_req_cflag_id != 0xFFFFu && !CheckCountryFlagSimd(owner_cid, e.own_req_cflag_id)) continue;
+                if (e.own_req_cflag_id != 0xFFFFu) {
+                    if (e.atom_own_req_cflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindOwnReqCFlag, e.own_req_cflag_id)) {
+                        continue;
+                    }
+                    if (!CheckCountryFlagSimd(owner_cid, e.own_req_cflag_id)) {
+                        sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindOwnReqCFlag, e.own_req_cflag_id, e.atom_own_req_cflag);
+                        continue;
+                    }
+                }
                 if (e.own_req_any_owned_prov && o_owned_cnt <= 0) continue;
                 if (e.own_min_cities > 0 && o_cities < e.own_min_cities) continue;
                 if (e.own_req_at_war != -1 && o_war != e.own_req_at_war) continue;
@@ -5447,13 +5529,13 @@ void __fastcall DetourDailyProvTbb1(void* prov_void, const int32_t* rand_table) 
                 const int32_t chance = g_fn_calc_mtth_chance(e.ev, sc, pulse);
                 if (roll < chance) {
                     bool unused_f = false;
-                    if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f)) {
+                    if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f, &sweep_pruner)) {
                         fired = true;
                     }
                 }
             } else {
                 bool unused_f = false;
-                if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f)) {
+                if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f, &sweep_pruner)) {
                     const int32_t chance = g_fn_calc_mtth_chance(e.ev, sc, pulse);
                     if (roll < chance) {
                         fired = true;
@@ -5462,6 +5544,7 @@ void __fastcall DetourDailyProvTbb1(void* prov_void, const int32_t* rand_table) 
             }
 
             if (fired) {
+                sweep_pruner.Invalidate();
                 if (e.has_a60) has_a60 = true;
                 if (verifying) {
                     if (verify_cnt < 64u) verify_buf[verify_cnt++] = e.ev;
@@ -5542,6 +5625,11 @@ struct CtryMtthEntry {
     int8_t   req_consort = -1;
     int8_t   req_is_eoc = -1;
     int8_t   req_rev_target = -1;
+    uint8_t  atom_req_cflag = 0xFFu;
+    uint8_t  atom_forb_cflag = 0xFFu;
+    uint8_t  atom_req_gflag = 0xFFu;
+    uint8_t  atom_forb_gflag = 0xFFu;
+    uint64_t tier0_atom_mask = 0ULL;
 };
 
 struct CtryMtthIndex {
@@ -5587,6 +5675,7 @@ struct CtryMtthIndex {
     std::unordered_map<uintptr_t, std::vector<uint64_t>> cmod_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> mis_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> age_masks;
+    Tier0FlagAtomMap tier0_flag_map{};
 };
 
 std::atomic<CtryMtthIndex*> g_cmtth_idx_ptr{nullptr};
@@ -5783,6 +5872,36 @@ static CtryMtthIndex* EnsureCtryMtthIndex(const CtryEvRef* arr1, uint32_t tot1,
     for (uint32_t i = 0; i < tot1; ++i) index_one(i, arr1[i]);
     for (uint32_t i = 0; i < tot2; ++i) index_one(tot1 + i, arr2[i]);
     for (uint32_t i = 0; i < tot3; ++i) index_one(tot1 + tot2 + i, arr3[i]);
+
+    {
+        std::vector<uint32_t> flag_keys;
+        flag_keys.reserve(valid_cnt * 2u);
+        for (uint32_t i = 0; i < n; ++i) {
+            if ((idx->mask_valid[i >> 6] & (1ULL << (i & 63u))) == 0ULL) continue;
+            const CtryMtthEntry& e = idx->entries[i];
+            if (e.req_cflag_id != 0xFFFFu)  flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindReqCFlag, e.req_cflag_id));
+            if (e.forb_cflag_id != 0xFFFFu) flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindForbCFlag, e.forb_cflag_id));
+            if (e.req_gflag_id != 0xFFFFu)  flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindReqGFlag, e.req_gflag_id));
+            if (e.forb_gflag_id != 0xFFFFu) flag_keys.push_back(Tier0FlagAtomMap::PackKey(EventSweepTier0Pruner::kKindForbGFlag, e.forb_gflag_id));
+        }
+        BuildTier0FlagAtomMap(flag_keys, idx->tier0_flag_map);
+        for (uint32_t i = 0; i < n; ++i) {
+            if ((idx->mask_valid[i >> 6] & (1ULL << (i & 63u))) == 0ULL) continue;
+            CtryMtthEntry& e = idx->entries[i];
+            uint64_t m = 0ULL;
+            auto bind_atom = [&](uint8_t kind, uint16_t fid, uint8_t& out_aid) {
+                if (fid == 0xFFFFu) return;
+                const uint8_t aid = idx->tier0_flag_map.Find(kind, fid);
+                out_aid = aid;
+                if (aid < 64u) m |= (1ULL << aid);
+            };
+            bind_atom(EventSweepTier0Pruner::kKindReqCFlag,  e.req_cflag_id,  e.atom_req_cflag);
+            bind_atom(EventSweepTier0Pruner::kKindForbCFlag, e.forb_cflag_id, e.atom_forb_cflag);
+            bind_atom(EventSweepTier0Pruner::kKindReqGFlag,  e.req_gflag_id,  e.atom_req_gflag);
+            bind_atom(EventSweepTier0Pruner::kKindForbGFlag, e.forb_gflag_id, e.atom_forb_gflag);
+            e.tier0_atom_mask = m;
+        }
+    }
 
     if (cur) g_cmtth_retired.push_back(cur);
     g_cmtth_idx_ptr.store(idx, std::memory_order_release);
@@ -6083,6 +6202,8 @@ void __fastcall DetourCountryCheckRandomEvents(void* ctry_void, const int32_t* r
     const CtryMtthEntry* entries = idx->entries.data();
     const uint32_t n = idx->n;
     bool has_a60 = false;
+    EventSweepTier0Pruner sweep_pruner{};
+    sweep_pruner.Reset(&idx->tier0_flag_map, static_cast<int16_t>(this_cid), true, -1, false);
 
     for (uint32_t w = 0; w < W; ++w) {
         uint64_t bits = cand_words[w];
@@ -6096,6 +6217,10 @@ void __fastcall DetourCountryCheckRandomEvents(void* ctry_void, const int32_t* r
             const CtryMtthEntry& e = entries[flat_i];
             if (has_a60 && e.has_a60) continue;
             if (e.fire_only_once && HasEventFiredFast(gs, e.ev)) continue;
+            if (sweep_pruner.IsPrunedMask(e.tier0_atom_mask)) {
+                if (g_cfg.log_bench) g_kswi_tier0_skips.fetch_add(1u, std::memory_order_relaxed);
+                continue;
+            }
 
             if (cur_year < e.min_year || cur_year > e.max_year) continue;
             if (e.req_any_owned_prov && owned_cnt <= 0) continue;
@@ -6111,10 +6236,42 @@ void __fastcall DetourCountryCheckRandomEvents(void* ctry_void, const int32_t* r
             if (e.min_tech[2] > 0 && my_t2 < e.min_tech[2]) continue;
             if (e.req_female != -1 && my_fem != -1 && my_fem != e.req_female) continue;
             if (e.req_consort != -1 && my_con != -1 && my_con != e.req_consort) continue;
-            if (e.req_cflag_id != 0xFFFFu && !CheckCountryFlagSimd(static_cast<int16_t>(this_cid), e.req_cflag_id)) continue;
-            if (e.forb_cflag_id != 0xFFFFu && CheckCountryFlagSimd(static_cast<int16_t>(this_cid), e.forb_cflag_id)) continue;
-            if (e.req_gflag_id != 0xFFFFu && (!gf_beg || !SimdScanU16Array(gf_beg, gf_end, e.req_gflag_id))) continue;
-            if (e.forb_gflag_id != 0xFFFFu && gf_beg && SimdScanU16Array(gf_beg, gf_end, e.forb_gflag_id)) continue;
+            if (e.req_cflag_id != 0xFFFFu) {
+                if (e.atom_req_cflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindReqCFlag, e.req_cflag_id)) {
+                    continue;
+                }
+                if (!CheckCountryFlagSimd(static_cast<int16_t>(this_cid), e.req_cflag_id)) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindReqCFlag, e.req_cflag_id, e.atom_req_cflag);
+                    continue;
+                }
+            }
+            if (e.forb_cflag_id != 0xFFFFu) {
+                if (e.atom_forb_cflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindForbCFlag, e.forb_cflag_id)) {
+                    continue;
+                }
+                if (CheckCountryFlagSimd(static_cast<int16_t>(this_cid), e.forb_cflag_id)) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindForbCFlag, e.forb_cflag_id, e.atom_forb_cflag);
+                    continue;
+                }
+            }
+            if (e.req_gflag_id != 0xFFFFu) {
+                if (e.atom_req_gflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindReqGFlag, e.req_gflag_id)) {
+                    continue;
+                }
+                if (!gf_beg || !SimdScanU16Array(gf_beg, gf_end, e.req_gflag_id)) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindReqGFlag, e.req_gflag_id, e.atom_req_gflag);
+                    continue;
+                }
+            }
+            if (e.forb_gflag_id != 0xFFFFu) {
+                if (e.atom_forb_gflag == 0xFFu && sweep_pruner.IsExtraFailed(EventSweepTier0Pruner::kKindForbGFlag, e.forb_gflag_id)) {
+                    continue;
+                }
+                if (gf_beg && SimdScanU16Array(gf_beg, gf_end, e.forb_gflag_id)) {
+                    sweep_pruner.RecordFailedFlag(EventSweepTier0Pruner::kKindForbGFlag, e.forb_gflag_id, e.atom_forb_gflag);
+                    continue;
+                }
+            }
 
             HOT_INC(g_cmtth_cands_eval);
             const int32_t ridx = (e.ev_idx + 0xCD81 + this_cid) % 1000;
@@ -6125,13 +6282,13 @@ void __fastcall DetourCountryCheckRandomEvents(void* ctry_void, const int32_t* r
                 const int32_t chance = g_fn_calc_mtth_chance(e.ev, sc, pulse);
                 if (roll < chance) {
                     bool unused_f = false;
-                    if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f)) {
+                    if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f, &sweep_pruner)) {
                         fired = true;
                     }
                 }
             } else {
                 bool unused_f = false;
-                if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f)) {
+                if (EvalEventCanTriggerFast(e.ev, sc, 0, 0, unused_f, &sweep_pruner)) {
                     const int32_t chance = g_fn_calc_mtth_chance(e.ev, sc, pulse);
                     if (roll < chance) {
                         fired = true;
@@ -6140,6 +6297,7 @@ void __fastcall DetourCountryCheckRandomEvents(void* ctry_void, const int32_t* r
             }
 
             if (fired) {
+                sweep_pruner.Invalidate();
                 if (e.has_a60) has_a60 = true;
                 if (verifying) {
                     if (verify_cnt < 64u) verify_buf[verify_cnt++] = e.ev;

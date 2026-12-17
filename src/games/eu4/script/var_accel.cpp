@@ -22,6 +22,7 @@
 #include "calcmod_accel.h"
 #include "geo_semijoin_index.h"
 #include "seqlock_ring.h"
+#include "vertical_bitset_index.h"
 #include "var_simd_avx2.h"
 #include "par_ctry_collector.h"
 #include <algorithm>
@@ -134,7 +135,8 @@ struct alignas(64) EventCacheSlot {
     int16_t                forb_tag_cid = -1;
     uint16_t               forb_gflag_id = 0xFFFFu;
     uint16_t               forb_cflag_id = 0xFFFFu;
-    uint8_t                pad_[2]{};
+    uint8_t                tier0_fixed_mask = 0;
+    uint8_t                pad_[1]{};
 };
 static_assert(sizeof(EventCacheSlot) == 64, "EventCacheSlot must fit in 1 cache line");
 

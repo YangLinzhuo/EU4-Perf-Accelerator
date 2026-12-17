@@ -58,6 +58,10 @@
 #include "correlated_predicate_opt.h"
 #include "supernode_bitset_conn.h"
 #include "shadow_soa.h"
+#include "block_cut_tree.h"
+#include "graph_coloring.h"
+#include "boolean_lattice.h"
+#include "vertical_bitset_index.h"
 
 #include <atomic>
 #include <cstdio>
@@ -2099,6 +2103,424 @@ void TestWaveCPrimitives() {
     std::printf("[PASS] Wave C primitives (SupernodeBitsetConnectivity + 16384-pair exact 2-Hop PLL + Shadow-SoA + OnlineTierSpeedModel + AdaptiveSpinController) verified\n");
 }
 
+void TestCombinatorialAlgoCore() {
+    auto build_csr = [](int32_t n, const std::vector<std::pair<int32_t, int32_t>>& edges,
+                        std::vector<int32_t>& row_ptr, std::vector<int32_t>& col_idx) {
+        std::vector<std::vector<int32_t>> adj(static_cast<size_t>(n));
+        for (const auto& [u, v] : edges) {
+            if (u == v || u < 0 || v < 0 || u >= n || v >= n) continue;
+            if (std::find(adj[u].begin(), adj[u].end(), v) == adj[u].end()) {
+                adj[u].push_back(v);
+                adj[v].push_back(u);
+            }
+        }
+        row_ptr.assign(static_cast<size_t>(n) + 1u, 0);
+        col_idx.clear();
+        for (int32_t u = 0; u < n; ++u) {
+            std::sort(adj[u].begin(), adj[u].end());
+            row_ptr[static_cast<size_t>(u)] = static_cast<int32_t>(col_idx.size());
+            for (int32_t v : adj[u]) col_idx.push_back(v);
+        }
+        row_ptr[static_cast<size_t>(n)] = static_cast<int32_t>(col_idx.size());
+    };
+
+    auto bfs_dist = [](int32_t n, const std::vector<int32_t>& row_ptr, const std::vector<int32_t>& col_idx,
+                       int32_t src, int32_t skip_u, int32_t skip_v, const std::vector<uint8_t>* blocked_v,
+                       std::vector<int32_t>& dist) {
+        dist.assign(static_cast<size_t>(n), -1);
+        if (src < 0 || src >= n) return;
+        if (blocked_v && (*blocked_v)[static_cast<size_t>(src)]) return;
+        std::vector<int32_t> q;
+        q.reserve(static_cast<size_t>(n));
+        dist[static_cast<size_t>(src)] = 0;
+        q.push_back(src);
+        for (size_t head = 0u; head < q.size(); ++head) {
+            const int32_t u = q[head];
+            for (int32_t e = row_ptr[u]; e < row_ptr[u + 1]; ++e) {
+                const int32_t v = col_idx[e];
+                if ((u == skip_u && v == skip_v) || (u == skip_v && v == skip_u)) continue;
+                if (blocked_v && (*blocked_v)[static_cast<size_t>(v)]) continue;
+                if (dist[static_cast<size_t>(v)] == -1) {
+                    dist[static_cast<size_t>(v)] = dist[static_cast<size_t>(u)] + 1;
+                    q.push_back(v);
+                }
+            }
+        }
+    };
+
+    {
+        constexpr int32_t kN = 20;
+        const std::vector<std::pair<int32_t, int32_t>> edges = {
+            {0, 1}, {1, 2}, {2, 0},
+            {2, 3}, {3, 4}, {4, 5}, {5, 2},
+            {5, 6},
+            {6, 7}, {7, 8}, {8, 6}, {6, 9}, {7, 9}, {8, 9},
+            {0, 10}, {10, 11}, {10, 12}, {12, 13},
+            {9, 14}, {14, 15},
+            {16, 17}, {17, 18}, {18, 16}, {18, 19}
+        };
+        std::vector<int32_t> row_ptr, col_idx;
+        build_csr(kN, edges, row_ptr, col_idx);
+
+        algo_core::BlockCutTree<4u> bct;
+        bct.Reserve(kN, static_cast<int32_t>(col_idx.size()));
+        bct.Build(kN, row_ptr.data(), col_idx.data());
+
+        CHECK(bct.NumNodes() == kN, "BlockCutTree NumNodes exact");
+        CHECK(bct.NumComponents() == 2, "BlockCutTree detects 2 connected components");
+        CHECK(bct.SameComponent(0, 15) && bct.SameComponent(16, 19) && !bct.SameComponent(0, 16),
+              "BlockCutTree component membership exact");
+
+        auto count_components_without = [&](int32_t rem_v) -> int32_t {
+            std::vector<uint8_t> blocked(static_cast<size_t>(kN), 0u);
+            if (rem_v >= 0) blocked[static_cast<size_t>(rem_v)] = 1u;
+            std::vector<uint8_t> vis(static_cast<size_t>(kN), 0u);
+            std::vector<int32_t> d;
+            int32_t comps = 0;
+            for (int32_t s = 0; s < kN; ++s) {
+                if (blocked[static_cast<size_t>(s)] || vis[static_cast<size_t>(s)]) continue;
+                ++comps;
+                bfs_dist(kN, row_ptr, col_idx, s, -1, -1, &blocked, d);
+                for (int32_t v = 0; v < kN; ++v) {
+                    if (d[static_cast<size_t>(v)] >= 0) vis[static_cast<size_t>(v)] = 1u;
+                }
+            }
+            return comps;
+        };
+        const int32_t base_comps = count_components_without(-1);
+        for (int32_t u = 0; u < kN; ++u) {
+            const bool oracle_art = (count_components_without(u) > base_comps);
+            CHECK(bct.IsArticulation(u) == oracle_art, "BlockCutTree articulation point matches BFS oracle");
+        }
+
+        std::vector<int32_t> d;
+        for (int32_t u = 0; u < kN; ++u) {
+            for (int32_t e = row_ptr[u]; e < row_ptr[u + 1]; ++e) {
+                const int32_t v = col_idx[e];
+                bfs_dist(kN, row_ptr, col_idx, u, u, v, nullptr, d);
+                const bool oracle_bridge = (d[static_cast<size_t>(v)] < 0);
+                CHECK(bct.IsBridge(e) == oracle_bridge, "BlockCutTree bridge matches BFS oracle");
+                CHECK(bct.EdgeBcc(e) >= 0 && bct.EdgeBcc(e) < bct.NumBcc(), "BlockCutTree EdgeBcc in range");
+            }
+        }
+
+        std::mt19937 rng(0xBC712026u);
+        const int32_t n_art = bct.NumArticulations();
+        for (int trial = 0; trial < 32; ++trial) {
+            algo_core::BlockCutTree<4u>::ArtBitMask bmask{};
+            std::vector<uint8_t> blocked(static_cast<size_t>(kN), 0u);
+            for (int32_t aid = 0; aid < n_art; ++aid) {
+                if ((rng() % 3u) == 0u) {
+                    bmask.Set(static_cast<uint32_t>(aid));
+                    blocked[static_cast<size_t>(bct.ArtVertex(aid))] = 1u;
+                }
+            }
+            for (int32_t u = 0; u < kN; ++u) {
+                for (int32_t v = u; v < kN; ++v) {
+                    std::vector<uint8_t> blocked_excl = blocked;
+                    blocked_excl[static_cast<size_t>(u)] = 0u;
+                    blocked_excl[static_cast<size_t>(v)] = 0u;
+                    bfs_dist(kN, row_ptr, col_idx, u, -1, -1, &blocked_excl, d);
+                    const bool oracle_sep_excl = (d[static_cast<size_t>(v)] < 0);
+                    CHECK(bct.IsSeparatedByBlockedArts(u, v, bmask, false) == oracle_sep_excl,
+                          "BlockCutTree IsSeparatedByBlockedArts(excl) matches BFS");
+
+                    bfs_dist(kN, row_ptr, col_idx, u, -1, -1, &blocked, d);
+                    const bool oracle_sep_incl = (d[static_cast<size_t>(v)] < 0);
+                    CHECK(bct.IsSeparatedByBlockedArts(u, v, bmask, true) == oracle_sep_incl,
+                          "BlockCutTree IsSeparatedByBlockedArts(incl) matches BFS");
+                }
+            }
+        }
+
+        uint8_t is_core[kN]{};
+        int32_t core_root[kN]{};
+        int32_t pdist[kN]{};
+        int32_t pparent[kN]{};
+        int32_t c_cnt = 0, p_cnt = 0;
+        algo_core::BlockCutTree<4u>::PeelBridgePendants(
+            kN, row_ptr.data(), col_idx.data(), is_core, core_root, pdist, pparent, &c_cnt, &p_cnt);
+        const auto cti = bct.GetCoreTreeInfo();
+        CHECK(c_cnt == cti.core_count && p_cnt == cti.pendant_count && c_cnt + p_cnt == kN,
+              "PeelBridgePendants counts match CoreTreeInfo");
+        CHECK(p_cnt == 7 && c_cnt == 13, "PeelBridgePendants exact pendant/core partition");
+        for (int32_t u = 0; u < kN; ++u) {
+            CHECK(is_core[u] == cti.is_core[u] && core_root[u] == cti.core_root[u] &&
+                  pdist[u] == cti.pendant_dist[u] && pparent[u] == cti.pendant_parent[u],
+                  "PeelBridgePendants static matches member BuildCoreTree");
+            bfs_dist(kN, row_ptr, col_idx, u, -1, -1, nullptr, d);
+            CHECK(d[static_cast<size_t>(core_root[u])] == pdist[u],
+                  "PeelBridgePendants pendant_dist matches BFS distance to core_root");
+            if (!is_core[u]) {
+                CHECK(pparent[u] >= 0 && is_core[core_root[u]] == 1u, "Pendant attaches to valid core root");
+                bfs_dist(kN, row_ptr, col_idx, u, u, pparent[u], nullptr, d);
+                CHECK(d[static_cast<size_t>(core_root[u])] < 0,
+                      "Removing pendant_parent edge disconnects pendant from core_root");
+            } else {
+                CHECK(core_root[u] == u && pdist[u] == 0, "Core vertex has self root and dist 0");
+            }
+        }
+        bfs_dist(kN, row_ptr, col_idx, 11, -1, -1, nullptr, d);
+        CHECK(bct.PendantTreeDist(11, 13) == d[13], "BlockCutTree PendantTreeDist matches BFS");
+    }
+
+    {
+        auto verify_graph_coloring = [&](int32_t n, const std::vector<int32_t>& row_ptr,
+                                         const std::vector<int32_t>& col_idx, bool is_grid) {
+            algo_core::GraphColoringWorkspace ws;
+            ws.Reserve(n, static_cast<int32_t>(col_idx.size()));
+            algo_core::GraphColoringResult d1_a, d1_b, d2_a, d2_b;
+            algo_core::ComputeDistance1Coloring(n, row_ptr.data(), col_idx.data(), d1_a, ws);
+            algo_core::ComputeDistance1Coloring(n, row_ptr.data(), col_idx.data(), d1_b);
+            algo_core::ComputeDistance2Coloring(n, row_ptr.data(), col_idx.data(), d2_a, ws);
+            algo_core::ComputeDistance2Coloring(n, row_ptr.data(), col_idx.data(), d2_b);
+
+            CHECK(algo_core::VerifyDistance1Valid(n, row_ptr.data(), col_idx.data(), d1_a),
+                  "ComputeDistance1Coloring valid");
+            CHECK(algo_core::VerifyDistance2Valid(n, row_ptr.data(), col_idx.data(), d2_a),
+                  "ComputeDistance2Coloring valid");
+            CHECK(d1_a.num_colors == d1_b.num_colors && d1_a.vertex_color == d1_b.vertex_color &&
+                  d1_a.color_offsets == d1_b.color_offsets && d1_a.color_vertices == d1_b.color_vertices,
+                  "ComputeDistance1Coloring canonical determinism");
+            CHECK(d2_a.num_colors == d2_b.num_colors && d2_a.vertex_color == d2_b.vertex_color &&
+                  d2_a.color_offsets == d2_b.color_offsets && d2_a.color_vertices == d2_b.color_vertices,
+                  "ComputeDistance2Coloring canonical determinism");
+            if (is_grid) {
+                CHECK(d1_a.num_colors >= 2 && d1_a.num_colors <= 4, "8x8 grid D1 chromatic bound");
+                CHECK(d2_a.num_colors >= 5 && d2_a.num_colors <= 8, "8x8 grid D2 chromatic bound");
+            }
+            if (col_idx.size() >= 2u) {
+                auto bad_d1 = d1_a.vertex_color;
+                bad_d1[col_idx[0]] = bad_d1[0];
+                CHECK(!algo_core::VerifyDistance1Valid(n, row_ptr.data(), col_idx.data(), bad_d1.data(), d1_a.num_colors),
+                      "VerifyDistance1Valid rejects adjacent collision");
+                if (row_ptr[1] - row_ptr[0] >= 2) {
+                    auto bad_d2 = d2_a.vertex_color;
+                    bad_d2[col_idx[1]] = bad_d2[col_idx[0]];
+                    CHECK(!algo_core::VerifyDistance2Valid(n, row_ptr.data(), col_idx.data(), bad_d2.data(), d2_a.num_colors),
+                          "VerifyDistance2Valid rejects distance-2 collision");
+                }
+            }
+        };
+
+        std::vector<std::pair<int32_t, int32_t>> grid_edges;
+        for (int32_t r = 0; r < 8; ++r) {
+            for (int32_t c = 0; c < 8; ++c) {
+                const int32_t u = r * 8 + c;
+                if (c + 1 < 8) grid_edges.push_back({u, u + 1});
+                if (r + 1 < 8) grid_edges.push_back({u, u + 8});
+            }
+        }
+        std::vector<int32_t> g_rp, g_ci;
+        build_csr(64, grid_edges, g_rp, g_ci);
+        verify_graph_coloring(64, g_rp, g_ci, true);
+
+        std::mt19937 rng(0xC0104202u);
+        std::vector<std::pair<int32_t, int32_t>> sp_edges;
+        for (int32_t i = 0; i < 320; ++i) {
+            sp_edges.push_back({static_cast<int32_t>(rng() % 128u), static_cast<int32_t>(rng() % 128u)});
+        }
+        std::vector<int32_t> s_rp, s_ci;
+        build_csr(128, sp_edges, s_rp, s_ci);
+        verify_graph_coloring(128, s_rp, s_ci, false);
+    }
+
+    {
+        std::mt19937 rng(0xB001EA41u);
+        for (uint32_t d : {0u, 1u, 4u, 8u}) {
+            const size_t n = size_t{1} << d;
+            std::vector<int64_t> orig(n);
+            for (size_t i = 0u; i < n; ++i) orig[i] = static_cast<int64_t>(rng() % 201u) - 100LL;
+
+            std::vector<int64_t> sub = orig;
+            CHECK(algo_core::FastZetaSubset(std::span<int64_t>(sub)), "FastZetaSubset succeeds");
+            for (size_t mask = 0u; mask < n; ++mask) {
+                int64_t sum = 0;
+                for (size_t j = 0u; j < n; ++j) {
+                    if ((j & mask) == j) sum += orig[j];
+                }
+                CHECK(sub[mask] == sum, "FastZetaSubset exact parity vs brute force");
+            }
+            CHECK(algo_core::FastMobiusSubset(std::span<int64_t>(sub)), "FastMobiusSubset succeeds");
+            CHECK(sub == orig, "FastZetaSubset + FastMobiusSubset exact round-trip");
+
+            std::vector<int64_t> sup = orig;
+            CHECK(algo_core::FastZetaSuperset(std::span<int64_t>(sup)), "FastZetaSuperset succeeds");
+            for (size_t mask = 0u; mask < n; ++mask) {
+                int64_t sum = 0;
+                for (size_t j = 0u; j < n; ++j) {
+                    if ((j & mask) == mask) sum += orig[j];
+                }
+                CHECK(sup[mask] == sum, "FastZetaSuperset exact parity vs brute force");
+            }
+            CHECK(algo_core::FastMobiusSuperset(std::span<int64_t>(sup)), "FastMobiusSuperset succeeds");
+            CHECK(sup == orig, "FastZetaSuperset + FastMobiusSuperset exact round-trip");
+        }
+
+        constexpr uint32_t kConvDim = 6u;
+        constexpr size_t kConvN = size_t{1} << kConvDim;
+        std::vector<int64_t> a(kConvN), b(kConvN), out_or(kConvN), out_and(kConvN), scratch(kConvN);
+        std::vector<int64_t> exp_or(kConvN, 0), exp_and(kConvN, 0), out_self_or(kConvN), exp_self_or(kConvN, 0);
+        for (size_t i = 0u; i < kConvN; ++i) {
+            a[i] = static_cast<int64_t>(rng() % 31u) - 15LL;
+            b[i] = static_cast<int64_t>(rng() % 31u) - 15LL;
+        }
+        for (size_t i = 0u; i < kConvN; ++i) {
+            for (size_t j = 0u; j < kConvN; ++j) {
+                exp_or[i | j]      += a[i] * b[j];
+                exp_and[i & j]     += a[i] * b[j];
+                exp_self_or[i | j] += a[i] * a[j];
+            }
+        }
+        CHECK(algo_core::OrConvolution(std::span<const int64_t>(a), std::span<const int64_t>(b),
+                                       std::span<int64_t>(out_or), std::span<int64_t>(scratch)),
+              "OrConvolution(span+scratch) succeeds");
+        CHECK(out_or == exp_or, "OrConvolution exact parity vs brute force");
+        CHECK(algo_core::OrConvolution(a.data(), a.data(), out_self_or.data(), kConvDim),
+              "OrConvolution(self) succeeds");
+        CHECK(out_self_or == exp_self_or, "OrConvolution(self) exact parity vs brute force");
+        CHECK(algo_core::AndConvolution(std::span<const int64_t>(a), std::span<const int64_t>(b),
+                                        std::span<int64_t>(out_and)),
+              "AndConvolution(span) succeeds");
+        CHECK(out_and == exp_and, "AndConvolution exact parity vs brute force");
+
+        int64_t bad3[3] = {1, 2, 3};
+        CHECK(!algo_core::FastZetaSubset(std::span<int64_t>(bad3)), "Boolean lattice rejects non-pow2 span");
+        CHECK(!algo_core::FastZetaSubset(bad3, algo_core::kMaxLatticeDim + 1u), "Boolean lattice rejects d > kMaxLatticeDim");
+    }
+
+    {
+        std::mt19937_64 rng(0x5AE17E01ULL);
+
+        algo_core::SpernerAntichainPruner<64u, 16u> sp;
+        sp.Reset();
+        CHECK(sp.AddFailingCore(0b10110ULL), "AddFailingCore multi-core 1");
+        CHECK(sp.AddFailingCore(0b11000ULL), "AddFailingCore multi-core 2");
+        CHECK(!sp.AddFailingCore(0b11110ULL), "Superset core rejected by antichain");
+        CHECK(sp.AddFailingCore(0b00110ULL), "Stricter subset core subsumes superset");
+        CHECK(sp.VerifyAntichainInvariant(), "SpernerAntichainPruner invariant after multi-core subsumption");
+        CHECK(sp.IsPruned(0b00111ULL) && sp.IsPruned(0b11001ULL) && !sp.IsPruned(0b01011ULL),
+              "SpernerAntichainPruner multi-core IsPruned exact");
+        CHECK(sp.RecordFailedAtom(1u), "RecordFailedAtom(1) succeeds");
+        CHECK(sp.VerifyAntichainInvariant() && sp.MultiCoreCount() == 1u,
+              "RecordFailedAtom drops subsumed multi-core");
+
+        std::vector<uint64_t> rule_masks(256u, 0ULL);
+        for (uint32_t r = 0u; r < 256u; ++r) {
+            const uint32_t k = 2u + static_cast<uint32_t>(rng() % 5u);
+            uint64_t m = 0ULL;
+            for (uint32_t j = 0u; j < k; ++j) m |= (1ULL << (rng() % 32u));
+            rule_masks[r] = m;
+        }
+        uint64_t sp_evals = 0u, sp_brute_evals = 0u;
+        for (int trial = 0; trial < 64; ++trial) {
+            const uint64_t entity = rng() & 0xFFFFFFFFULL;
+            sp.Reset();
+            for (uint32_t r = 0u; r < 256u; ++r) {
+                const uint64_t rm = rule_masks[r];
+                bool brute_ok = true;
+                uint64_t tmp = rm;
+                while (tmp) {
+                    const uint32_t bit = eng::algo::bits::Ctz64(tmp);
+                    tmp &= (tmp - 1ULL);
+                    ++sp_brute_evals;
+                    if (((entity >> bit) & 1ULL) == 0ULL) { brute_ok = false; break; }
+                }
+
+                bool pruned_ok = true;
+                if (sp.IsPruned(rm)) {
+                    pruned_ok = false;
+                } else {
+                    uint64_t t2 = rm;
+                    while (t2) {
+                        const uint32_t bit = eng::algo::bits::Ctz64(t2);
+                        t2 &= (t2 - 1ULL);
+                        ++sp_evals;
+                        if (((entity >> bit) & 1ULL) == 0ULL) {
+                            sp.RecordFailedAtom(bit);
+                            pruned_ok = false;
+                            break;
+                        }
+                    }
+                }
+                CHECK(pruned_ok == brute_ok, "SpernerAntichainPruner sweep exact parity vs brute force");
+            }
+            CHECK(sp.VerifyAntichainInvariant(), "SpernerAntichainPruner invariant after sweep");
+        }
+        CHECK(sp_evals * 4u < sp_brute_evals, "SpernerAntichainPruner achieves >4x atom eval reduction");
+
+        constexpr uint32_t kNumAtoms = 48u;
+        constexpr uint32_t kNumRules = 512u;
+        algo_core::PrefixFactoredRuleTrie trie;
+        algo_core::VerticalBitsetIndex vbi;
+        std::vector<std::vector<uint32_t>> raw_rules(kNumRules);
+        for (uint32_t a = 0u; a < kNumAtoms; ++a) {
+            trie.SetAtomCost(a, 1u + (a % 7u));
+        }
+        for (uint32_t r = 0u; r < kNumRules; ++r) {
+            if (r == 0u) {
+                raw_rules[r] = {};
+            } else {
+                const uint32_t k = 2u + static_cast<uint32_t>(rng() % 5u);
+                std::vector<uint32_t> reqs;
+                reqs.push_back(static_cast<uint32_t>(rng() % 8u));
+                for (uint32_t j = 1u; j < k; ++j) {
+                    reqs.push_back(static_cast<uint32_t>(rng() % kNumAtoms));
+                }
+                std::sort(reqs.begin(), reqs.end());
+                reqs.erase(std::unique(reqs.begin(), reqs.end()), reqs.end());
+                raw_rules[r] = std::move(reqs);
+            }
+            CHECK(trie.AddRule(raw_rules[r]) == r, "PrefixFactoredRuleTrie rule ID sequential");
+            CHECK(vbi.AddRule(raw_rules[r]) == r, "VerticalBitsetIndex rule ID sequential");
+        }
+        trie.Finalize();
+        vbi.Finalize();
+
+        algo_core::PrefixFactoredRuleTrie::EvalScratch scratch;
+        scratch.Reserve(trie.ActiveAtomCount(), trie.MaxDepth());
+        uint64_t trie_evals = 0u, brute_evals = 0u;
+        for (int trial = 0; trial < 100; ++trial) {
+            const uint64_t entity_bits = rng() & ((1ULL << kNumAtoms) - 1ULL);
+            uint32_t atom_hits[kNumAtoms]{};
+            std::vector<uint32_t> got_trie, got_scratch, got_vbi, exp_rules;
+            trie.EvaluateEach(
+                [&](uint32_t aid) noexcept -> bool {
+                    ++atom_hits[aid];
+                    ++trie_evals;
+                    return ((entity_bits >> aid) & 1ULL) != 0ULL;
+                },
+                [&](uint32_t rid) { got_trie.push_back(rid); });
+            for (uint32_t a = 0u; a < kNumAtoms; ++a) {
+                CHECK(atom_hits[a] <= 1u, "PrefixFactoredRuleTrie evaluates every atom at most once");
+            }
+            trie.EvaluateEachWithScratch(
+                [&](uint32_t aid) noexcept -> bool { return ((entity_bits >> aid) & 1ULL) != 0ULL; },
+                [&](uint32_t rid) { got_scratch.push_back(rid); },
+                scratch);
+            vbi.QuerySatisfied(&entity_bits, 1u, got_vbi);
+
+            for (uint32_t r = 0u; r < kNumRules; ++r) {
+                bool ok = true;
+                for (uint32_t aid : raw_rules[r]) {
+                    ++brute_evals;
+                    if (((entity_bits >> aid) & 1ULL) == 0ULL) { ok = false; break; }
+                }
+                if (ok) exp_rules.push_back(r);
+            }
+            std::sort(got_trie.begin(), got_trie.end());
+            std::sort(got_scratch.begin(), got_scratch.end());
+            std::sort(got_vbi.begin(), got_vbi.end());
+            CHECK(got_trie == exp_rules, "PrefixFactoredRuleTrie EvaluateEach exact parity vs brute force");
+            CHECK(got_scratch == exp_rules, "PrefixFactoredRuleTrie EvaluateEachWithScratch exact parity");
+            CHECK(got_vbi == exp_rules, "VerticalBitsetIndex exact parity vs brute force");
+        }
+        CHECK(trie_evals * 5u < brute_evals, "PrefixFactoredRuleTrie achieves >5x eval cut vs brute force");
+    }
+
+    std::printf("[PASS] algo_core combinatorial primitives (BlockCutTree + GraphColoring D1/D2 + BooleanLattice Zeta/Mobius/Conv + SpernerAntichainPruner/PrefixFactoredRuleTrie) verified\n");
+}
+
 
 }
 
@@ -2121,6 +2543,7 @@ int main() {
     TestNewSharedSdkPrimitives();
     TestWaveBPrimitives();
     TestWaveCPrimitives();
+    TestCombinatorialAlgoCore();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);
