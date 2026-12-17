@@ -496,7 +496,6 @@ bool ExtractEventTier0Cert(const uint8_t* ev, void* live_scope, EventCacheSlot& 
     return perm_false;
 }
 
-// Fast read-only witness kinds; if witness passes, evaluate unmodified trigger in original order (0 reordering on TRUE, 0 OOS risk).
 enum WitnessKind : uint8_t {
     WK_NONE        = 0,
     WK_PROV_FLAG   = 1,
@@ -569,15 +568,6 @@ __forceinline bool EvalProvModDirect(void* ch, void* scope) {
     return ProvHasModDef(prov, mod_def);
 }
 
-// ============================================================================
-// HasCountryModifier O(1) Per-Country 256-bit Bloom Cache
-// 100% mathematically sound (zero false negatives):
-//   - List 1 (ctry+0x1F0): single engine inserter 0x3283C0 hooked -> bumps g_ctry_mod_bloom_gen[cid]
-//   - List 2 (ctry+0x220): single engine updater 0x2EC1D0 hooked -> bumps g_ctry_mod_bloom_gen[cid]
-//   - Session reset / day tick bumps g_ctry_mod_bloom_epoch
-//   - Stamp also validates (h1, t1, c1, h2, t2, c2) under lock-free seqlock
-//   - On Bloom hit or contention -> exact list walk!
-// ============================================================================
 struct alignas(64) CtryModBloomSlot {
     static constexpr uint32_t kFlatCap = 128u;
     std::atomic<uint32_t> seq{0};
@@ -741,7 +731,6 @@ __forceinline bool HasCountryModifierFast(const uint8_t* country, void* mod_def)
         }
     }
 
-    // Rebuild Bloom filter + flat contiguous void* array while simultaneously searching for mod_def (single walk!).
     uint32_t expected = sq1 & ~1u;
     if (!sl.seq.compare_exchange_strong(expected, expected + 1u, std::memory_order_acq_rel)) {
         return WalkCountryModListsExact(country, mod_def);
@@ -939,7 +928,6 @@ __forceinline bool EvalPureWitnessChild(void* ch, uint8_t kind, void* scope) {
         if (!arr || !arr[0]) return true;
         uint8_t ik = ClassifyPureWitnessLeaf(arr[0]);
         if (ik == WK_NONE) return true;
-        // Never false-reject on missing read scope for check_variable inside NOT
         if (ik == WK_CHECK_VAR || ik == WK_ISEQ_VAR) {
             void* cv = nullptr;
             if (!ResolveReadScope(scope, cv) || !cv) return true;
@@ -1355,9 +1343,6 @@ bool CheckAllReformsValidReadOnly(void* gov_void, uint64_t country_tag);
 bool EvalEstateIsValidFast(void* estate_void, uint64_t tag, bool& out_used_fast, bool& out_kswi_rejected);
 void __fastcall DetourEstateUpdatePriv(void* est_void, uint64_t tag, uint8_t flag_r8);
 
-// + J2d: 100% bit-exact daily (a2 == 0 && a3 == 0) AND monthly empty-estate
-// (a2 != 0 && a3 == 0 && total <= 1 && n_est == 0 && ctry+0x1280->+0x78->+0x10 == nullptr)
-// live-country UpdateEstates fast-path. Proven from eu4.exe +0x37C730..+0x37D690.
 static bool TryDailyUpdEstatesFastPath(void* ctry_void, uint8_t a2) {
     if (!ctry_void || eu4::RVA_g_EstateDb == 0u ||
         !g_orig_estate_is_valid || !g_orig_estate_update_priv || !g_orig_validate_reforms) {
@@ -1384,9 +1369,6 @@ static bool TryDailyUpdEstatesFastPath(void* ctry_void, uint8_t a2) {
     const size_t n_est = (ee > eb) ? ((ee - eb) / 0xA8u) : 0u;
 
     if (a2 != 0u) {
-        // Monthly fast-path: proven from +0x37C8AE->+0x37CB59->+0x37CF12->+0x37D357->+0x37D426->+0x37D668:
-        // when total <= 1, n_est == 0, and ctry+0x1280->+0x78->+0x10 == nullptr, vanilla skips loyalty drift
-        // & coup check completely and does nothing else after ValidateReforms.
         if (total > 1 || n_est != 0u) return false;
         const auto* p1 = *reinterpret_cast<const uint8_t* const*>(c + 0x1280u);
         const auto* p2 = p1 ? *reinterpret_cast<const uint8_t* const*>(p1 + 0x78u) : nullptr;
@@ -1396,19 +1378,16 @@ static bool TryDailyUpdEstatesFastPath(void* ctry_void, uint8_t a2) {
 
     const uint64_t tag = *reinterpret_cast<const uint64_t*>(c + 0x20u);
 
-    // Step 1: Read-only reform validation (zero mutations on failure -> bail to vanilla).
     if (!CheckAllReformsValidReadOnly(gov_ref + 0x38u, tag)) {
         return false;
     }
 
     if (a2 != 0u) {
-        // Re-verify empty estates post-check (total <= 1 && n_est == 0 && no coup check).
         HOT_INC(g_valref_fast);
         HOT_INC(g_upd_estates_daily_fast);
         return true;
     }
 
-    // Snapshot owned estate definitions into L1 stack buffer for O(n_est) compare.
     void* owned_defs[32];
     const bool use_stack_defs = (n_est <= 32u);
     if (use_stack_defs) {
@@ -1417,7 +1396,6 @@ static bool TryDailyUpdEstatesFastPath(void* ctry_void, uint8_t a2) {
         }
     }
 
-    // Step 2: Verify every estate definition i = 1..total-1 matches current membership.
     for (int32_t i = 1; i < total; ++i) {
         void* est_def = arr_beg[i];
         if (!est_def) return false;
@@ -1437,11 +1415,10 @@ static bool TryDailyUpdEstatesFastPath(void* ctry_void, uint8_t a2) {
             }
         }
         if (is_valid != has_est) {
-            return false; // Estate gained or lost -> bail to vanilla with 0 mutations!
+            return false;
         }
     }
 
-    // All reforms valid & estate membership unchanged -> commit valref fast count and update privileges in-place.
     HOT_INC(g_valref_fast);
     for (size_t k = 0; k < n_est; ++k) {
         uint8_t* ecur = *reinterpret_cast<uint8_t* const*>(c + 0x21B0u) + k * 0xA8u;
@@ -1452,9 +1429,6 @@ static bool TryDailyUpdEstatesFastPath(void* ctry_void, uint8_t a2) {
 }
 
 void __fastcall DetourCtryUpdEstates(void* ctry_void, uint8_t a2, uint8_t a3) {
-    // 100% bit-exact dead-country empty-estates early return (proven from 0x37C773->0x37D32C->0x37D426->0x37D668).
-    // 100% bit-exact live-country has_no_estates + empty-estates early return (proven from 0x37C7ED->0x7B2940->0x37C8C0->0x723120->0x37D668).
-    // Avoids estate loop, std::map alloc/free, and spurious g_ai_fm_epoch invalidation on zero-estate countries!
     if (!g_cfg.verify_mode && ctry_void != nullptr) {
         const auto* c = reinterpret_cast<const uint8_t*>(ctry_void);
         const bool estates_empty = (*reinterpret_cast<const uintptr_t*>(c + 0x21B0u) ==
@@ -1475,12 +1449,8 @@ void __fastcall DetourCtryUpdEstates(void* ctry_void, uint8_t a2, uint8_t a3) {
             } else if (g_fn_gov_no_estates != nullptr && g_orig_validate_reforms != nullptr) {
                 uint8_t* gov_ref = *reinterpret_cast<uint8_t* const*>(c + 0x1420u);
                 if (gov_ref != nullptr && g_fn_gov_no_estates(gov_ref + 0x38u, 0)) {
-                    // Run exact vanilla Gov_7B2940 reform validation first (may remove invalid reforms).
                     const uint64_t tag = *reinterpret_cast<const uint64_t*>(c + 0x20u);
                     DetourValidateReforms(gov_ref + 0x38u, tag, 0u, 1u);
-                    // Re-verify post-validation: gov_ref valid, estates still empty, still has_no_estates.
-                    // Because CEstate::IsValid (+0x723120) checks g_fn_gov_no_estates on entry and returns false,
-                    // and CCountry_FindEstate (+0x37BF20) returns nullptr on empty estates, vanilla does nothing else.
                     gov_ref = *reinterpret_cast<uint8_t* const*>(c + 0x1420u);
                     if (gov_ref != nullptr &&
                         *reinterpret_cast<const uintptr_t*>(c + 0x21B0u) == *reinterpret_cast<const uintptr_t*>(c + 0x21B8u) &&
@@ -2188,7 +2158,6 @@ static bool IsPureLocalReformTrig(void* trig, int depth, ReformExactDeps& out) n
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(trig);
     const auto* tr = reinterpret_cast<const uint8_t*>(trig);
 
-    // Composite triggers (includes AND, custom_trigger_tooltip, hidden_trigger via IsAndTriggerVtbl, OR, NOT, AndBoolWrap)
     if (IsAndTriggerVtbl(vt) || vt == g_vtbl_or || vt == g_vtbl_not || vt == g_vtbl_and_bool_wrap) {
         auto* arr = *reinterpret_cast<void* const* const*>(tr + 0x08);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(tr + 0x14);
@@ -2199,8 +2168,6 @@ static bool IsPureLocalReformTrig(void* trig, int depth, ReformExactDeps& out) n
         return true;
     }
 
-    // Scope-switch triggers for overlord = { is_revolutionary = ... } (0x2CB6)
-    // and capital_scope = { province_group/area/region/superregion/continent/check_variable/is_variable_equal } (0x2A01).
     if (vt == (g_eu4_base + eu4::RVA_Vtbl_ScopeSwitchTrig) && depth < 8) {
         const auto* td = *reinterpret_cast<const uint8_t* const*>(tr + 0x68);
         if (!td || td[0x213] != 0u) return false;
@@ -2208,14 +2175,14 @@ static bool IsPureLocalReformTrig(void* trig, int depth, ReformExactDeps& out) n
         auto* arr = *reinterpret_cast<void* const* const*>(tr + 0x08);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(tr + 0x14);
         if (cnt < 0 || cnt > 64 || (cnt > 0 && !arr)) return false;
-        if (tok == 0x2CB6) { // overlord
+        if (tok == 0x2CB6) {
             for (int32_t i = 0; i < cnt; ++i) {
                 if (!IsPureOverlordSubTrig(arr[i], depth + 1)) return false;
             }
             out.deps |= kReformDepOverlordRev;
             return true;
         }
-        if (tok == 0x2A01) { // capital_scope
+        if (tok == 0x2A01) {
             for (int32_t i = 0; i < cnt; ++i) {
                 if (!IsPureCapitalSubTrig(arr[i], depth + 1, out)) return false;
             }
@@ -2225,7 +2192,6 @@ static bool IsPureLocalReformTrig(void* trig, int depth, ReformExactDeps& out) n
         return false;
     }
 
-    // Session-constant & core scalar-fingerprinted country/gov leaves (all fields verified in eu4.exe 1.37.5.0).
     if (vt == g_vtbl_trig_always ||
         vt == (g_eu4_base + eu4::RVA_Vtbl_HasDlcTrig) ||
         vt == g_vtbl_trig_gov_ref ||
@@ -2475,7 +2441,6 @@ __forceinline void GetOrCacheGovReform(void* ref_void, CompiledTrigger*& ct_pot,
             return;
         }
     }
-    // Fallback if all 8 probe slots are occupied: compute uncached.
     auto* rb = reinterpret_cast<uint8_t*>(ref_void);
     const int32_t cnt1 = *reinterpret_cast<const int32_t*>(rb + 0x1C4);
     if (cnt1 <= 0) { cres_pot = 2; ct_pot = nullptr; }
@@ -2508,8 +2473,8 @@ struct ReformValidMemoSlot {
     uint64_t        mod_hash       = 0;
     uint64_t        inst_hash      = 0;
     uint64_t        idea_hash      = 0;
-    uint64_t        pure_mask      = 0; // Bit k = 1 iff enacted reform k is pure_local (or skipped rb[0x58]!=0) and passed!
-    uint64_t        flag_epoch     = 0; // Packed (g_global_flag_epoch << 32) | g_ctry_flag_mut_epoch
+    uint64_t        pure_mask      = 0;
+    uint64_t        flag_epoch     = 0;
     uint32_t        var_epoch      = 0;
     int32_t         gov_rank       = 0;
     int32_t         absolutism     = 0;
@@ -2598,7 +2563,6 @@ bool CheckAllReformsValidReadOnly(void* gov_void, uint64_t country_tag) {
 
     const uint64_t mmask = dq_msz - 1ULL;
 
-    // Exact per-variable/per-flag/per-mod + overlord/capital_scope + dep-gated fingerprint memo.
     const int16_t cid = static_cast<int16_t>(country_tag >> 32);
     const uint8_t* ctry = nullptr;
     const uintptr_t* carr = nullptr;
@@ -2827,7 +2791,6 @@ bool CheckAllReformsValidReadOnly(void* gov_void, uint64_t country_tag) {
         }
     }
 
-    // Hoist EnsureImported once per country + direct ct->jit_fn invocation.
     if (!ctry_imported && rd_tbl && ctry) {
         EnsureImported(rd_tbl,
                        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ctry) + eu4::OFF_Country_Variables));

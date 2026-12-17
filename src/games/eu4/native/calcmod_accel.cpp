@@ -52,10 +52,8 @@ bool               g_dispatcher_installed = false;
 FnSlot   g_orig_slots[kNumSlots]{};
 FnSlot   g_active_slots[kNumSlots]{};
 
-// Read-hot daily epoch isolated onto its own 64B cache line (written once/day, read on every CalcMod call).
 alignas(64) std::atomic<uint32_t> g_day_epoch{1};
 
-// Write-hot telemetry counters isolated from read-mostly state.
 alignas(64) std::atomic<uint64_t> g_pass2_calls{0};
 std::atomic<uint64_t> g_slot4_fast{0};
 std::atomic<uint64_t> g_slot7_fast{0};
@@ -80,8 +78,6 @@ std::atomic<uint32_t> g_verify_logged{0};
     } \
 } while (0)
 
-// Thread-local per-(session, day) 22-DLC disabled modifier kind bitmask (for Slot 17 0x43F000 bypass).
-// Re-queried cleanly on every session/day change so SP->MP host DLC overrides & TLS state can never go stale.
 thread_local uint64_t tl_dlc_mask_session = 0;
 thread_local uint32_t tl_dlc_mask_day     = 0;
 thread_local uint32_t tl_dlc_disabled_mask = 0;
@@ -686,11 +682,11 @@ void __fastcall FastSlot82_Prof(SModContext* ctx) {
 
     int64_t c_low = (prof < max_low) ? prof : max_low;
     if (c_low < min_low) c_low = min_low;
-    int64_t r8 = (c_low << 15) / (max_low - min_low);
+    int64_t r8 = ((c_low - min_low) << 15) / (max_low - min_low);
 
     int64_t c_hi = (prof < max_hi) ? prof : max_hi;
     if (c_hi < min_hi) c_hi = min_hi;
-    int64_t rbx = (c_hi << 15) / (max_hi - min_hi);
+    int64_t rbx = ((c_hi - min_hi) << 15) / (max_hi - min_hi);
 
     int32_t low_scale  = static_cast<int32_t>(((kOneQ15 - r8) * 0x1F40000LL) >> 30);
     int32_t high_scale = static_cast<int32_t>((rbx * 0x1F40000LL) >> 30);
@@ -1103,6 +1099,7 @@ void RunFastSlot18Body(SModContext* ctx) {
                                 pass = EvalTriggerArray(p3 + 0x08, scope_buf);
                             }
                             if (pass) {
+                                tl_priv_scratch.FlushAndReset(dst_mod);
                                 int32_t inf_out = 0;
                                 int32_t* pinf = fn_get_inf(est, &inf_out, dst_mod);
                                 int32_t inf_scale = FixedDiv100(pinf ? *pinf : 0);
@@ -1327,8 +1324,6 @@ void __fastcall Run120Slots_Hook(SModContext* ctx) {
         return;
     }
 
-    // Exact proven-noop skip bitmask for 120-slot CalcModifiers dispatcher.
-    // Every skipped slot's first instructions in eu4.exe return immediately under these exact guards!
     uint64_t skip_lo = 0ULL;
     uint64_t skip_hi = 0ULL;
     const int32_t owned = *reinterpret_cast<const int32_t*>(c + 0x1344u);
@@ -1336,22 +1331,22 @@ void __fastcall Run120Slots_Hook(SModContext* ctx) {
     const uint8_t f2883 = c[0x2883u];
     const uint8_t atwar = c[0x289Bu];
 
-    if (f2883 == 0u)                                                 skip_lo |= (1ULL << 14); // 0x92EB90
-    if (*reinterpret_cast<const int32_t*>(c + 0x21A8u) == 0)         skip_lo |= (1ULL << 23); // 0x9304D0
-    if (is_dead || c[0x2891u] == 0u)                                 skip_lo |= (1ULL << 32); // 0x932990
-    if (c[0xD08u] == 0u || atwar == 0u)                              skip_lo |= (1ULL << 41); // 0x9338D0
-    if (owned <= 0)                                                  skip_lo |= (1ULL << 46); // 0x933B00
-    if (f2883 != 0u || atwar == 0u)                                  skip_lo |= (1ULL << 54); // 0x934590
+    if (f2883 == 0u)                                                 skip_lo |= (1ULL << 14);
+    if (*reinterpret_cast<const int32_t*>(c + 0x21A8u) == 0)         skip_lo |= (1ULL << 23);
+    if (is_dead || c[0x2891u] == 0u)                                 skip_lo |= (1ULL << 32);
+    if (c[0xD08u] == 0u || atwar == 0u)                              skip_lo |= (1ULL << 41);
+    if (owned <= 0)                                                  skip_lo |= (1ULL << 46);
+    if (f2883 != 0u || atwar == 0u)                                  skip_lo |= (1ULL << 54);
 
     const auto* tribal = *reinterpret_cast<const uint8_t* const*>(c + 0x9A78u);
     if (!tribal || *reinterpret_cast<void* const*>(tribal + 0x48u) == nullptr) {
-        skip_hi |= (1ULL << (70 - 64)); // 0x935FF0 -> 0x373BC0 (avoids shared_ptr atomic refcount!)
+        skip_hi |= (1ULL << (70 - 64));
     }
     if (*reinterpret_cast<void* const*>(c + 0x24C8u) == nullptr) {
-        skip_hi |= (1ULL << (105 - 64)); // 0x930510
+        skip_hi |= (1ULL << (105 - 64));
     }
     if (*reinterpret_cast<const uint64_t*>(c + 0x1A18u) == *reinterpret_cast<const uint64_t*>(c + 0x1A20u)) {
-        skip_hi |= (1ULL << (111 - 64)); // FastSlot111_Subjects
+        skip_hi |= (1ULL << (111 - 64));
     }
 
     for (uint32_t i = 0; i < 64u; ++i) {
@@ -1489,8 +1484,14 @@ void __fastcall Hook_ProvCalcS12(ProvCalcCtx* ctx) {
     const uint32_t cm_bump = eu4_simcache::GetCountryModGlobalBump();
     const uint32_t rel_ep  = g_mon_reloc_epoch.load(std::memory_order_acquire);
     const uint64_t ses_ep  = eu4_simcache::GetSessionEpoch();
+    uint64_t mon_pid_fp = 0xCBF29CE484222325ULL;
+    for (int32_t i = 0; i < mon_cnt; ++i) {
+        const uint32_t mp = *reinterpret_cast<const uint32_t*>(mon_arr + static_cast<size_t>(i) * 0x5E8u + 0x5E0u);
+        mon_pid_fp = (mon_pid_fp ^ mp) * 0x100000001B3ULL;
+    }
     const uint64_t cur_key = (ses_ep << 40) ^ (day_ep << 20) ^
-                             (static_cast<uint64_t>(cm_bump) ^ (static_cast<uint64_t>(rel_ep) * 0x9E3779B1ULL)) ^ 1ULL;
+                             (static_cast<uint64_t>(cm_bump) ^ (static_cast<uint64_t>(rel_ep) * 0x9E3779B1ULL)) ^
+                             mon_pid_fp ^ 1ULL;
     const uintptr_t arr_u  = reinterpret_cast<uintptr_t>(mon_arr);
 
     auto try_eval_snap = [&](const MonSpatialSnap* sp, bool& out_covered) -> int {
@@ -2370,8 +2371,6 @@ void __fastcall Hook_ProvCalcS22(ProvCalcCtx* ctx) {
     }
 }
 
-// ProvCalcS26 (+0x95FD00, slot 26 in ProvCalc36) — check owner_c+0x17C4 <= 0 FIRST,
-// bypassing DLC/TLS check + GetStaticModifiers() + virtual call [sm+0x410]->vtable+0x90!
 void __fastcall Hook_ProvCalcS26(ProvCalcCtx* ctx) {
     if (!ctx || !ctx->owner_c) {
         g_orig_prov_s26(ctx);
@@ -2391,8 +2390,6 @@ void __fastcall Hook_ProvCalcS26(ProvCalcCtx* ctx) {
     g_orig_prov_s26(ctx);
 }
 
-// ProvCalcS33 (+0x95F9A0, slot 33 in ProvCalc36) — read mod_id 0x0A directly
-// from ctx->pm+0x10 flat table (avoiding 0x8E6BD0 call) and early-out when val <= 0!
 void __fastcall Hook_ProvCalcS33(ProvCalcCtx* ctx) {
     if (!ctx || !ctx->pm || !ctx->prov || !fn_s33_a07320 || !eu4::RVA_g_ModDefTable) {
         g_orig_prov_s33(ctx);
@@ -2439,8 +2436,6 @@ void __fastcall Hook_ProvCalcS33(ProvCalcCtx* ctx) {
     g_orig_prov_s33(ctx);
 }
 
-// ProvCalc36[27] (+0x95FE20 -> +0xB44F50) — skip std::unordered_set heap alloc/free
-// when the small array count *(int32_t*)(rcx + 0x14) == 0 (proven 100% no-op in 0xB44F50!).
 using FnProvCalcS27 = void(__fastcall*)(void* list_obj, void* a2, void* a3, void* a4);
 FnProvCalcS27 g_orig_prov_s27      = nullptr;
 bool          g_prov_s27_installed = false;

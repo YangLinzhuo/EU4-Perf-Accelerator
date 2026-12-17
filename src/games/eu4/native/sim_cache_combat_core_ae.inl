@@ -1,10 +1,3 @@
-// EU4 Combat, Core History & AE Native Hooks (0-RVA, 100% bit-exact, 0-LSB OOS, Ironman/MP safe):
-//   1. Rebel Faction Short-Circuit Reorder (+0x0A855B0 -> +0x0AA7230)
-//   2. HRE Emperor Access Memo (+0x08275E0 -> +0x03BB250)
-//   3. CRegiment::CalcUnitTypeStrength (+0x0AE01D0) Lock-Free SeqlockRing Memo
-//   4. CProvince::GetLastCoreActivityDate (+0x09FA230) Top-Level SeqlockRing Memo
-//   5. CalcAggressiveExpansion (+0x0388880) Lock-Free SeqlockRing Front-End (bypasses 0x1581820 spinlock)
-
 using FnWnRebelShortCircuit   = void(__fastcall*)(void* mgr, void* ctry);
 using FnWnCalcTotalUnrest     = int32_t*(__fastcall*)(void* fac, int32_t* out_unrest);
 using FnWnRebelAddA85650      = void(__fastcall*)(void* mgr, void* fac, int32_t* zero_ptr);
@@ -43,10 +36,6 @@ alignas(64) std::atomic<uint64_t> g_wn_core_act_hits{0};
 alignas(64) std::atomic<uint64_t> g_wn_calc_ae_hits{0};
 alignas(64) std::atomic<uint64_t> g_wn_mismatches{0};
 
-// ============================================================================
-// N6: Rebel Faction Short-Circuit Reorder (+0x0A855B0 -> +0x0AA7230)
-// Verified 100% pure read-only 0xAA7230; check fac+0x148 < 100000 BEFORE CalcTotalUnrest!
-// ============================================================================
 void __fastcall Hook_WnRebelShortCircuit(void* mgr, void* ctry) {
     if (!mgr || !ctry || !fn_wn_calc_total_unrest || !fn_wn_rebel_add) {
         g_orig_wn_rebel_sc(mgr, ctry);
@@ -80,14 +69,10 @@ void __fastcall Hook_WnRebelShortCircuit(void* mgr, void* ctry) {
     }
 }
 
-// ============================================================================
-// N7a: HRE Emperor Access Memo (+0x08275E0 -> +0x03BB250)
-// Pure per-call memo with cycle guard; 0x03BB250 is non-leaf (standard Win64 ABI).
-// ============================================================================
 struct HreAccMemoFrame {
     HreAccMemoFrame* prev       = nullptr;
     uint64_t         active_tag = 0;
-    uint8_t          state[8192]{}; // 0=unseen, 1=false, 2=true, 3=in_progress
+    uint8_t          state[8192]{};
 };
 thread_local HreAccMemoFrame* tl_wn_hre_memo = nullptr;
 
@@ -147,9 +132,6 @@ uint8_t __fastcall Hook_WnHasMilAccessOv(void* ctry, uint64_t other_tag) {
     return res;
 }
 
-// ============================================================================
-// N7b: CRegiment::CalcUnitTypeStrength (+0x0AE01D0) Lock-Free SeqlockRing Memo
-// ============================================================================
 struct UnitTypeStrKey {
     uintptr_t unit_type  = 0;
     uint64_t  tech_sig   = 0;
@@ -202,8 +184,6 @@ int32_t* __fastcall Hook_WnCalcUnitTypeStr(int32_t* out_ptr, void* ctry, void* u
         const auto* terr  = pdata ? *reinterpret_cast<const uint8_t* const*>(pdata + 0x30u) : nullptr;
         if (!terr) return g_orig_wn_calc_unit_str(out_ptr, ctry, unit_type, opt_prov);
         tc = (terr[0x10Au] != 0u || terr[0x10Eu] != 0u) ? 2u : 1u;
-        // Both 0x0AE01D0 (+0xAE0E41) and 0x03C77C0 (+0x3C79B6) read [opt_prov+0x594]
-        // (native ferocity / strength bonus) when cid matches the native tag.
         prov_594 = *reinterpret_cast<const int32_t*>(pb + 0x594u);
     }
 
@@ -262,7 +242,6 @@ int32_t* __fastcall Hook_WnCalcUnitTypeStr(int32_t* out_ptr, void* ctry, void* u
 
     int32_t* ret = g_orig_wn_calc_unit_str(out_ptr, ctry, unit_type, opt_prov);
     const int32_t computed = *out_ptr;
-    // Publish only if no concurrent invalidation occurred during computation.
     if (g_country_mod_global_bump.load(std::memory_order_acquire) == cmg &&
         g_global_epoch.load(std::memory_order_acquire) == gep &&
         static_cast<uint32_t>(g_session_epoch.load(std::memory_order_acquire)) == ses) {
@@ -276,13 +255,9 @@ int32_t* __fastcall Hook_WnCalcUnitTypeStr(int32_t* out_ptr, void* ctry, void* u
     return ret;
 }
 
-// ============================================================================
-// N8.2: CProvince::GetLastCoreActivityDate (+0x09FA230) Top-Level SeqlockRing Memo
-// Kills Spike #12 (198ms) — exact key includes owner & core/claim epochs + list state.
-// ============================================================================
 struct LastCoreActKey {
-    uint64_t pid_cid_min = 0; // pid(16) | cid(16) | min_date(32)
-    uint64_t best_hcnt   = 0; // init_best(32) | h_cnt(32)
+    uint64_t pid_cid_min = 0;
+    uint64_t best_hcnt   = 0;
     uint64_t h_tail      = 0;
     uint64_t own_cc_ep   = 0;
     uint64_t ses_hhead   = 0;
@@ -317,11 +292,9 @@ int32_t* __fastcall Hook_WnGetLastCoreActivity(void* prov, int32_t* out, void* h
         return g_orig_wn_get_last_core(prov, out, hist_node, country_tag, min_date_ptr, in_out_best);
     }
     const auto* pb = reinterpret_cast<const uint8_t*>(prov);
-    // Only memoize top-level calls (r8 == prov + 0x30); recursive calls run vanilla directly.
     if (hist_node != (pb + 0x30u)) {
         return g_orig_wn_get_last_core(prov, out, hist_node, country_tag, min_date_ptr, in_out_best);
     }
-    // Fast vanilla owner-match path (5 instructions, doesn't modify *in_out_best)
     const int16_t owner_cid = static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(pb + 0x468u)) >> 32);
     const int16_t tgt_cid   = static_cast<int16_t>(country_tag >> 32);
     if (owner_cid == tgt_cid) {
@@ -397,19 +370,13 @@ int32_t* __fastcall Hook_WnGetLastCoreActivity(void* prov, int32_t* out, void* h
     return ret;
 }
 
-// ============================================================================
-// CalcAggressiveExpansion (+0x0388880) Lock-Free SeqlockRing Front-End
-// Bypasses vanilla's 0x1581820 single-byte spinlock on repeat (actor,target,prov,flag) lookups.
-// ABA-hardened: checks vanilla unordered_map size at [ae_cache+0x10] (never hits on empty map!)
-// and keys on mil_epoch, country_mod_global_bump, and prov_owner_epoch.
-// ============================================================================
 struct CalcAeKey {
     uintptr_t ae_cache   = 0;
     uintptr_t cache_head = 0;
     uint64_t  key7       = 0;
-    uint64_t  base_date  = 0; // base_ae(32) | cur_date(32)
-    uint64_t  gep_ses    = 0; // gep(32) | ses(32)
-    uint64_t  mil_cmg    = 0; // mil_ep(32) | cmg(32)
+    uint64_t  base_date  = 0;
+    uint64_t  gep_ses    = 0;
+    uint64_t  mil_cmg    = 0;
     uint64_t  own_ep     = 0;
     bool operator==(const CalcAeKey& o) const noexcept {
         return ae_cache == o.ae_cache && cache_head == o.cache_head &&
@@ -539,7 +506,6 @@ int32_t* __fastcall Hook_WnCalcAE(void* actor_ctry, int32_t* out_ae,
 }
 
 void InitCombatCoreAeHooks(uintptr_t eu4_base) {
-    // Rebel Faction Short-Circuit Reorder
     if (eu4::kHookRebelShortCircuit.rva && eu4::kHookRebelShortCircuit.near_len >= 5u &&
         eu4::RVA_Fn_CalcTotalUnrest && eu4::RVA_Fn_RebelAddA85650) {
         fn_wn_calc_total_unrest = reinterpret_cast<FnWnCalcTotalUnrest>(eu4_base + eu4::RVA_Fn_CalcTotalUnrest);
@@ -549,7 +515,6 @@ void InitCombatCoreAeHooks(uintptr_t eu4_base) {
             std::memory_order_release);
     }
 
-    // HRE Emperor Access Memo
     if (eu4::kHookHreEmperorAccess.rva && eu4::kHookHreEmperorAccess.near_len >= 5u &&
         eu4::kHookHasMilAccessOverlord.rva && eu4::kHookHasMilAccessOverlord.near_len >= 5u) {
         perf_hook::PatchTransaction txn(false);
@@ -559,7 +524,6 @@ void InitCombatCoreAeHooks(uintptr_t eu4_base) {
         g_wn_hre_memo_installed.store(h1 && h2, std::memory_order_release);
     }
 
-    // CRegiment::CalcUnitTypeStrength Memo
     if (eu4::kHookCalcUnitTypeStrength.rva && eu4::kHookCalcUnitTypeStrength.near_len >= 5u) {
         if (!g_wn_unit_str_ring.load(std::memory_order_acquire)) {
             g_wn_unit_str_ring.store(new UnitTypeStrSlot[kWnUnitStrSlots](), std::memory_order_release);
@@ -569,7 +533,6 @@ void InitCombatCoreAeHooks(uintptr_t eu4_base) {
             std::memory_order_release);
     }
 
-    // CProvince::GetLastCoreActivityDate Memo
     if (eu4::kHookGetLastCoreActivity.rva && eu4::kHookGetLastCoreActivity.near_len >= 5u) {
         if (!g_wn_core_act_ring.load(std::memory_order_acquire)) {
             g_wn_core_act_ring.store(new LastCoreActSlot[kWnCoreActSlots](), std::memory_order_release);
@@ -579,7 +542,6 @@ void InitCombatCoreAeHooks(uintptr_t eu4_base) {
             std::memory_order_release);
     }
 
-    // CalcAggressiveExpansion Lock-Free Front-End
     if (eu4::kHookCalcAggressiveExp.rva && eu4::kHookCalcAggressiveExp.near_len >= 5u &&
         eu4::kHookEtsTableLookup.rva && eu4::RVA_g_AeCacheEts) {
         fn_wn_ets_lookup = reinterpret_cast<FnWnEtsLookup>(eu4_base + eu4::kHookEtsTableLookup.rva);

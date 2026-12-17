@@ -360,7 +360,6 @@ static bool RunJitV2FuzzAndWxTests() {
         delete c0;
     }
 
-    // Must flush pending dirty bits BEFORE op_offsets[count], so skipped branches never execute FlushPendingDirtyBits!
     {
         std::vector<MicroOp> bops(3);
         const uint16_t vid = static_cast<uint16_t>((12u << kChunkShift) | 73u);
@@ -370,14 +369,12 @@ static bool RunJitV2FuzzAndWxTests() {
         JitBlockFn bfn = ckit::jit::CompileBlockToX64(bops.data(), 3);
         if (!bfn) { printf("[FAIL] JIT v2 branch-to-epilogue compile failed\n"); return false; }
 
-        // Case A: chunk 12 is null (v == 0 < 10) -> MUST skip without crashing or allocating or marking dirty!
         FlatTable tbl_skip{};
         bfn(&tbl_skip, &tbl_skip, nullptr, 0, &rt);
         if (tbl_skip.chunks[12] != nullptr || tbl_skip.has_dirty != 0) {
             printf("[FAIL] JIT v2 branch-to-epilogue leaked dirty write on skipped branch!\n");
             return false;
         }
-        // Case B: v == 60000 >= 50000 -> MUST execute write and mark present/dirty!
         FlatTable tbl_hit{};
         VarChunk* c12 = TestAllocChunk(&tbl_hit, 12);
         c12->val[73] = 60000;
@@ -496,7 +493,6 @@ static bool RunSimdParserGuardPageFuzzTests() {
             VirtualFree(pages, 0, MEM_RELEASE);
             return false;
         }
-        // Next token is UTF-8 Chinese quoted string: MUST return handled_fast=false with untouched stream!
         auto t3 = eu4_parser::RunLexerStepForTest(sbuf, slen, t2.new_pos, t2.new_line, t2.new_last, t2.new_putback, has_avx2, true);
         if (t3.handled_fast || t3.new_pos != t2.new_pos || t3.new_line != t2.new_line ||
             t3.new_last != t2.new_last || t3.new_putback != t2.new_putback) {
@@ -1133,9 +1129,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Unit test: Normalized Body & Struct-Displacement Contract invariants
     {
-        // mov rax,[rip+0x1234]; mov rbx,[r8+0xB0]; movsxd rcx,[r8+0xBC]; call +0x1234; cmp ebx,0x4E; ret
         static constexpr uint8_t kFnBase[] = {
             0x48, 0x8B, 0x05, 0x34, 0x12, 0x00, 0x00,
             0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
@@ -1144,7 +1138,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4E,
             0xC3
         };
-        // Relocated RIP disp (+0x9ABC) and CALL target (+0x5678): MUST match both hashes
         static constexpr uint8_t kFnReloc[] = {
             0x48, 0x8B, 0x05, 0xBC, 0x9A, 0x00, 0x00,
             0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
@@ -1153,7 +1146,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4E,
             0xC3
         };
-        // Struct offset shifted +8 (0xB0->0xB8, 0xBC->0xC4): MUST fail contract
         static constexpr uint8_t kFnShift[] = {
             0x48, 0x8B, 0x05, 0x34, 0x12, 0x00, 0x00,
             0x49, 0x8B, 0x98, 0xB8, 0x00, 0x00, 0x00,
@@ -1162,7 +1154,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4E,
             0xC3
         };
-        // Immediate constant changed (0x4E->0x4F): MUST fail contract
         static constexpr uint8_t kFnImm[] = {
             0x48, 0x8B, 0x05, 0x34, 0x12, 0x00, 0x00,
             0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
@@ -1171,7 +1162,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4F,
             0xC3
         };
-        // Single-byte 0xCC (__debugbreak) before shifted struct offset: MUST keep hashing past single 0xCC
         static constexpr uint8_t kFnAssertBase[] = {
             0x48, 0x83, 0xEC, 0x20, 0xCC,
             0x48, 0x8B, 0x87, 0x10, 0x01, 0x00, 0x00,
@@ -1693,7 +1683,6 @@ int main(int argc, char** argv) {
                cold.body_contracts_checked,
                cold.body_contracts_slept,
                cold.elapsed_ms, warm.elapsed_ms);
-        // RVA verification: all 21 Wave N symbols resolved dynamically (9 inline hooks + 2 vhooks + 10 aux)!
         {
             const eu4::HookSpec* wn_hooks[] = {
                 &eu4::kHookGetValidCasusBellis, &eu4::kHookRebelShortCircuit,
@@ -1900,8 +1889,6 @@ int main(int argc, char** argv) {
             printf("[FAIL] GOG PE unexpectedly matched Steam-only SendPacket AOB (fn=0x%X)!\n", steam_fn_rva);
             return 1;
         }
-        // Also verify Loader-Lock-safe single-threaded live-relocated resolution (is_live_relocated = true)
-        // by applying real DIR64 .reloc fixups to a relocated image copy at its live heap address.
         eu4_sigs::SigResolveReport live_st{};
         {
             std::vector<unsigned char> vimg_reloc = vimg;
@@ -2253,7 +2240,6 @@ int main(int argc, char** argv) {
                static_cast<unsigned long long>(eu4::kHookCountProvBuildings.rva),
                static_cast<unsigned long long>(eu4::kHookProvCalcS26.rva),
                static_cast<unsigned long long>(eu4::kHookProvCalcS33.rva));
-        // RVA verification (M1-M5)
         if (eu4::kHookSetArmyTradition.rva == 0 || eu4::kHookSetArmyTradition.near_len < 5u ||
             eu4::kHookSetNavyTradition.rva == 0 || eu4::kHookSetNavyTradition.near_len < 5u ||
             eu4::RVA_CtryDailyUpd_FlushSite == 0 || eu4::RVA_CtryDailyUpd_FlushRes == 0 ||
@@ -2368,12 +2354,10 @@ int main(int argc, char** argv) {
     }
     }
 
-    // (G2) AiFmActionHashTable O(K) -> O(1) Bit-Exact Array Equivalence Unit Test
     {
         using namespace eu4_simcache;
         constexpr int32_t kMinActionScore = 5000;
         auto is_ongoing = [](const AiFmAction& e) -> bool {
-            // Deterministic ongoing predicate: depends on action_type + target_id parity
             return (e.action_type == 0x293D || e.action_type == 0x3378) &&
                    (((e.target_tag >> 32) & 3ULL) == 1ULL);
         };
@@ -2417,7 +2401,6 @@ int main(int argc, char** argv) {
         };
 
         std::vector<AiFmAction*> ref_vec, fast_vec;
-        // Seed pre-existing non-zero field_18 entries AND a pre-existing duplicate key to stress edge cases!
         for (int s = 0; s < 2; ++s) {
             auto* dup_r = new AiFmAction{make_tag(1), make_tag(7), make_tag(0), 0, 0x28DF, 100 + s, 0u, {0,0,0}, 9000, 0};
             auto* dup_f = new AiFmAction(*dup_r);
@@ -2432,7 +2415,7 @@ int main(int argc, char** argv) {
         }
 
         AiFmActionHashTable idx;
-        uint32_t rng = 0x57415647u; // "WAVG"
+        uint32_t rng = 0x57415647u;
         auto next_u32 = [&]() -> uint32_t {
             rng ^= rng << 13;
             rng ^= rng >> 17;
@@ -2443,7 +2426,6 @@ int main(int argc, char** argv) {
 
         uint64_t total_ops = 0, o1_ops = 0;
         for (uint64_t seq = 1; seq <= 8; ++seq) {
-            // Simulate DoUpdate clearing active=0 on every entry before calling 0x13B810
             for (AiFmAction* e : ref_vec)  e->active = 0u;
             for (AiFmAction* e : fast_vec) e->active = 0u;
 
@@ -2455,10 +2437,8 @@ int main(int argc, char** argv) {
                 const int32_t  score  = static_cast<int32_t>(next_u32() % 40000u) - 20000;
                 const int32_t  extra  = static_cast<int32_t>(next_u32() % 1000u);
 
-                // Reference linear scan
                 ref_add_or_update(ref_vec, actor, target, third, atype, score, extra);
 
-                // Production Wave G2 fast path
                 const int32_t cnt = static_cast<int32_t>(fast_vec.size());
                 AiFmAction* const* dptr = fast_vec.empty() ? nullptr : fast_vec.data();
                 if (!idx.IsSynced(&fast_vec, seq, dptr, cnt)) {
@@ -2517,14 +2497,13 @@ int main(int argc, char** argv) {
                final_sz);
     }
 
-    // + P0 Lock-Free Per-Worker Shard Collector Determinism Unit Test
     {
         struct TestModItem {
             uint32_t iter_idx = 0u;
             uint32_t sub_seq  = 0u;
             int32_t  pid      = 0;
             uint32_t mod_id   = 0u;
-            uint8_t  op       = 0u; // 0=RemUnlinked, 1=AddDeferred, 2=RemDeferred
+            uint8_t  op       = 0u;
             bool operator==(const TestModItem& o) const noexcept {
                 return iter_idx == o.iter_idx && sub_seq == o.sub_seq &&
                        pid == o.pid && mod_id == o.mod_id && op == o.op;
@@ -2691,7 +2670,6 @@ int main(int argc, char** argv) {
     }
     printf("[PASS] Live VTable Atomic Hook (0B .text) + Live 5-Byte Near-Jump Hook (W^X PAGE_EXECUTE_READ) + Clean Restore verified!\n");
 
-    // Threaded Deferred Country-Mutation Collector Bit-Exact Determinism Unit Test
     {
         using namespace eu4_accel;
         constexpr uint32_t kOuterRegions = 64u;
@@ -2758,7 +2736,6 @@ int main(int argc, char** argv) {
             }
         };
 
-        // 1. Serial ground-truth reference
         CtrySimState serial_st{};
         for (uint32_t c = 0; c < kNumCountries; ++c) {
             for (uint32_t v = 0; v < kNumVars; ++v) serial_st.vars[c][v] = 10000;
@@ -2768,7 +2745,6 @@ int main(int argc, char** argv) {
             gen_ops_for_region(r, [&](const ParallelCtryMutItem& it) { apply_item(serial_st, it); });
         }
 
-        // 2. Parallel out-of-order 8-thread collector (reversed + strided work stealing!)
         ParallelCtryMutCollectorT<33u> col;
         std::atomic<uint32_t> next_task{0};
         std::vector<std::thread> workers;
@@ -2778,7 +2754,6 @@ int main(int argc, char** argv) {
                 for (;;) {
                     const uint32_t ticket = next_task.fetch_add(1u, std::memory_order_relaxed);
                     if (ticket >= kOuterRegions) break;
-                    // Deliberately scramble region execution order relative to serial 0..63!
                     const uint32_t r = ((kOuterRegions - 1u) - ticket) ^ 1u;
                     gen_ops_for_region(r, [&](const ParallelCtryMutItem& it) {
                         col.PushOnShard(t, it);
@@ -2810,7 +2785,6 @@ int main(int argc, char** argv) {
                merged.size());
     }
 
-    // Unit Test: GetAiFmLocalSeq default + AdjDepth key bit-packing + TSW threshold ordering
     {
         if (eu4_simcache::GetAiFmLocalSeq() != 0ULL) {
             printf("[FAIL] Wave H1 GetAiFmLocalSeq expected 0 outside AI_FM!\n");
@@ -2822,7 +2796,6 @@ int main(int argc, char** argv) {
             printf("[FAIL] Wave H2 PackAdjDepthKey inc_cores bit mismatch!\n");
             return 1;
         }
-        // TSW threshold match verification (num_of_light_ship / num_of_heavy_ship: scaled * 1000, first-match cur >= thresh)
         const int32_t thresh[4] = { 50 * 1000, 20 * 1000, 10 * 1000, 1 * 1000 };
         auto tsw_ge = [&](int32_t cur) -> int {
             for (int i = 0; i < 4; ++i) {
@@ -2837,12 +2810,10 @@ int main(int argc, char** argv) {
         printf("[PASS] Wave H1/H2/H4 local-seq, AdjDepth key split, and TSW ship threshold invariants verified!\n");
     }
 
-    // Unit Test: SmallVarIdSet Per-var_id Disjointness + VarOpFromCtryVar 8-Thread Determinism
     {
         using namespace eu4_accel;
-        // 1. SmallVarIdSet exactness & conservative overflow tests
         SmallVarIdSet rd, wr, empty_s;
-        rd.Insert(10u); rd.Insert(20u); rd.Insert(10u); // duplicate ignored
+        rd.Insert(10u); rd.Insert(20u); rd.Insert(10u);
         wr.Insert(30u); wr.Insert(40u);
         if (rd.cnt != 2u || wr.cnt != 2u || rd.Intersects(wr) || wr.Intersects(rd)) {
             printf("[FAIL] Wave I2 SmallVarIdSet disjoint sets falsely intersected!\n");
@@ -2854,19 +2825,18 @@ int main(int argc, char** argv) {
             return 1;
         }
         SmallVarIdSet zero_s;
-        zero_s.Insert(0u); // unresolved var_id => conservative any=true
+        zero_s.Insert(0u);
         if (!zero_s.any || !zero_s.Intersects(rd) || zero_s.Intersects(empty_s) || empty_s.Intersects(zero_s)) {
             printf("[FAIL] Wave I2 SmallVarIdSet id=0 conservative fallback mismatch!\n");
             return 1;
         }
         SmallVarIdSet ovf_s;
-        for (uint16_t v = 100u; v < 140u; ++v) ovf_s.Insert(v); // >32 distinct IDs -> any=true
+        for (uint16_t v = 100u; v < 140u; ++v) ovf_s.Insert(v);
         if (!ovf_s.any || !ovf_s.Intersects(rd) || ovf_s.Intersects(empty_s)) {
             printf("[FAIL] Wave I2 SmallVarIdSet overflow (>32) fallback mismatch!\n");
             return 1;
         }
 
-        // 2. VarOpFromCtryVar (VarSet/Add/Sub/Mul/DivFromCtryVar) 8-thread out-of-order determinism test
         constexpr uint32_t kRegs = 32u;
         constexpr uint32_t kOpsPerReg = 12u;
         constexpr uint16_t kNumVars = 8u;
@@ -2917,7 +2887,6 @@ int main(int argc, char** argv) {
             return tbl;
         };
 
-        // Sequential ground truth
         std::vector<ParallelCtryMutItem> seq_items;
         seq_items.reserve(kRegs * kOpsPerReg);
         for (uint32_t r = 0; r < kRegs; ++r) {
@@ -2927,13 +2896,11 @@ int main(int argc, char** argv) {
         }
         const auto ref_state = apply_ops(seq_items);
 
-        // 8-thread out-of-order collector execution
         ParallelCtryMutCollectorT<> col;
         std::vector<std::thread> workers;
         workers.reserve(8u);
         for (uint32_t tid = 0; tid < 8u; ++tid) {
             workers.emplace_back([&, tid]() {
-                // Reverse region order per worker to maximally scramble arrival order
                 for (int r = static_cast<int>(kRegs) - 1; r >= 0; --r) {
                     if ((static_cast<uint32_t>(r) & 7u) != tid) continue;
                     for (uint32_t s = 0; s < kOpsPerReg; ++s) {
@@ -2956,16 +2923,10 @@ int main(int argc, char** argv) {
                par_merged.size());
     }
 
-    // Unit & Determinism Tests:
-    //   1) J3c SmallVarIdSet::InsertFlagId exact per-flag_id disjointness (including fid==0 and fid==0xFFFF)
-    //   2) J2a 1024-slot 8-way linear probing cache under deliberate bucket collisions
-    //   3) J3b Static prov ID (0xC) disjointness guard against mutated province owner table
-    //   4) J1b 60K MicroOp cap + 56K soft-cap MOP_NATIVE_CHILD overflow fallback (uint16_t target_ip safety)
     {
         using namespace eu4_accel;
         using namespace ckit::ir;
 
-        // 1) J3c InsertFlagId tests
         SmallVarIdSet fr, fw;
         fr.InsertFlagId(0u);
         fw.InsertFlagId(1u);
@@ -2986,7 +2947,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // 2) J2a 1024-slot 8-way linear probing simulation (matching g_govref_cache)
         constexpr uint32_t kSlots = 1024u;
         constexpr uint32_t kMask  = kSlots - 1u;
         constexpr uint32_t kProbe = 8u;
@@ -3031,7 +2991,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3) J3b Static prov ID 0xC disjointness against seen_owner
         std::vector<uint32_t> seen_owner(16384u, 0u);
         const uint32_t gen = 7u;
         seen_owner[118u] = gen;
@@ -3051,7 +3010,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // 4) J1b 60K MicroOp cap + 56K soft-cap MOP_NATIVE_CHILD overflow fallback
         constexpr size_t kSoftCap = 56000u;
         constexpr size_t kHardCap = 60000u;
         std::vector<MicroOp> big_ops;
@@ -3091,12 +3049,8 @@ int main(int argc, char** argv) {
                static_cast<unsigned>(big_ops[0].target_ip));
     }
 
-    // Wave J+ Unit Tests:
-    //   1. Tier-2 x64 JIT large-block compilation (>16,384 ops, e.g. 20,000 ops) & bit-exact execution
-    //   2. Split-Check partial reform memoization (12 pure-local + 2 non-local -> skips 12 pure, runs 2 non-local)
     {
         using namespace ckit::ir;
-        // 1. Large-block x64 JIT test (20,000 ops > old 16,384 cap!)
         constexpr uint32_t kLargeOps = 20000u;
         std::vector<MicroOp> lops;
         lops.reserve(kLargeOps);
@@ -3105,7 +3059,6 @@ int main(int argc, char** argv) {
         init.lhs_id = 1u;
         init.imm    = 1000;
         lops.push_back(init);
-        // Add a forward branch over 19,990 ops + 1000 increments on var 1, testing rel32 & large slab alloc
         for (uint32_t i = 0; i < 1000u; ++i) {
             MicroOp a{};
             a.op     = MOP_ADD_IMM;
@@ -3116,7 +3069,7 @@ int main(int argc, char** argv) {
         MicroOp jz{};
         jz.op        = MOP_JZ_CHECK_IMM;
         jz.lhs_id    = 1u;
-        jz.imm       = 999999; // false -> jumps to end-1!
+        jz.imm       = 999999;
         jz.target_ip = static_cast<uint16_t>(kLargeOps - 1u);
         lops.push_back(jz);
         while (lops.size() + 1u < kLargeOps) {
@@ -3149,7 +3102,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // 2. Split-Check Partial Reform Memoization model test (12 pure + 2 non-local reforms)
         struct MockReformFp {
             int32_t  absolutism = 0;
             int32_t  num_cities = 0;
@@ -3160,7 +3112,6 @@ int main(int argc, char** argv) {
             uint8_t  all_pure   = 0;
             uint8_t  valid      = 0;
         };
-        // 14 reforms: bits 0, 5 are non-local (overlord / capital_scope); 12 others are pure-local
         constexpr uint64_t kPureMask = ((1ULL << 14) - 1ULL) & ~(1ULL << 0) & ~(1ULL << 5);
         MockReformFp cached{20000, 12, 1ULL, 0xABCDULL, 7u, kPureMask, 0u, 1u};
         auto run_split = [&](const MockReformFp& cur, bool non_local_pass, uint32_t& eval_cnt) -> bool {
@@ -3179,9 +3130,9 @@ int main(int argc, char** argv) {
             return true;
         };
         uint32_t ev1 = 0, ev2 = 0, ev3 = 0;
-        bool r1 = run_split({20000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, true, ev1);  // hit -> only 2 non-local evals!
-        bool r2 = run_split({20000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, false, ev2); // non-local fails -> returns false!
-        bool r3 = run_split({25000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, true, ev3);  // absolutism changed -> miss (14 evals)!
+        bool r1 = run_split({20000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, true, ev1);
+        bool r2 = run_split({20000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, false, ev2);
+        bool r3 = run_split({25000, 12, 1ULL, 0xABCDULL, 7u, 0, 0, 0}, true, ev3);
         if (!r1 || ev1 != 2u || r2 || !r3 || ev3 != 14u) {
             printf("[FAIL] Wave J+ Split-Check reform memo model failed (r1=%d/%u r2=%d/%u r3=%d/%u)!\n",
                    r1 ? 1 : 0, ev1, r2 ? 1 : 0, ev2, r3 ? 1 : 0, ev3);
@@ -3191,17 +3142,10 @@ int main(int argc, char** argv) {
                ch.val[1], ch.val[2], ev1, ev3);
     }
 
-    // Unit & Determinism Tests:
-    //   1. K5a 0-LSB autonomy scaling & tribal capital bonus bit-exactness vs Sub_338DD0 magic-mul reference
-    //   2. K3 exact per-var / per-flag / per-mod / dep-gated memoization (unrelated var/flag/absolutism mutations stay HIT!)
-    //   3. K6 10-field UpdatePowerProjection O(1) guard completeness
-    //   4. K8 country_or_non_sovereign_subject_holds direct owner + overlord equivalence
     {
-        // 1. K5a autonomy scaling bit-exactness across 20,000 fuzzed (dev, raw_aut, lo, hi) tuples
         auto scale_ref_magic = [](int32_t dev, int32_t raw_aut, int32_t lo, int32_t hi) -> int32_t {
             int32_t aut = (raw_aut > lo) ? raw_aut : lo;
             if (aut > hi) aut = hi;
-            // Exact reproduction of 0x338F50..0x338FCB (both fast 32-bit magic and 64-bit magic paths)
             int32_t aut_div = 0;
             const uint32_t check = static_cast<uint32_t>(aut + 0x189373);
             if (check <= 0x39580Du) {
@@ -3238,13 +3182,12 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. K3 exact per-var + dep-gated memo model: unrelated var/flag/absolutism changes stay HIT, tracked var change MISSES
         int32_t vars[32]{};
         vars[3] = 5000;
         vars[7] = 1000;
         const uint16_t tracked_vars[2] = { 3u, 7u };
         const int32_t  snap_vals[2]    = { vars[3], vars[7] };
-        const uint16_t dep_bits        = 0u; // absolutism/year/cities NOT depended on
+        const uint16_t dep_bits        = 0u;
         auto check_exact_hit = [&](int32_t cur_abs, int32_t snap_abs) -> bool {
             if ((dep_bits & 1u) != 0u && cur_abs != snap_abs) return false;
             for (int i = 0; i < 2; ++i) {
@@ -3252,9 +3195,9 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        vars[19] = 99999; // unrelated country var mutated
-        const bool k3_hit_unrel = check_exact_hit(75000, 10000); // unrelated absolutism + var -> MUST HIT
-        vars[7] = 2000;   // tracked var mutated -> MUST MISS
+        vars[19] = 99999;
+        const bool k3_hit_unrel = check_exact_hit(75000, 10000);
+        vars[7] = 2000;
         const bool k3_miss_rel  = !check_exact_hit(10000, 10000);
         if (!k3_hit_unrel || !k3_miss_rel) {
             printf("[FAIL] Wave K3 exact var/dep-gated memo test failed (unrel=%d rel=%d)!\n",
@@ -3262,7 +3205,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // 3. K6 10-field UpdatePowerProjection guard test: flipping any 1 of 10 fields disables guard
         struct MockPP {
             uint64_t ov_tag = 0; int32_t f2258 = 0; int32_t f6a8 = 0;
             uintptr_t v2218 = 0x1000, v2220 = 0x1000;
@@ -3296,12 +3238,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 4. K8 country_or_non_sovereign_subject_holds direct owner + overlord equivalence
         const uint64_t tag_fra = (1ULL << 56) | (10ULL << 32);
         const uint64_t tag_orl = (1ULL << 56) | (20ULL << 32);
         const uint64_t tag_eng = (1ULL << 56) | (30ULL << 32);
         uint64_t ov_of[64]{};
-        ov_of[20] = tag_fra; // Orléans is subject of France
+        ov_of[20] = tag_fra;
         auto nssh_eval = [&](uint64_t prov_owner, uint64_t target) -> bool {
             const uint16_t ou = static_cast<uint16_t>(prov_owner >> 32);
             const uint16_t tu = static_cast<uint16_t>(target >> 32);
@@ -3317,9 +3258,7 @@ int main(int argc, char** argv) {
         printf("[PASS] Wave K unit & determinism tests verified (K5a 20,000-tuple 0-LSB autonomy fuzz, K3 exact var/dep-gated memo, K6 10-field PP guard, K8 NonSovSubjHolds)!\n");
     }
 
-    // Unit & Determinism Tests (L2 3-bucket word-masking, L3 256-bit Bloom 0-FN, L5.1 first-match partner bitset)
     {
-        // 1. L2 ActiveRangeWordMask exact equivalence across 3 disjoint sorted buckets
         auto active_range_mask = [](uint32_t word_lo, uint32_t r_beg, uint32_t r_end) -> uint64_t {
             if (r_end <= word_lo || r_beg >= word_lo + 64u || r_beg >= r_end) return 0ULL;
             const uint32_t a = (r_beg > word_lo) ? (r_beg - word_lo) : 0u;
@@ -3363,7 +3302,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. L3 256-bit SplitMix64 3-hash Bloom filter: 0 false negatives across 10,000 random sets
         auto bloom_hash3 = [](uintptr_t p, uint32_t& b0, uint32_t& b1, uint32_t& b2) {
             uint64_t x = p >> 4;
             x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
@@ -3426,9 +3364,7 @@ int main(int argc, char** argv) {
                100.0 * static_cast<double>(neg_skips) / static_cast<double>(neg_queries));
     }
 
-    // Unit & Determinism Tests (M1 Mod-Safety Gate, M2 Sparse Border Div, M5.4a Single-Pass Alliance, M5.3c 2-per-block Deque)
     {
-        // 1. M1 Runtime Mod-Safety Gate whitelist/reject verification
         static constexpr const char* kMustPass[] = {
             "land_morale", "naval_morale", "recover_army_morale_speed", "manpower_recovery_speed",
             "siege_ability", "trade_steering", "privateer_efficiency", "blockade_efficiency",
@@ -3458,7 +3394,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // 2. M2 Sparse border division exact equivalence vs dense 0..N loop (with duplicates & divisor edge cases)
         uint64_t m_rng = 0xC0FFEE123456789BULL;
         auto m_next = [&]() -> uint64_t {
             m_rng ^= m_rng >> 12; m_rng ^= m_rng << 25; m_rng ^= m_rng >> 27;
@@ -3476,7 +3411,7 @@ int main(int argc, char** argv) {
                 ref_arr[cid] = val;
                 sp_arr[cid]  = val;
                 nbrs.push_back(cid);
-                if ((m_next() & 3u) == 0u) nbrs.push_back(cid); // inject duplicate neighbor cid
+                if ((m_next() & 3u) == 0u) nbrs.push_back(cid);
             }
             for (int i = 0; i < kC; ++i) {
                 ref_arr[i] = static_cast<int32_t>((static_cast<int64_t>(ref_arr[i]) * 1000LL) / divisor);
@@ -3495,7 +3430,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3. M5.4a Single-pass RelHasAlliance equivalence vs vanilla double-pass
         for (int t = 0; t < 300; ++t) {
             struct Ally { uint16_t a, b; uint8_t ok; };
             std::vector<Ally> list;
@@ -3520,7 +3454,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 4. M5.3c 2-per-block MSVC std::deque pairwise scan exact equivalence
         for (size_t map_sz : {size_t(4), size_t(8), size_t(16)}) {
             std::vector<uint64_t> blocks(map_sz * 2u, 0ULL);
             std::vector<uint64_t*> map_ptrs(map_sz);
@@ -3535,7 +3468,6 @@ int main(int argc, char** argv) {
                         size_t pos = off + i;
                         map_ptrs[(pos >> 1) & mask][pos & 1u] = v;
                     }
-                    // Test finding each element + missing element
                     for (size_t qi = 0; qi <= sz; ++qi) {
                         uint64_t needle = (qi < sz) ? ref_elems[qi] : 0xDEADBEEFULL;
                         bool ref_found = (qi < sz);
@@ -3568,9 +3500,7 @@ int main(int argc, char** argv) {
         printf("[PASS] Wave M unit & determinism tests verified (M1 Mod-Safety Gate 28/28, M2 Sparse Border Div 200/200, M5.4a Single-Pass Alliance 300/300, M5.3c 2-per-Block Deque Wrap-Around 100%%)!\n");
     }
 
-    // Unit & Determinism Tests
     {
-        // 1. N5 Unaligned SSE2 flat uintptr_t scan exact equivalence vs scalar scan (0..128 elems)
         uint64_t n_rng = 0x9E3779B97F4A7C15ULL;
         auto n_next = [&]() -> uint64_t {
             n_rng ^= n_rng >> 12; n_rng ^= n_rng << 25; n_rng ^= n_rng >> 27;
@@ -3591,7 +3521,6 @@ int main(int argc, char** argv) {
         for (uint32_t cnt = 0; cnt <= 128u; ++cnt) {
             uintptr_t buf[129]{};
             for (uint32_t i = 0; i < cnt; ++i) buf[i] = static_cast<uintptr_t>((n_next() & 0xFFFFFFFFULL) << 4) | 0x100000000ULL;
-            // Test every element + high-32-match/low-32-mismatch + low-32-match/high-32-mismatch + missing
             for (uint32_t q = 0; q < cnt; ++q) {
                 if (!sse2_scan(buf, cnt, buf[q])) {
                     printf("[FAIL] Wave N5 SSE2 flat scan false negative (cnt=%u q=%u)!\n", cnt, q);
@@ -3613,7 +3542,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3. N7a HRE overlord access DAG+cycle memoization exact equivalence vs direct DFS
         for (int trial = 0; trial < 200; ++trial) {
             constexpr int kN = 32;
             int parent[kN];
@@ -3652,7 +3580,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 4. N1 Deferred TradeRouteClear bit-2 clear equivalence on save/pause flush
         for (int trial = 0; trial < 100; ++trial) {
             uint8_t rel_ref[64]{}, rel_def[64]{};
             for (int i = 0; i < 64; ++i) {
@@ -3660,9 +3587,7 @@ int main(int argc, char** argv) {
                 rel_ref[i] = v;
                 rel_def[i] = v;
             }
-            // Vanilla clears bit 2 (0x04) on tick
             for (int i = 0; i < 64; ++i) if (rel_ref[i] & 0x04u) rel_ref[i] &= 0xFBu;
-            // Deferred clears bit 2 on flush
             for (int i = 0; i < 64; ++i) rel_def[i] &= 0xFBu;
             if (std::memcmp(rel_ref, rel_def, sizeof(rel_ref)) != 0) {
                 printf("[FAIL] Wave N1 TradeRouteClear bit-2 flush mismatch on trial %d!\n", trial);
@@ -3673,9 +3598,7 @@ int main(int argc, char** argv) {
         printf("[PASS] 0-RVA (21/21 symbols, 9 hooks + 2 vhooks) & determinism tests verified (SSE2 Flat Scan 129/129, HRE Cycle-Safe Memo 200/200, TradeRouteClear Bit-2 Flush 100/100)!\n");
     }
 
-    // Red-Team P0-1..P0-7 Regression Suite
     {
-        // P0-1: InvalidateSimCachesGlobal() must NOT wipe daily tradition dirty flags; NotifySessionReset() MUST.
         eu4_simcache::SetTraditionDirtyForTest(42, 1u);
         eu4_simcache::InvalidateSimCachesGlobal();
         if (eu4_simcache::GetTraditionDirtyForTest(42) != 1u) {
@@ -3688,7 +3611,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // P0-2 & P0-3: Live-register preservation harness (R10, R11, XMM0..XMM5) on actual W^X stubs!
         struct RegProbe {
             uint64_t r10_in;
             uint64_t r11_in;
@@ -3749,7 +3671,6 @@ int main(int argc, char** argv) {
             return std::memcmp(pr.xmm_in, pr.xmm_out, sizeof(pr.xmm_in)) == 0;
         };
 
-        // P0-2: CountProvBuildings W^X stub preserves R10/R11/XMM0..5 and returns exact building count
         {
             uint8_t b0[0x20]{}, b1[0x20]{}, b2[0x20]{};
             *reinterpret_cast<int32_t*>(b0 + 0x14) = 1;
@@ -3771,7 +3692,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // P0-3: MT19937_Next W^X stub preserves R10/R11/XMM0..5 across 1500 calls (3 AVX2 cur_idx==0 twists + 1497 fast calls)
         {
             struct FakeMt { int32_t state[624]; int32_t idx; };
             static_assert(offsetof(FakeMt, idx) == 0x9C0, "MT19937 idx offset must be 0x9C0");
@@ -3797,7 +3717,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // P0-4: Packed coarse flag epoch detects BOTH country-flag and global-flag mutations
         {
             auto pack_fep = [](uint32_t g_ep, uint32_t c_ep) -> uint64_t {
                 return (static_cast<uint64_t>(g_ep) << 32) | static_cast<uint64_t>(c_ep);
@@ -3809,7 +3728,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // P0-5: AE cache empty-map ABA rejection + mil/cmod/owner epoch sensitivity
         {
             auto ae_key_hash = [](uint64_t map_sz, uint32_t mil_ep, uint32_t cmg, uint64_t own_ep, uint64_t& out_sig) -> bool {
                 if (map_sz == 0ULL) return false;
@@ -3829,7 +3747,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // P0-6: Same-day multi-epoch RkDaySnap rejects elision on any single field change
         {
             struct TestRkSnap {
                 uint64_t ses; int32_t date; uint64_t glob_ep; uint64_t mil_ep;
@@ -3846,7 +3763,6 @@ int main(int argc, char** argv) {
             t = base; t.prov_owner_ep = 51; if (t == base) return 1;
         }
 
-        // P0-7: PureAnyCountryMemo restricted to read-only DailyTbb1 (false outside TBB1)
         if (eu4_simcache::IsInDailyTbb1()) {
             printf("[FAIL] P0-7 IsInDailyTbb1() should be false outside DailyTbb1!\n");
             return 1;

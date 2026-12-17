@@ -72,12 +72,6 @@ __forceinline uint64_t PackAdjDepthKeyImpl(uint16_t prov_id, uint8_t rem_depth, 
            static_cast<uint64_t>(inc_cores != 0u ? 1u : 0u);
 }
 
-// Proven from eu4.exe +0xA22140 disassembly:
-//   - include_cores == 0 reads ONLY static map adjacency/flags + prov+0x468 (owner).
-//     Exact epoch: session + strict owner mutations (ProvSetOwner1/2/3 + ChangeTags + ProvReset).
-//     Never invalidated by daily/monthly ticks, mil access, diplo, or core/claim edits!
-//   - include_cores != 0 also reads cores (+0x490), claims (+0x4C0), and perm-claims (+0x4A8).
-//     Keep g_global_epoch + cc_ext for 0-stale guarantee on perm-claims, while dropping g_mil_epoch.
 __forceinline uint64_t ComputeW3AdjOwnerOnlyEpoch(const std::atomic<uint64_t>* ow_ext) noexcept {
     return g_session_epoch.load(std::memory_order_acquire)
          + g_prov_owner_strict_epoch.load(std::memory_order_acquire)
@@ -272,7 +266,6 @@ uint8_t __fastcall Hook_IsWithinAdjDepth(const void* prov, int32_t cur_depth, in
     const int64_t rem64 = (cur_depth < max_depth)
         ? (static_cast<int64_t>(max_depth) - static_cast<int64_t>(cur_depth))
         : 0LL;
-    // Bypass cache for recursive rem64 == 0 leaf calls (cheap direct check; avoids thrashing expensive rem >= 1 sea-BFS entries!).
     if (pid < 0 || pid >= 65536 || rem64 <= 0LL || rem64 >= 16LL) {
         return g_orig_w3_is_within_adj(prov, cur_depth, max_depth, country_tag, gs, include_cores);
     }

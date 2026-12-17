@@ -1,9 +1,3 @@
-// Event option RK elision, neighbor/dynasty fast triggers, and Casus Belli K-SWI:
-//   1. CSelectEventOptionCommand::Execute (+0x6F2700, VTable) RK elision for empty/RK-clean options
-//      (NEVER elides UpdateCasusBellis +0x442FE0 because it calls RNG +0x14C7420!)
-//   2. is_neighbor_of (+0x1CF4118) Trigger JIT inline, dynasty (+0x1CF5658) VTable + JIT fast path,
-//      and CDiplomacy::GetValidCasusBellis (+0x0440DA0) CB K-SWI with 1-bit neighbor prefilter.
-
 using FnSelectEventOption   = void(__fastcall*)(void* cmd);
 using FnResolveEventHandle  = void*(__fastcall*)(void* handle_ptr);
 using FnRulerHasDynasty     = uint8_t(__fastcall*)(const void* ruler);
@@ -23,8 +17,6 @@ FnGetValidCasusBellis g_orig_get_valid_cbs     = nullptr;
 bool g_wn_evopt_installed   = false;
 bool g_wn_dynasty_installed = false;
 bool g_wn_cb_kswi_installed = false;
-
-// ---- N2: CSelectEventOptionCommand::Execute RK Elision ----
 
 static bool IsRkCleanEffectTree(const void* eff_void, int depth) noexcept {
     if (!eff_void) return true;
@@ -52,8 +44,6 @@ static bool IsRkCleanEffectTree(const void* eff_void, int depth) noexcept {
         }
         return true;
     }
-    // Strictly pure leaf effects proven to never alter territory, diplomacy, religion,
-    // relations, subjects, wars, discovery, or modifiers read by RefreshKnowledge (0x93FE30).
     return vt == g_vtbl_custom_tooltip ||
            vt == g_vtbl_set || vt == g_vtbl_chg || vt == g_vtbl_sub ||
            vt == g_vtbl_mul || vt == g_vtbl_div || vt == g_vtbl_round ||
@@ -87,14 +77,11 @@ void __fastcall DetourSelectEventOption(void* cmd_void) {
     }
     const auto* opt = reinterpret_cast<const uint8_t*>(opt_beg[opt_idx]);
 
-    // Check BOTH option effect (opt + 0x50) and event after effect (ev + 0x4B0) are RK-clean.
     if (!IsRkCleanEffectTree(opt + 0x50u, 0) || !IsRkCleanEffectTree(ev + 0x4B0u, 0)) {
         g_orig_select_event_opt(cmd_void);
         return;
     }
 
-    // Resolve target country matching 0x6F2924..0x6F2990:
-    // cmd + 0x68 is CEventScope; root = *(cmd + 0x68 + 0x10) (or cmd + 0x68 if self/null).
     const uint8_t* sc = cmd + 0x68u;
     const uint8_t* rsc = *reinterpret_cast<const uint8_t* const*>(sc + 0x10u);
     if (!rsc) rsc = sc;
@@ -138,8 +125,6 @@ void __fastcall DetourSelectEventOption(void* cmd_void) {
     g_orig_select_event_opt(cmd_void);
 }
 
-// ---- N3a: is_neighbor_of (+0x0CA26C0, VTable +0x1CF4118) Fast Trigger ----
-
 bool __fastcall FastTrig2_IsNeighborOf(void* trig, void* scope) {
     if (trig && scope) {
         const auto* tb = reinterpret_cast<const uint8_t*>(trig);
@@ -151,10 +136,10 @@ bool __fastcall FastTrig2_IsNeighborOf(void* trig, void* scope) {
             if (!resolved) {
                 const uint32_t fl = *reinterpret_cast<const uint32_t*>(tb + 0x60u);
                 const uint8_t* ref_sc = nullptr;
-                if      (fl & 0x02u) ref_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x10u); // ROOT
-                else if (fl & 0x04u) ref_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x20u); // PREV
-                else if (fl & 0x08u) ref_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x18u); // FROM
-                else if (fl & 0x01u) ref_sc = sc;                                                    // THIS
+                if      (fl & 0x02u) ref_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x10u);
+                else if (fl & 0x04u) ref_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x20u);
+                else if (fl & 0x08u) ref_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x18u);
+                else if (fl & 0x01u) ref_sc = sc;
                 if (ref_sc) {
                     tgt_tag = *reinterpret_cast<const uint64_t*>(ref_sc + (ref_sc[0x4Bu] != 0u ? 0x44u : 0x2Cu));
                     resolved = ((tgt_tag >> 56) != 0ULL);
@@ -185,8 +170,6 @@ bool __fastcall FastTrig_IsNeighborOf_Wrapper(void* trig, void* scope, uint64_t,
     return FastTrig2_IsNeighborOf(trig, scope);
 }
 
-// ---- N3b: dynasty (+0x0C956E0, VTable +0x1CF5658) Fast Path ----
-
 __forceinline bool EvalDynastyFast(const void* trig, const void* scope, bool& out_res) noexcept {
     if (!trig || !scope || !g_fn_ruler_has_dynasty) return false;
     const auto* tb = reinterpret_cast<const uint8_t*>(trig);
@@ -200,7 +183,6 @@ __forceinline bool EvalDynastyFast(const void* trig, const void* scope, bool& ou
     if (!carr || self_cid < 0 || self_cid >= ccnt || !carr[self_cid]) return false;
     const uint8_t* ruler = *reinterpret_cast<const uint8_t* const*>(carr[self_cid] + 0x1280u);
     if (!ruler) return false;
-    // Regency / interregnum localized dynasty string fallback (0xC95A20..0xC95A51)
     if (*reinterpret_cast<const uint64_t*>(ruler + 0x38u) == 0ULL && g_fn_ruler_has_dynasty(ruler) != 0u) {
         return false;
     }
@@ -218,8 +200,6 @@ __forceinline bool EvalDynastyFast(const void* trig, const void* scope, bool& ou
         out_res = true;
         return true;
     }
-    // Proven at 0xC95AE4..0xC95C88: if ruler dynasty string contains NO space (0x20),
-    // split() yields 1 token, loop skips, and second memcmp is identical to the first (false)!
     if (std::memchr(rs, ' ', rlen) == nullptr) {
         out_res = false;
         return true;
@@ -255,8 +235,6 @@ bool __fastcall FastTrig2_Dynasty(void* trig, void* scope) {
     return reinterpret_cast<FnTrigEval>(vtbl[0x30 / 8])(trig, scope, 0, 0);
 }
 
-// ---- N3c: CDiplomacy::GetValidCasusBellis (+0x0440DA0) CB K-SWI ----
-
 struct CbKswiEntry {
     uint8_t*         cb_obj   = nullptr;
     int32_t          cb_id    = 0;
@@ -280,7 +258,6 @@ static bool IsDirectNeighborOfFromChild(const void* ch_void) noexcept {
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ch_void);
     if (vt != g_vtbl_trig_is_neighbor) return false;
     const auto* tb = reinterpret_cast<const uint8_t*>(ch_void);
-    // Static tag unset, event_target unset, and 0xB979B0 bitmask strictly selects FROM (0x08, no higher-priority 0x02/0x04/0x10).
     if (((*reinterpret_cast<const uint64_t*>(tb + 0x48u)) >> 56) != 0ULL) return false;
     if (*reinterpret_cast<const uint64_t*>(tb + 0x78u) != 0ULL) return false;
     const uint32_t fl = *reinterpret_cast<const uint32_t*>(tb + 0x60u);
@@ -365,8 +342,6 @@ void __fastcall Hook_GetValidCasusBellis(void* out_cb_vecs, void* actor_ctry, vo
         return;
     }
 
-    // Verify mode: snapshot out_cb_vecs sizes before fast run (safe across vector reallocations!),
-    // run fast, capture fast additions, revert vec ends, run vanilla, and compare bit-for-bit!
     struct VecSnapshot { size_t orig_size = 0; std::vector<uint64_t> fast_added; };
     std::vector<VecSnapshot> v_snaps;
     const bool do_verify = g_cfg.verify_mode;
@@ -385,7 +360,6 @@ void __fastcall Hook_GetValidCasusBellis(void* out_cb_vecs, void* actor_ctry, vo
 
     g_wn_cb_calls.fetch_add(1u, std::memory_order_relaxed);
 
-    // 1. Stack-allocate valid_idx[256] (ZERO heap allocation!) and evaluate CB prereqs ONCE.
     uint16_t valid_idx[256];
     uint32_t n_valid = 0u;
     for (ptrdiff_t i = 0; i < n_cbs; ++i) {
@@ -424,7 +398,6 @@ void __fastcall Hook_GetValidCasusBellis(void* out_cb_vecs, void* actor_ctry, vo
         const uint8_t* const* carr = cmgr ? *reinterpret_cast<const uint8_t* const* const*>(cmgr + 0x118u) : nullptr;
         const int32_t ccnt = cmgr ? *reinterpret_cast<const int32_t*>(cmgr + 0x124u) : 0;
 
-        // Precompute actor + overlord chain tags ONCE (avoids walking +0x18F0 inside every target iteration!).
         uint64_t disc_tags[16]{};
         uint32_t n_disc_tags = 0u;
         disc_tags[n_disc_tags++] = actor_tag;
@@ -464,7 +437,6 @@ void __fastcall Hook_GetValidCasusBellis(void* out_cb_vecs, void* actor_ctry, vo
             const int32_t tgt_cid = static_cast<int32_t>(static_cast<int16_t>(tgt_tag >> 32));
             if (tgt_cid == excl0 || tgt_cid == excl1 || tgt_cid == excl2) continue;
 
-            // Capital discovery check against actor + overlord chain (0x441025..0x441113).
             const uint8_t* cap = *reinterpret_cast<const uint8_t* const*>(tgt + 0x14B0u);
             bool discovered = false;
             if (cap) {
@@ -489,7 +461,6 @@ void __fastcall Hook_GetValidCasusBellis(void* out_cb_vecs, void* actor_ctry, vo
             }
             if (!discovered) continue;
 
-            // Check actor+0x1548 exclusion list (0x441119..0x441143).
             if (excl_arr && excl_cnt > 0) {
                 bool skip_excl = false;
                 for (int32_t k = 0; k < excl_cnt; ++k) {
@@ -501,11 +472,9 @@ void __fastcall Hook_GetValidCasusBellis(void* out_cb_vecs, void* actor_ctry, vo
                 if (skip_excl) continue;
             }
 
-            // Update scope_target (FROM for scope_actor).
             *reinterpret_cast<int32_t*>(stgt_b + 0x28u)  = 0;
             *reinterpret_cast<uint64_t*>(stgt_b + 0x2Cu) = tgt_tag;
 
-            // Compute is_neighbor ONCE per target (exact direction matching 0xCA29F1: tgt->m_Relations[actor_cid][0x46] & 2).
             bool is_neighbor = true;
             if (actor_cid >= 0) {
                 const uint8_t* tgt_rels     = *reinterpret_cast<const uint8_t* const*>(tgt + 0x1510u);

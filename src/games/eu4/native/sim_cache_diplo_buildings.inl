@@ -1,8 +1,3 @@
-// EU4 Diplomacy & Building Native Hooks (0-RVA, 100% bit-exact, 0-LSB OOS, Ironman/MP safe):
-//   1. CCountry::UpdateCoalitionTargets (+0x038B070) — hoist dip_mgr+0xE0 partners into stack bitset ONCE
-//   2. CCountryCachedModifiers::CalcDiploRelSlots (+0x093E630) — O(deg) candidate collection from 6 dip_mgr arrays
-//   3. CProvince::CountBuildings (+0x0A034B0) + CAi::BuildBuildings (+0x0118D20) — TLS 1-entry memo strictly scoped to AI eval
-
 using FnUpdateCoalitionTargets = void(__fastcall*)(void* ctry);
 using FnCoalitionFallback      = void*(__fastcall*)();
 using FnCoalPushPtr            = void(__fastcall*)(void* vec, void* whereptr, const void* elem_ptr);
@@ -38,11 +33,6 @@ alignas(64) std::atomic<uint64_t> g_wl_diplo_fast{0};
 alignas(64) std::atomic<uint64_t> g_wl_bldg_hits{0};
 alignas(64) std::atomic<uint64_t> g_wl_mismatches{0};
 
-// ============================================================================
-// L5.1: CCountry::UpdateCoalitionTargets (0-RVA, +0x038B070)
-// Hoist dip_mgr+0xE0 partner cids into a stack 4096-bit bitset ONCE before the
-// outer gs+0x21B0 loop (zero inner dip_mgr scans when dip_mgr+0xEC == 0!).
-// ============================================================================
 __declspec(noinline) void Hook_UpdateCoalitionTargets_Verify(
     void* ctry, const void* const* fast_buf, size_t fast_cnt) {
     g_orig_wl_coal(ctry);
@@ -113,7 +103,7 @@ void __fastcall Hook_UpdateCoalitionTargets(void* ctry) {
             }
             const uint32_t wi = static_cast<uint32_t>(cid) >> 6;
             const uint64_t bm = 1ULL << (static_cast<uint32_t>(cid) & 63u);
-            if ((seen_bits[wi] & bm) != 0ULL) continue; // Exact first-match semantics!
+            if ((seen_bits[wi] & bm) != 0ULL) continue;
             seen_bits[wi] |= bm;
             const auto* ptr = *reinterpret_cast<const uint8_t* const*>(ent + 8u);
             if (ptr) {
@@ -149,7 +139,6 @@ void __fastcall Hook_UpdateCoalitionTargets(void* ctry) {
                 break;
             }
             if (partner_cnt > 0u) {
-                // Verify exact rel_base[mcid].other_cid if in-bounds (100% faithful to 0x38B127..0x38B13B)
                 if (mcid >= 0 && static_cast<size_t>(mcid) < rel_cnt) {
                     const uint8_t* rel = rel_beg + static_cast<size_t>(mcid) * 0x48u;
                     const int16_t other_cid = static_cast<int16_t>(
@@ -190,12 +179,6 @@ void __fastcall Hook_UpdateCoalitionTargets(void* ctry) {
     }
 }
 
-// ============================================================================
-// L5.2: CCountryCachedModifiers::CalcDiploRelSlots (0-RVA, +0x093E630)
-// Collect deduplicated candidate cids from the exact 6 dip_mgr arrays checked
-// by CountsTowardsRelLimit (+0xA752B0), filter by seqlock-cached active 1D08
-// bitset, and fall back to original for Native American Federations.
-// ============================================================================
 struct WlActive1D08Cache {
     alignas(64) std::atomic<uint32_t> seq{0};
     uint64_t  ses_ep   = 0;
@@ -205,7 +188,7 @@ struct WlActive1D08Cache {
     uintptr_t first_c  = 0;
     uintptr_t last_c   = 0;
     bool      overflow = false;
-    uint64_t  bits[64]{}; // 4096-bit membership set for gs+0x1D08
+    uint64_t  bits[64]{};
 };
 
 alignas(64) std::atomic<uint32_t> g_wl_active_gen{1};
@@ -221,8 +204,6 @@ void NotifyDiploBuildingsDayOrSessionChange() noexcept {
     g_wl_active_gen.fetch_add(1u, std::memory_order_release);
 }
 
-// Returns true if we successfully determined active membership for all cands[0..cand_cnt-1]
-// into out_active[0..cand_cnt-1]; false -> caller falls back to original.
 __forceinline bool QueryActive1D08Batch(const uintptr_t* act_arr, int32_t act_cnt,
                                         const int32_t* cands, uint32_t cand_cnt,
                                         uint8_t* out_active) noexcept {
@@ -232,7 +213,6 @@ __forceinline bool QueryActive1D08Batch(const uintptr_t* act_arr, int32_t act_cn
     const uintptr_t first_c = act_arr[0];
     const uintptr_t last_c  = act_arr[act_cnt - 1];
 
-    // Lock-free seqlock read attempt
     const uint32_t sq1 = g_wl_act_cache.seq.load(std::memory_order_acquire);
     if ((sq1 & 1u) == 0u &&
         g_wl_act_cache.ses_ep == ses_ep && g_wl_act_cache.gen == gen &&
@@ -251,7 +231,6 @@ __forceinline bool QueryActive1D08Batch(const uintptr_t* act_arr, int32_t act_cn
         }
     }
 
-    // Try non-blocking rebuild (if contended, caller falls back to original cleanly)
     uint32_t expected = sq1 & ~1u;
     if (!g_wl_act_cache.seq.compare_exchange_strong(expected, expected + 1u, std::memory_order_acq_rel)) {
         return false;
@@ -265,7 +244,7 @@ __forceinline bool QueryActive1D08Batch(const uintptr_t* act_arr, int32_t act_cn
         if (cid < 0 || cid >= 4096) { ov = true; break; }
         const uint32_t wi = static_cast<uint32_t>(cid) >> 6;
         const uint64_t bm = 1ULL << (static_cast<uint32_t>(cid) & 63u);
-        if ((new_bits[wi] & bm) != 0ULL) { ov = true; break; } // Duplicate guard -> fallback!
+        if ((new_bits[wi] & bm) != 0ULL) { ov = true; break; }
         new_bits[wi] |= bm;
     }
     g_wl_act_cache.ses_ep   = ses_ep;
@@ -308,7 +287,6 @@ void __fastcall Hook_CalcDiploRelSlots(void* r14) {
         g_orig_wl_diplo_slots(r14);
         return;
     }
-    // Federation check (0xA75702 -> 0x373DC0): if ctry is in a Native Federation, run exact vanilla!
     const auto* tribal = *reinterpret_cast<const uint8_t* const*>(ctry + 0x9A78u);
     if (tribal && *reinterpret_cast<void* const*>(tribal + 0x48u) != nullptr) {
         g_orig_wl_diplo_slots(r14);
@@ -333,7 +311,6 @@ void __fastcall Hook_CalcDiploRelSlots(void* r14) {
         }
         const size_t rel_cnt = static_cast<size_t>(rel_end - rel_beg) / 0x48u;
 
-        // Collect unique candidate cids from the exact 6 dip_mgr 16-byte-stride arrays checked by 0xA752B0!
         static constexpr uint32_t kDipArrOffs[6] = { 0x128u, 0xB0u, 0x68u, 0x170u, 0x80u, 0x1A0u };
         int32_t  cands[128];
         uint32_t cand_cnt = 0u;
@@ -382,7 +359,6 @@ void __fastcall Hook_CalcDiploRelSlots(void* r14) {
         }
     }
 
-    // Exact tail matching 0x93E694..0x93E753
     uint8_t* cm = fn_wl_get_cached_mods(r14);
     const uint8_t* r8 = cm + 8u;
     int32_t raw_val = 0;
@@ -428,11 +404,6 @@ void __fastcall Hook_CalcDiploRelSlots(void* r14) {
     }
 }
 
-// ============================================================================
-// L5.3: CProvince::CountBuildings (+0x0A034B0) TLS 1-entry memo strictly scoped
-// to CAi::BuildBuildings (+0x0118D20), which evaluates all buildings on the
-// same province without mutating prov+0x3B0.
-// ============================================================================
 thread_local uint32_t    t_wl_ai_build_depth = 0u;
 thread_local const void* t_wl_bldg_prov      = nullptr;
 thread_local uintptr_t   t_wl_bldg_beg       = 0u;
@@ -478,10 +449,7 @@ int32_t __fastcall Hook_CountProvBuildings(const void* prov) {
     return cnt;
 }
 
-// LTCG-safe W^X wrapper stub for CProvince::CountBuildings (+0x0A034B0):
-// Vanilla 0xA034B0 is a leaf clobbering only {RAX, RCX, RDX, R8, R9}; caller eu4.exe+0x32B240 keeps R10D live
-// across call 0xA034B0. Save/restore R10, R11, and XMM0..XMM5 with 16B stack alignment + 0x20 shadow space
-// around calling Hook_CountProvBuildings so C++ codegen can never clobber caller-live LTCG registers.
+// LTCG ABI: caller eu4.exe+0x32B240 keeps R10D live across 0xA034B0; stub saves R10/R11/XMM0..5 with 16B align + 0x20 shadow.
 void* EmitCountProvBuildingsStub() {
     auto* buf = reinterpret_cast<uint8_t*>(perf_hook::AllocNearStub(128));
     if (!buf) return nullptr;
@@ -490,27 +458,27 @@ void* EmitCountProvBuildingsStub() {
     auto u32 = [&](uint32_t v) { std::memcpy(buf + n, &v, 4); n += 4; };
     auto u64 = [&](uint64_t v) { std::memcpy(buf + n, &v, 8); n += 8; };
 
-    b(0x41); b(0x52);                               // push r10
-    b(0x41); b(0x53);                               // push r11
-    b(0x48); b(0x81); b(0xEC); u32(0x88u);          // sub rsp, 0x88 (0x20 shadow + 0x60 XMM0..5 + 8B align)
-    b(0xF3); b(0x0F); b(0x7F); b(0x44); b(0x24); b(0x20); // movdqu [rsp+0x20], xmm0
-    b(0xF3); b(0x0F); b(0x7F); b(0x4C); b(0x24); b(0x30); // movdqu [rsp+0x30], xmm1
-    b(0xF3); b(0x0F); b(0x7F); b(0x54); b(0x24); b(0x40); // movdqu [rsp+0x40], xmm2
-    b(0xF3); b(0x0F); b(0x7F); b(0x5C); b(0x24); b(0x50); // movdqu [rsp+0x50], xmm3
-    b(0xF3); b(0x0F); b(0x7F); b(0x64); b(0x24); b(0x60); // movdqu [rsp+0x60], xmm4
-    b(0xF3); b(0x0F); b(0x7F); b(0x6C); b(0x24); b(0x70); // movdqu [rsp+0x70], xmm5
+    b(0x41); b(0x52);
+    b(0x41); b(0x53);
+    b(0x48); b(0x81); b(0xEC); u32(0x88u);
+    b(0xF3); b(0x0F); b(0x7F); b(0x44); b(0x24); b(0x20);
+    b(0xF3); b(0x0F); b(0x7F); b(0x4C); b(0x24); b(0x30);
+    b(0xF3); b(0x0F); b(0x7F); b(0x54); b(0x24); b(0x40);
+    b(0xF3); b(0x0F); b(0x7F); b(0x5C); b(0x24); b(0x50);
+    b(0xF3); b(0x0F); b(0x7F); b(0x64); b(0x24); b(0x60);
+    b(0xF3); b(0x0F); b(0x7F); b(0x6C); b(0x24); b(0x70);
     b(0x48); b(0xB8); u64(reinterpret_cast<uint64_t>(&Hook_CountProvBuildings));
-    b(0xFF); b(0xD0);                               // call rax
-    b(0xF3); b(0x0F); b(0x6F); b(0x44); b(0x24); b(0x20); // movdqu xmm0, [rsp+0x20]
-    b(0xF3); b(0x0F); b(0x6F); b(0x4C); b(0x24); b(0x30); // movdqu xmm1, [rsp+0x30]
-    b(0xF3); b(0x0F); b(0x6F); b(0x54); b(0x24); b(0x40); // movdqu xmm2, [rsp+0x40]
-    b(0xF3); b(0x0F); b(0x6F); b(0x5C); b(0x24); b(0x50); // movdqu xmm3, [rsp+0x50]
-    b(0xF3); b(0x0F); b(0x6F); b(0x64); b(0x24); b(0x60); // movdqu xmm4, [rsp+0x60]
-    b(0xF3); b(0x0F); b(0x6F); b(0x6C); b(0x24); b(0x70); // movdqu xmm5, [rsp+0x70]
-    b(0x48); b(0x81); b(0xC4); u32(0x88u);          // add rsp, 0x88
-    b(0x41); b(0x5B);                               // pop r11
-    b(0x41); b(0x5A);                               // pop r10
-    b(0xC3);                                        // ret
+    b(0xFF); b(0xD0);
+    b(0xF3); b(0x0F); b(0x6F); b(0x44); b(0x24); b(0x20);
+    b(0xF3); b(0x0F); b(0x6F); b(0x4C); b(0x24); b(0x30);
+    b(0xF3); b(0x0F); b(0x6F); b(0x54); b(0x24); b(0x40);
+    b(0xF3); b(0x0F); b(0x6F); b(0x5C); b(0x24); b(0x50);
+    b(0xF3); b(0x0F); b(0x6F); b(0x64); b(0x24); b(0x60);
+    b(0xF3); b(0x0F); b(0x6F); b(0x6C); b(0x24); b(0x70);
+    b(0x48); b(0x81); b(0xC4); u32(0x88u);
+    b(0x41); b(0x5B);
+    b(0x41); b(0x5A);
+    b(0xC3);
 
     FlushInstructionCache(GetCurrentProcess(), buf, n);
     return buf;
@@ -519,7 +487,6 @@ void* EmitCountProvBuildingsStub() {
 void InitDiploBuildingsHooks(uintptr_t eu4_base) {
     if (!eu4_base) return;
 
-    // UpdateCoalitionTargets (0x38B070)
     if (eu4::kHookUpdateCoalitionTargets.rva && eu4::kHookUpdateCoalitionTargets.near_len >= 5u &&
         eu4::RVA_Fn_CoalitionFallback && eu4::RVA_Fn_CoalitionPushPtr) {
         fn_wl_coal_fbk = reinterpret_cast<FnCoalitionFallback>(eu4_base + eu4::RVA_Fn_CoalitionFallback);
@@ -527,7 +494,6 @@ void InitDiploBuildingsHooks(uintptr_t eu4_base) {
         g_wl_coal_installed = InstallHookSpec(eu4::kHookUpdateCoalitionTargets, &Hook_UpdateCoalitionTargets, &g_orig_wl_coal);
     }
 
-    // CalcDiploRelSlots (0x93E630) + UpdateActiveCountries (0x75AB30)
     if (eu4::kHookCalcDiploRelSlots.rva && eu4::kHookCalcDiploRelSlots.near_len >= 5u &&
         eu4::RVA_Fn_CountsTowardsRelLimit && eu4::kHookCtryGetCachedMods.rva &&
         eu4::RVA_g_ModDefTable &&
@@ -545,7 +511,6 @@ void InitDiploBuildingsHooks(uintptr_t eu4_base) {
         }
     }
 
-    // AiBuildBuildings (0x118D20) + CountProvBuildings (0xA034B0 via LTCG-safe W^X stub)
     if (eu4::kHookAiBuildBuildings.rva && eu4::kHookAiBuildBuildings.near_len >= 5u &&
         eu4::kHookCountProvBuildings.rva && eu4::kHookCountProvBuildings.near_len >= 5u) {
         void* stub = EmitCountProvBuildingsStub();
@@ -574,7 +539,7 @@ void InitDiploBuildingsHooks(uintptr_t eu4_base) {
     }
 }
 
-void ShutdownDiploBuildingsHooks(bool /*process_terminating*/) {
+void ShutdownDiploBuildingsHooks(bool ) {
     g_wl_coal_installed        = false;
     g_wl_diplo_slots_installed = false;
     g_wl_upd_act_installed     = false;

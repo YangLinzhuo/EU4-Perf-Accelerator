@@ -6,18 +6,17 @@
 
 namespace eu4_simcache {
 
-// Exact 48-byte layout of EU4 CAIAction (verified against 0x12A7F0 / 0x12AD6D..0x12AE0D).
 struct AiFmAction {
-    uint64_t actor_tag;   // +0x00: CCountryTag (u16 id = tag >> 32)
-    uint64_t target_tag;  // +0x08: CCountryTag (u16 id = tag >> 32)
-    uint64_t third_tag;   // +0x10: CCountryTag (u16 id = tag >> 32)
-    int32_t  field_18;    // +0x18: must be 0 to match AddOrUpdateActionScore
-    int32_t  action_type; // +0x1C: action enum/token
-    int32_t  extra_val;   // +0x20: *extra_ptr on insert (not overwritten on update)
-    uint8_t  active;      // +0x24: set to 1 on match/insert, 0 on erase / DoUpdate clear
-    uint8_t  pad25[3];    // +0x25..+0x27
-    int32_t  score;       // +0x28: *score_ptr (CFixedPoint)
-    int32_t  field_2c;    // +0x2C: 0 on insert
+    uint64_t actor_tag;
+    uint64_t target_tag;
+    uint64_t third_tag;
+    int32_t  field_18;
+    int32_t  action_type;
+    int32_t  extra_val;
+    uint8_t  active;
+    uint8_t  pad25[3];
+    int32_t  score;
+    int32_t  field_2c;
 };
 
 static_assert(sizeof(AiFmAction) == 0x30, "AiFmAction must be 48 bytes");
@@ -32,8 +31,8 @@ static_assert(offsetof(AiFmAction, score)       == 0x28, "score offset");
 static_assert(offsetof(AiFmAction, field_2c)    == 0x2C, "field_2c offset");
 
 struct AiFmActionKey {
-    uint64_t lo    = 0; // (uint64_t(uint32_t(action_type)) << 32) | (actor_id16 << 16) | target_id16
-    uint16_t third = 0; // third_id16
+    uint64_t lo    = 0;
+    uint16_t third = 0;
 
     bool operator==(const AiFmActionKey& o) const noexcept {
         return lo == o.lo && third == o.third;
@@ -76,15 +75,13 @@ struct AiFmLookupResult {
     AiFmAction*     ptr   = nullptr;
 };
 
-// Thread-local open-addressed hash table with backward-shift deletion (zero tombstones).
-// Maps (action_type, actor_id16, target_id16, third_id16) -> AiFmAction* (or MultiDuplicate).
 class AiFmActionHashTable {
 public:
     struct Slot {
         uint64_t    key_lo    = 0;
         AiFmAction* ptr       = nullptr;
         uint16_t    key_third = 0;
-        uint8_t     state     = 0; // 0=Empty, 1=Unique, 2=MultiDuplicate
+        uint8_t     state     = 0;
         uint8_t     pad[5]{};
     };
 
@@ -163,7 +160,6 @@ public:
         InsertOrMarkDup(key, ptr);
     }
 
-    // Backward-shift deletion preserves linear-probing cluster invariants with ZERO tombstones.
     bool Erase(const AiFmActionKey& key) noexcept {
         if (slots_.empty()) return false;
         uint32_t idx = key.Hash() & mask_;
@@ -187,8 +183,6 @@ public:
             }
             const AiFmActionKey ck{cs.key_lo, cs.key_third};
             const uint32_t home = ck.Hash() & mask_;
-            // Check whether `home` lies cyclically in (hole, cur]:
-            // if NOT, moving `cur` back into `hole` shortens or keeps its probe distance valid.
             const uint32_t dist_cur  = (cur - home) & mask_;
             const uint32_t dist_hole = (hole - home) & mask_;
             if (dist_hole < dist_cur) {
@@ -208,7 +202,6 @@ private:
             mask_ = 127u;
             return;
         }
-        // Keep load factor <= 60% for ~1.1 average probe length.
         if ((occupied_ + 1u) * 5u > slots_.size() * 3u) {
             Grow(slots_.size() * 2u);
         }
@@ -246,7 +239,7 @@ private:
             }
             if (s.key_lo == key.lo && s.key_third == key.third) {
                 s.ptr   = nullptr;
-                s.state = 2u; // MultiDuplicate: delegate cleanly to vanilla
+                s.state = 2u;
                 return;
             }
             idx = (idx + 1u) & mask_;
@@ -262,4 +255,4 @@ private:
     int32_t            synced_count_ = -1;
 };
 
-} // namespace eu4_simcache
+}

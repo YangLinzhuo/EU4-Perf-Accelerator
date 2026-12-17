@@ -181,7 +181,6 @@ eng::algo::MsvcStringMapMirror g_w2_region_mirror{};
 eng::algo::MsvcStringMapMirror g_w2_pgroup_mirror{};
 eng::algo::MsvcStringMapMirror g_w2_cont_mirror{};
 
-// CRITICAL: Never cache geo triggers by trigger-object pointer!
 // EU4 trigger_switch reuses ONE CTrigger instance and mutates trig+0x68 in place per branch.
 template <uint32_t DbMapOff, typename FallbackFn>
 __forceinline const void* ResolveGeoTargetByName(eng::algo::MsvcStringMapMirror& mirror,

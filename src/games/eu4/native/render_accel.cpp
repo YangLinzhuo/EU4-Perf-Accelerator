@@ -73,13 +73,13 @@ FnDepDisable        g_orig_dep_disable    = nullptr;
 
 struct SupportIndepGuardSpec {
     uint32_t           fn_rva          = 0u;
-    uint32_t           off_sup_list    = 0u; // CCountry::supporters_head (0x19A0)
-    uint32_t           off_rel_tbl     = 0u; // CCountry::rel_entries     (0x1510)
-    uint32_t           off_sup_arr     = 0u; // CDiplomacy::sup_indep_arr (0x170)
-    uint32_t           off_sup_cnt     = 0u; // CDiplomacy::sup_indep_cnt (0x17C)
-    uint32_t           off_diplo_cache = 0u; // CCountry::+0x23C8
-    uint32_t           off_28c0        = 0u; // CCountry::+0x28C0
-    uint32_t           sup_obj_size    = 0u; // sizeof(CSupportIndependence) = 0x40
+    uint32_t           off_sup_list    = 0u;
+    uint32_t           off_rel_tbl     = 0u;
+    uint32_t           off_sup_arr     = 0u;
+    uint32_t           off_sup_cnt     = 0u;
+    uint32_t           off_diplo_cache = 0u;
+    uint32_t           off_28c0        = 0u;
+    uint32_t           sup_obj_size    = 0u;
     FnSupCancel        fn_cancel       = nullptr;
     FnSupDtor          fn_dtor         = nullptr;
     FnOpDeleteSized    fn_delete       = nullptr;
@@ -592,11 +592,7 @@ void __fastcall Hook_BookmarkDiploExec(void* cmd, uint8_t forward) {
     tl_bookmark_diplo_failed = prev_failed;
 }
 
-// Pure 0-RVA resolver for vanilla EU4 CDependency::OnDisable (relation.cpp:1247/1248).
-// Vanilla iterates `[vassal + 0x19A0]` (support-independence linked list) while calling
-// `UpdateCachedDiplomaticLists` (0x442FE0) inside the loop body, freeing the current node
-// before `mov rax, [rbx + 0x10]` — a deterministic UAF + NULL-deref crash when >=2 nations
-// support a subject's independence and its overlord is annexed.
+// Vanilla CDependency::OnDisable frees [vassal+0x19A0] nodes during its own list walk; drain via stack snapshot first.
 bool ResolveSupportIndepGuard(uintptr_t eu4_base, SupportIndepGuardSpec& out) {
     out = SupportIndepGuardSpec{};
     if (!eu4_base || eu4::RVA_g_CountryMgr == 0u) return false;
@@ -842,8 +838,6 @@ void __fastcall Hook_SupportIndepUAFGuard(void* dep, uint8_t a2, uint8_t cancel_
         return;
     }
 
-    // Drain the support-independence list safely from a stack snapshot BEFORE entering
-    // vanilla's buggy linked-list loop (0xA6196D..0xA61AE1) that dereferences freed nodes.
     int32_t total_cancelled = 0;
     int32_t null_skipped = 0;
     uintptr_t prev_head = 0;
@@ -870,7 +864,6 @@ void __fastcall Hook_SupportIndepUAFGuard(void* dep, uint8_t a2, uint8_t cancel_
             const uintptr_t sup_c = read_country(sup_cid);
             if (!sup_c) continue;
 
-            // Exact lookup matching 0xA61996..0xA619E3
             void* sup_rel = nullptr;
             uintptr_t rel_tbl = 0;
             if (eu4::SafeReadPod(sup_c + g_sup_guard.off_rel_tbl, rel_tbl) && rel_tbl) {
@@ -909,7 +902,6 @@ void __fastcall Hook_SupportIndepUAFGuard(void* dep, uint8_t a2, uint8_t cancel_
             g_sup_guard.fn_delete(sup_rel, g_sup_guard.sup_obj_size);
             ++total_cancelled;
 
-            // Exact 6 vanilla post-cancel updates (0xA619EC..0xA61AC9)
             if (const uintptr_t c1 = read_country(sup_cid)) {
                 g_sup_guard.fn_notify(reinterpret_cast<void*>(c1), g_sup_guard.str_1247);
             }
@@ -949,9 +941,6 @@ void __fastcall Hook_SupportIndepUAFGuard(void* dep, uint8_t a2, uint8_t cancel_
         }
     }
 
-    // Now [vassal + 0x19A0] is empty so vanilla skips 0xA6196D..0xA61AE1 while preserving
-    // original `cancel_sup` (r12b) for downstream 0xA61C80. If any ghost node remained,
-    // pass 0 as a last-resort anti-crash guard.
     uintptr_t rem_head = 0;
     const uint8_t pass_flag = (eu4::SafeReadPod(vassal + g_sup_guard.off_sup_list, rem_head) && rem_head != 0u)
                                   ? 0u
@@ -1073,8 +1062,9 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
-    return g_d3d9_installed || g_outliner_installed || g_govmech_guard_installed ||
-           g_diplo_uaf_guard_installed || g_sup_indep_guard_installed;
+    return g_d3d9_installed || g_vsync_installed || g_outliner_installed ||
+           g_govmech_guard_installed || g_diplo_uaf_guard_installed ||
+           g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed;
 }
 
 void PreUnhookRenderAccel(bool process_terminating) {

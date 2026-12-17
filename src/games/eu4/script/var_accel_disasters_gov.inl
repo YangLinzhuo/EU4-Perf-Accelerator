@@ -1141,7 +1141,6 @@ struct DisasterBitsetIndex {
     std::unordered_map<uintptr_t, std::vector<uint64_t>> cult_masks;
     std::unordered_map<uintptr_t, std::vector<uint64_t>> cg_masks;
 
-    // Parallel can_start (+0xB0) K-SWI masks (applied strictly when proging[i] == 0).
     std::vector<uint64_t> start_mask_valid;
     std::vector<uint64_t> start_mask_any_tag;
     std::vector<uint64_t> start_mask_subj_0;
@@ -1356,7 +1355,6 @@ bool EnsureDisasterIndex(void* const* beg, uint32_t n, void* live_scope) {
         ent.max_year = acc.max_year;
         ent.min_cities = acc.min_cities;
 
-        // Also index can_start (+0xB0) for fast rejection when proging[i] == 0.
         GovNameExtractAcc sacc{};
         ExtractGovNameConjunction(reinterpret_cast<uint8_t*>(obj) + 0xB0, true, 0, live_scope, sacc, start_unindexed_vtbls);
         if (!sacc.perm_false) {
@@ -3770,8 +3768,6 @@ void __fastcall DetourAllProvCount(void* trig_void, void* parent_scope, int32_t*
     HOT_INC(g_semijoin_allprov_hits);
 }
 
-// Lock-free shared SeqlockRing for pure self-only any_country triggers
-// active during both MonCtrySer and parallel CtryTbb1 UpdateTriggeredModifiers!
 struct PureAnyCtryKey {
     uintptr_t trig = 0;
     uint64_t  session = 0;
@@ -4078,7 +4074,6 @@ bool __fastcall DetourAnyCountryTrig(void* trig_void, void* parent_scope, uint64
     auto* jcb = reinterpret_cast<const uint8_t*>(join_ch);
     const uint64_t static_t = *reinterpret_cast<const uint64_t*>(jcb + 0x48);
     const uint32_t scope_fl = *reinterpret_cast<const uint32_t*>(jcb + 0x60);
-    // Only push down static tags or ROOT/PREV/FROM/EVENT_TARGET (never THIS!).
     if ((static_t >> 56) == 0ULL && (scope_fl & (2u | 4u | 8u | 16u)) == 0u) {
         return orig_fn(trig_void, parent_scope, a3, a4);
     }
@@ -5585,12 +5580,6 @@ void __fastcall DetourDailyProvTbb1(void* prov_void, const int32_t* rand_table) 
     }
 }
 
-// ============================================================================
-// Country MTTH K-SWI (CCountry::CheckRandomEvents, +0x03CE5B0)
-// Flattens the 3 sorted buckets in ev_mgr (+0x78/+0x84/+0xB8, +0x90/+0x9C/+0xBC,
-// +0xA8/+0xB4) preserving 100% exact iteration order, active slice ranges,
-// fire_only_once hash-bucket checks, stateless RNG parity, and ctry+0x9950 queue.
-// ============================================================================
 constexpr uint32_t kMaxCtryMtthEvents = 8192u;
 constexpr uint32_t kMaxCtryMtthWords  = kMaxCtryMtthEvents / 64u;
 

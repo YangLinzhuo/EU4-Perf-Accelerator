@@ -81,8 +81,6 @@ bool DumpEu4BodyContractsHeader(uintptr_t module_base,
                                 bool is_live_relocated,
                                 const char* out_header_path);
 
-// Fault-injection entry point for offline unit tests: forces specified symbol names to be treated
-// as unresolved AFTER scanning (never touching disk cache) to verify granular SubsystemCaps degradation.
 bool ResolveAllEu4SymbolsWithFaults(uintptr_t module_base,
                                     SigResolveReport& out,
                                     bool is_live_relocated,

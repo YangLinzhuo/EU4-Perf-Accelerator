@@ -148,7 +148,6 @@ void TestUmbraAndBloom() {
 
 void TestSeqlockRingMultiThread() {
     eng::algo::SeqlockRing<uint64_t, uint64_t, 64, 32> ring;
-    // Epoch 0 is reserved for uninitialized slots: must NEVER return false-positive hit on zero key!
     {
         uint64_t bogus = 999ULL;
         CHECK(!ring.TryLookupOnce(0u, 0ULL, bogus), "SeqlockRing rejects cur_epoch==0 in TryLookupOnce");
@@ -359,7 +358,6 @@ void TestEngineCorePrimitives() {
         CHECK(committed == static_cast<size_t>(kN) && exact,
               "DeterministicPool + CurrentWorkerIndex + CommitUniqueKeysInOrder exact across 4096 items");
 
-        // Exception-safety barrier check: throwing on caller thread must drain workers cleanly without hang/UAF
         bool caught = false;
         try {
             pool.Dispatch(0, 4096, nullptr, [](void*, int32_t, std::atomic<int32_t>*) {
@@ -373,7 +371,6 @@ void TestEngineCorePrimitives() {
         }
         CHECK(caught, "DeterministicPool caller exception propagated cleanly after barrier drain");
 
-        // Pool must still work cleanly after exception recovery + DispatchOrInline
         std::vector<int32_t> out2(64, 0);
         pool.DispatchOrInline(0, 64, out2.data(), [](void* ctx, int32_t idx, std::atomic<int32_t>*) {
             reinterpret_cast<int32_t*>(ctx)[idx] = idx + 7;
@@ -725,7 +722,6 @@ void TestMpTransferEngine() {
         mgr.OnStartTransfer(kKey, 100u * 1024u * 1024u, 10, 384 * 1024, TransportKind::SteamP2P, 200.0);
         CHECK(mgr.IsFlushBoostActive(200.0), "Active send transfer enables flush boost");
 
-        // Kickoff timeout before ACK (-1): must return handled=false so vanilla timeout runs
         PumpPlan pre_kick = mgr.OnUpdateTick(kKey, 250.0);
         CHECK(!pre_kick.handled, "OnUpdateTick before kickoff ACK delegates to vanilla timeout");
 
@@ -747,14 +743,11 @@ void TestMpTransferEngine() {
               "Update tick resumes backpressure-paused chunk 4");
         CHECK(mgr.OnChunkSendResult(kKey, 4, true, 200.3), "Resumed chunk 4 succeeds");
 
-        // Simulate 11s timeout (last_acked == 0, max_sent == 4): must rewind strictly to chunk 1,
-        // probe with single head chunk [1, 2), and halve target_window (4 -> 2).
         PumpPlan rt = mgr.OnUpdateTick(kKey, 211.5);
         CHECK(rt.handled && rt.is_retransmit && rt.start_chunk == 1 && rt.end_chunk_excl == 2,
               "Timeout rewinds to last_acked+1 and probes single head chunk");
         CHECK(mgr.OnChunkSendResult(kKey, 1, true, 211.5), "Retransmit head chunk succeeds");
 
-        // Delayed in-flight ACK 3 (<= max_sent == 4, > rewound next_sent == 1) MUST be accepted!
         PumpPlan p_delayed = mgr.OnAckReceived(kKey, 3, 211.55);
         CHECK(p_delayed.handled && p_delayed.start_chunk == 4 && p_delayed.end_chunk_excl == 6,
               "Delayed ACK beyond rewound next_sent (<= max_sent) advances window with halved W=2");
@@ -1002,12 +995,10 @@ void TestV304AppendedEngineComponents() {
         CHECK(mirror.TryFind(&host_map, &k3, out) && out == &vals[2], "MsvcStringMapMirror heap string hit #2");
         CHECK(mirror.TryFind(&host_map, &kmiss, out) && out == nullptr, "MsvcStringMapMirror miss returns nullptr");
 
-        // Mutate host_map size -> must auto-rebuild and see new key!
         host_map["new_dynamic_region_key"] = &vals[3];
         std::string k4 = "new_dynamic_region_key";
         CHECK(mirror.TryFind(&host_map, &k4, out) && out == &vals[3], "MsvcStringMapMirror auto-rebuilds on size change");
 
-        // trigger_switch in-place mutation at the SAME std::string address must resolve each branch accurately
         std::string reused_trig_key = "short";
         CHECK(mirror.TryFind(&host_map, &reused_trig_key, out) && out == &vals[0], "trigger_switch branch 0 resolves");
         reused_trig_key = "china_superregion";
@@ -1102,7 +1093,6 @@ void TestAtomicEpochBitCacheMultiThread() {
     auto cache = std::make_unique<eng::algo::AtomicEpochBitCache<10u, 37u>>();
     cache->Reset(10u);
 
-    // Out-of-range key and under-base epoch must be rejected
     {
         auto bad_k = cache->Prepare(10u, (1ULL << 37) | 1ULL);
         auto bad_e = cache->Prepare(9u, 1ULL);
@@ -1112,7 +1102,6 @@ void TestAtomicEpochBitCacheMultiThread() {
         CHECK(!bad_w.valid, "AtomicEpochBitCache rejects ep_off >= kMaxEpochOff");
     }
 
-    // Stale snapshot prepared BEFORE Reset() must NEVER hit AFTER Reset() even with same relative ep_off
     {
         auto pre_snap = cache->Prepare(10u, 0x12345ULL);
         CHECK(pre_snap.valid, "AtomicEpochBitCache valid pre-reset snap");
@@ -1179,7 +1168,6 @@ void TestAtomicEpochBitCacheMultiThread() {
 }
 
 void TestSixEngineNextGenPrimitives() {
-    // 1. algo_core: WitnessCache + IntervalBoundPruner
     {
         algo::WitnessCache<uint32_t, uint32_t, 256u> wc;
         uint32_t active_witness = 77u;
@@ -1204,7 +1192,6 @@ void TestSixEngineNextGenPrimitives() {
               "IntervalBoundPruner double-blind verifier exact");
     }
 
-    // 2. engine_core + clausewitz_kit: ParallelSaveArena + SavePipelineBridge (Async + SyncDirect Hotjoin)
     {
         auto serialize_ent = [](uint32_t id, eng::save::ShardByteWriter& w) {
             w.write_str("E=");
@@ -1245,7 +1232,6 @@ void TestSixEngineNextGenPrimitives() {
         DeleteFileW(save_path.c_str());
     }
 
-    // EpochReadSnapshot + AssetMetaCache + LocDedupIndex + GfxUploadCoalescer + GovernorCore pacing
     {
         ckit::EpochReadSnapshot<uint32_t> snap;
         snap.rebuild(32u, [](size_t i) { return static_cast<uint32_t>(i * 7u); });
@@ -1286,7 +1272,6 @@ void TestSixEngineNextGenPrimitives() {
               "FrameGovernor v2 Input-First Pacing verified");
     }
 
-    // 4. sig_engine: CapabilityAuditSummary
     {
         const sig_engine::AnchorContract contracts[] = {
             { "save_shard",  sig_engine::EngineCapability::SaveParallelShard, sig_engine::DeterminismProof::BitExact,                true,  true, false },
@@ -1304,7 +1289,6 @@ void TestSixEngineNextGenPrimitives() {
               "sig_engine CapabilityAuditSummary MP-ready across all 4 new capabilities");
     }
 
-    // StartupPrefetchEngine + PathMemoCache + VfsDirectoryIndex + DeferredChecksumPipeline + ModifierResetBuffer/SharedModifierTable
     {
         algo::PathMemoCache<uint64_t, int64_t, 256u> pm;
         const int64_t d0 = algo::ExactGridDistance::dist_fixed_1e3(0, 0, 3, 4);
@@ -1369,23 +1353,14 @@ static void OnTestRoReset() noexcept { g_lifecycle_ro_hits.fetch_add(1, std::mem
 static void OnTestWbReset() noexcept { g_lifecycle_wb_hits.fetch_add(1, std::memory_order_relaxed); }
 
 void TestStructOffsetExtractorAndSessionLifecycleBus() {
-    // 1. sig_engine: Dynamic struct-field offset & stride extractor (multi-anchor fail-closed consensus)
     {
-        // mov rax, [rcx+0x1338] -> 48 8B 81 38 13 00 00
         const uint8_t fn_disp1[] = { 0x55, 0x48, 0x8B, 0x81, 0x38, 0x13, 0x00, 0x00, 0xC3 };
-        // mov rdx, [rsi+0x1338] -> 48 8B 96 38 13 00 00
         const uint8_t fn_disp2[] = { 0x48, 0x8B, 0x96, 0x38, 0x13, 0x00, 0x00, 0xC3 };
-        // Conflicting second site: mov rdx, [rsi+0x1340]
         const uint8_t fn_disp_bad[] = { 0x48, 0x8B, 0x96, 0x40, 0x13, 0x00, 0x00, 0xC3 };
-        // Negative disp8: mov rax, [rbp-0x10] -> 48 8B 45 F0 (must be rejected as negative!)
         const uint8_t fn_neg_disp8[] = { 0x48, 0x8B, 0x45, 0xF0, 0xC3 };
-        // imul rax, rdx, 0x2E10 -> 48 69 C2 10 2E 00 00
         const uint8_t fn_stride[] = { 0x48, 0x69, 0xC2, 0x10, 0x2E, 0x00, 0x00, 0xC3 };
-        // test byte ptr [rcx+0x958], 0x10 -> F6 81 58 09 00 00 10
         const uint8_t fn_bittest[] = { 0xF6, 0x81, 0x58, 0x09, 0x00, 0x00, 0x10, 0xC3 };
-        // Conflicting bitmask at same offset: test byte ptr [rcx+0x958], 0x20
         const uint8_t fn_bittest_bad_aux[] = { 0xF6, 0x81, 0x58, 0x09, 0x00, 0x00, 0x20, 0xC3 };
-        // Ambiguous buffer with two distinct displacements matching the same mask
         const uint8_t fn_ambig[] = {
             0x48, 0x8B, 0x81, 0x38, 0x13, 0x00, 0x00,
             0x48, 0x8B, 0x81, 0x48, 0x13, 0x00, 0x00
@@ -1412,7 +1387,6 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
               out_off == 0x1338u && !conflict,
               "StructFieldExtractor multi-anchor Disp32 consensus exact");
 
-        // Quorum check: 1-of-2 must fail when anchor_count == 2 and min_agreed == 0 (auto quorum 2)
         const uint8_t* ptrs_quorum_miss[2] = { fn_disp1, nullptr };
         const size_t   lens_quorum_miss[2] = { sizeof(fn_disp1), 0u };
         out_off = 0u;
@@ -1429,7 +1403,6 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
               conflict && out_off == 0u,
               "StructFieldExtractor rejects anchor disagreement fail-closed");
 
-        // Negative disp8 rejection
         sig_engine::StructFieldAnchor neg_anc = {
             {0x48, 0x8B, 0x45, 0x00},
             {0xFF, 0xFF, 0xFF, 0x00},
@@ -1464,7 +1437,6 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
               bit_off == 0x958u && bit_mask == 0x10u,
               "StructFieldExtractor extracts BitTestMask offset & bitmask exact");
 
-        // BitTestMask aux disagreement across 2 anchors MUST fail-closed with conflict=true
         sig_engine::StructFieldSpec bit_spec{};
         bit_spec.name = "flags_bit";
         bit_spec.anchor_count = 2u;
@@ -1492,14 +1464,13 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
               "AuditStructLayout fails closed on null specs or zero count");
     }
 
-    // 2. clausewitz_kit: 3-phase SessionLifecycleBus (ReadOnlyCache vs WriteBackStore isolation & concurrency)
     {
         g_lifecycle_ro_hits.store(0, std::memory_order_relaxed);
         g_lifecycle_wb_hits.store(0, std::memory_order_relaxed);
 
         ckit::lifecycle::SessionLifecycleBus<8u> bus;
         CHECK(bus.RegisterReadOnlyCache(&OnTestRoReset) &&
-              bus.RegisterReadOnlyCache(&OnTestRoReset) && // idempotent duplicate
+              bus.RegisterReadOnlyCache(&OnTestRoReset) &&
               bus.RegisterWriteBackStore(&OnTestWbReset) &&
               bus.read_only_count() == 1u && bus.write_back_count() == 1u,
               "SessionLifecycleBus registers ReadOnlyCache & WriteBackStore idempotently");
@@ -1518,12 +1489,10 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
               bus.writeback_epoch() == we0,
               "SessionLifecycleBus PostSaveLoad invalidates ReadOnlyCache ONLY (WriteBackStore preserved)");
 
-        // Direct transition NotifyWorldInitBegin(W2) from live W1 clears stale W1 caches immediately
         bus.NotifyWorldInitBegin(0x2000u);
         CHECK(g_lifecycle_ro_hits.load() == 2 && g_lifecycle_wb_hits.load() == 0,
               "SessionLifecycleBus NotifyWorldInitBegin(W2) clears stale W1 ReadOnlyCaches immediately");
 
-        // Concurrent 4-thread PollWorldPointer race on W2 -> W3: exactly one wins, all observe quiescent state
         std::atomic<int> winners{0};
         std::vector<std::thread> racers;
         for (int t = 0; t < 4; ++t) {
@@ -1540,7 +1509,6 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
         CHECK(winners.load() == 1 && g_lifecycle_ro_hits.load() == 3 && g_lifecycle_wb_hits.load() == 0,
               "SessionLifecycleBus concurrent PollWorldPointer serializes invalidation cleanly");
 
-        // PreWorldDestroy clears observed_world_ (prevents heap-reuse ABA) & invalidates BOTH stores
         bus.NotifyPreWorldDestroy();
         CHECK(bus.observed_world() == 0u &&
               g_lifecycle_ro_hits.load() == 4 && g_lifecycle_wb_hits.load() == 1 &&
@@ -1552,7 +1520,6 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
 }
 
 void TestNewSharedSdkPrimitives() {
-    // 1. algo_core: FlagContainerIndex (Bloom + Open-Addressed TLS index + first-match)
     {
         struct alignas(8) MockFlag { uint8_t raw[0x30]{}; };
         std::vector<MockFlag> arr(32);
@@ -1570,7 +1537,6 @@ void TestNewSharedSdkPrimitives() {
               "FlagContainerIndex rejects missing key");
     }
 
-    // 2. algo_core: RadixSortKeyVal16Sequential + FloydBinaryHeapSiftDown
     {
         std::mt19937_64 rng(0x5A17D00Du);
         std::vector<eng::algo::KeyVal16> a(512), ref(512), tmp;
@@ -1600,16 +1566,15 @@ void TestNewSharedSdkPrimitives() {
         CHECK(heap_ok, "FloydBinaryHeapSiftDown builds valid min-heap");
     }
 
-    // 3. clausewitz_kit: DualMapWxCodeSlabPool + CompactX64Asm (strict W^X PAGE_EXECUTE_READ)
     {
         ckit::jit::CompactX64Asm a;
         const uint32_t lbl_done = a.NewLabel();
-        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // endbr64
-        a.B(0xB8u); a.I32(42);           // mov eax, 42
+        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu);
+        a.B(0xB8u); a.I32(42);
         a.EmitJmp(lbl_done);
-        a.B(0x31u, 0xC0u);               // xor eax, eax (skipped)
+        a.B(0x31u, 0xC0u);
         a.Bind(lbl_done);
-        a.B(0xC3u);                      // ret
+        a.B(0xC3u);
         CHECK(a.ResolveFixups(), "CompactX64Asm ResolveFixups succeeded");
 
         ckit::jit::DualMapWxCodeSlabPool pool;
@@ -1623,7 +1588,6 @@ void TestNewSharedSdkPrimitives() {
         pool.ReleaseAll();
     }
 
-    // 4. clausewitz_kit: LocHashTableCache + LocFindByHashFast
     {
         const char text_pool[] = "alpha\0beta\0gamma\0";
         alignas(8) uint8_t loc_mgr[0x40]{};
@@ -1633,7 +1597,7 @@ void TestNewSharedSdkPrimitives() {
 
         ckit::loc::LocHashEntry entries[3]{
             { 100ULL, 0, 0 },
-            { 100ULL, 6, 0 },  // duplicate hash -> must keep first (0 -> "alpha")
+            { 100ULL, 6, 0 },
             { 200ULL, 11, 0 },
         };
         alignas(8) uint8_t loc_obj[0x40]{};
@@ -1656,7 +1620,6 @@ void TestNewSharedSdkPrimitives() {
         CHECK(handled && r3 == nullptr, "LocFindByHashFast returns nullptr on miss");
     }
 
-    // 5. clausewitz_kit: Render2dTreeIterative (invisible-leaf skip + visible child emission)
     {
         alignas(16) uint8_t gfx[0x200]{};
         const int32_t vp[2] = { 1920, 1080 };
@@ -1671,8 +1634,8 @@ void TestNewSharedSdkPrimitives() {
         alignas(16) uint8_t child_invis[0x180]{};
         uint8_t* kids[2] = { child_invis, child_vis };
 
-        root[0x154] = 1u; // visible
-        root[0x138] = 1u; // children enabled
+        root[0x154] = 1u;
+        root[0x138] = 1u;
         const int32_t ccnt = 2;
         uint8_t* const* kids_p = kids;
         std::memcpy(root + 0xD0, &kids_p, sizeof(kids_p));
@@ -1681,8 +1644,8 @@ void TestNewSharedSdkPrimitives() {
         std::memcpy(root + 0x80, &rx, 4u);
         std::memcpy(root + 0x84, &ry, 4u);
 
-        child_invis[0x154] = 0u; // invisible leaf -> must be skipped
-        child_vis[0x154]   = 1u; // visible leaf
+        child_invis[0x154] = 0u;
+        child_vis[0x154]   = 1u;
         const float cx = 5.0f, cy = 7.0f;
         std::memcpy(child_vis + 0x80, &cx, 4u);
         std::memcpy(child_vis + 0x84, &cy, 4u);
@@ -1700,7 +1663,6 @@ void TestNewSharedSdkPrimitives() {
               "Render2dTreeIterative skips invisible leaf and accumulates transforms accurately");
     }
 
-    // P0-2 Soundness: MiniSSA must preserve div_fallback_eff on div-by-0 and present[] on non-present identity ops.
     {
         static int s_div0_calls = 0;
         s_div0_calls = 0;
@@ -1718,7 +1680,6 @@ void TestNewSharedSdkPrimitives() {
             ++s_div0_calls;
         };
 
-        // Case 1: var1 = 1000; var2 = 0; var1 /= var2 (with div_fallback_eff != nullptr) -> callback MUST fire!
         ckit::ir::MicroOp div_ops[3]{};
         div_ops[0].op = ckit::ir::MOP_SET_IMM; div_ops[0].lhs_id = 1; div_ops[0].imm = 1000;
         div_ops[1].op = ckit::ir::MOP_SET_IMM; div_ops[1].lhs_id = 2; div_ops[1].imm = 0;
@@ -1734,7 +1695,6 @@ void TestNewSharedSdkPrimitives() {
             for (auto& cp : tbl.chunks) delete cp.load(std::memory_order_relaxed);
         }
 
-        // Case 2: var2 = 0; var3 += var2 (var3 not previously present) -> var3 MUST become present!
         ckit::ir::MicroOp id_ops[2]{};
         id_ops[0].op = ckit::ir::MOP_SET_IMM; id_ops[0].lhs_id = 2; id_ops[0].imm = 0;
         id_ops[1].op = ckit::ir::MOP_ADD_VAR; id_ops[1].lhs_id = 3; id_ops[1].rhs_id = 2;
@@ -1750,18 +1710,15 @@ void TestNewSharedSdkPrimitives() {
         }
     }
 
-    // P0-6: Schmitt deadband in steady state + P2 forgetting + CompactCusumQ4 3-tick shift + sqrt(k) batch tail.
     {
         ckit::frame::GovernorCore gov;
         ckit::frame::GovernorPolicy pol{};
         pol.fg_speed5_render_ms = 100.0;
         gov.Init(pol);
-        // Feed 1500 early 40ms frames, then 1500 late 8ms frames -> forgetting P2 must drop well below 40ms.
         for (uint32_t i = 0u; i < 1500u; ++i) gov.RecordFrameRenderUs(i * 50000ULL, 40000ULL);
         for (uint32_t i = 1500u; i < 3000u; ++i) gov.RecordFrameRenderUs(i * 50000ULL, 8000ULL);
         CHECK(gov.RenderP95Us() < 25000ULL, "P0-6 P2Quantile95 forgets ancient early-game spikes");
 
-        // Steady-state Schmitt deadband: after IMC-PI settles on 8ms frames, +/-1ms drift stays locked.
         gov.ResetRenderThrottle();
         gov.reset_pacing_telemetry();
         uint64_t ts = 1000000ULL;
@@ -1771,21 +1728,20 @@ void TestNewSharedSdkPrimitives() {
         }
         const uint32_t m0 = gov.ComputeAdaptiveIntervalMs(ts, 16u, 100u, 16u, 250000ULL, 500000ULL, 20u);
         ts += 40000ULL;
-        gov.RecordFrameRenderUs(ts, 8150ULL); // tiny steady-state jitter
+        gov.RecordFrameRenderUs(ts, 8150ULL);
         const uint32_t m1 = gov.ComputeAdaptiveIntervalMs(ts, 16u, 100u, 16u, 250000ULL, 500000ULL, 20u);
         CHECK(m0 == m1, "P0-6 Schmitt deadband suppresses steady-state +/-1ms jitter");
 
-        // CompactCusumQ4: 1-tick spike rejected, 3-tick 16x Barbarossa shift adapts immediately!
         ckit::sched::EwmaCostTable<256u> tab{};
         const uintptr_t k = 0x12340ULL;
         for (int i = 0; i < 16; ++i) tab.Update(k, 1000u);
-        tab.Update(k, 16000u); // 1-tick spike
+        tab.Update(k, 16000u);
         const uint32_t after_spike = tab.Lookup(k);
         CHECK(after_spike < 4000u, "P0-6 CompactCusumQ4 rejects 1-tick spike");
-        tab.Update(k, 1000u); // back to normal
+        tab.Update(k, 1000u);
         tab.Update(k, 16000u);
         tab.Update(k, 16000u);
-        tab.Update(k, 16000u); // 3-tick regime jump
+        tab.Update(k, 16000u);
         CHECK(tab.Lookup(k) >= 12000u, "P0-6 CompactCusumQ4 tracks 3-tick 16x regime shift");
     }
 
@@ -1793,7 +1749,6 @@ void TestNewSharedSdkPrimitives() {
 }
 
 void TestWaveBPrimitives() {
-    // 1. Wave B-1 / P0-7: Zero-Alloc DBSP (TlsDeltaBumpLog + FlatIndexedZSet + DbspBilinearJoinZeroAlloc + Guard + BitMatrix3And)
     {
         using DeltaA = ckit::dbsp::ZDelta<uint32_t, uint32_t>;
         using DeltaB = ckit::dbsp::ZDelta<uint32_t, uint32_t>;
@@ -1804,7 +1759,6 @@ void TestWaveBPrimitives() {
         idx_a.Clear();
         idx_b.Clear();
 
-        // Reference maps for exact oracle parity across 40 rounds of concurrent A & B mutations
         std::map<std::pair<uint32_t, uint32_t>, int64_t> ref_a, ref_b;
         std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int64_t> inc_join;
         std::mt19937 rng(0xDB590007u);
@@ -1841,7 +1795,6 @@ void TestWaveBPrimitives() {
                 });
             CHECK(ok, "DBSP bilinear join succeeded without overflow");
 
-            // Brute-force oracle: exact A_new |><| B_new
             std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int64_t> oracle;
             for (const auto& [ka, wa] : ref_a) {
                 for (const auto& [kb, wb] : ref_b) {
@@ -1854,7 +1807,6 @@ void TestWaveBPrimitives() {
             CHECK(inc_join == oracle, "DBSP zero-alloc bilinear join exact parity");
         }
 
-        // ClosedSourceIvmGuard detects silent element change
         uint64_t arr[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
         ckit::dbsp::ClosedSourceIvmGuard guard{};
         guard.Capture(arr, 8u, sizeof(uint64_t), 1u);
@@ -1862,7 +1814,6 @@ void TestWaveBPrimitives() {
         arr[4] = 999;
         CHECK(!guard.Matches(arr, 8u, sizeof(uint64_t), 1u), "ClosedSourceIvmGuard detects silent mid-element mutation");
 
-        // DbspBitMatrix3And<128> incremental 3-plane intersection
         static ckit::dbsp::DbspBitMatrix3And<128u> bm;
         bm.Clear();
         bm.SetPlaneBit(0u, 3u, 70u, true);
@@ -1881,10 +1832,7 @@ void TestWaveBPrimitives() {
         CHECK(!bm.IsEligible(3u, 5u) && bm.IsEligible(3u, 70u), "BitMatrix3And incremental clear");
     }
 
-    // 2. Purity-Lattice Partial-Order Conjunction DP
     {
-        // 4 predicates: p1 depends on p0 (p0 must run before p1), p2 is P2 barrier, p3 after barrier.
-        // Without prereq, p1 (cheap, high fail) would be scheduled before p0; partial-order DP must keep p0 < p1.
         const algo_core::PredicatePurity pur[4] = {
             algo_core::PredicatePurity::P0_StrictPure,
             algo_core::PredicatePurity::P1_GuardDep,
@@ -1895,7 +1843,6 @@ void TestWaveBPrimitives() {
         const uint32_t weights[4] = { 500u, 10u, 100u, 10u };
         uint64_t samples[16]{};
         for (uint32_t i = 0u; i < 16u; ++i) {
-            // p0 always passes (bit 0), p1 always fails (bit 1)
             samples[i] = 0b1101ULL;
         }
         uint32_t ord[4]{};
@@ -1903,20 +1850,17 @@ void TestWaveBPrimitives() {
         CHECK(ok && ord[0] == 0u && ord[1] == 1u && ord[2] == 2u && ord[3] == 3u,
               "PurityLattice enforces p0 < p1 prerequisite and P2 barrier");
 
-        // Pure P0/P1 segment without prereq reorders cheap failing predicate first
         const uint64_t no_prereq[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
         const bool ok2 = algo_core::ScheduleConjunctionWithPurityLattice(4u, pur, no_prereq, samples, 16u, weights, ord, 0u);
         CHECK(ok2 && ord[0] == 1u && ord[1] == 0u && ord[2] == 2u && ord[3] == 3u,
               "PurityLattice reorders within P0/P1 segment while respecting P2 barrier");
 
-        // Cyclic prereq must fail closed
         const uint32_t cyc_prereq[2] = { 1u << 1u, 1u << 0u };
         uint32_t cyc_ord[2]{};
         CHECK(!algo_core::SolvePartialOrderConjunctionDP(2u, samples, 16u, weights, cyc_prereq, cyc_ord, 0u),
               "SolvePartialOrderConjunctionDP fails closed on cyclic prereq");
     }
 
-    // 3. Hardware CRC32C + PCLMULQDQ bit-exact parity & 4-Layer Merkle OOS Locator
     {
         std::vector<uint8_t> buf(4096u);
         std::mt19937 rng(0xC32C2026u);
@@ -1936,7 +1880,6 @@ void TestWaveBPrimitives() {
             }
         }
 
-        // 4-Layer Merkle OOS Locator: simulate 70 days across Host vs Client, inject 1-bit flip on day 53
         auto host   = std::make_unique<ckit::oos::MerkleOosLocator>();
         auto client = std::make_unique<ckit::oos::MerkleOosLocator>();
         host->Reset();
@@ -1948,7 +1891,7 @@ void TestWaveBPrimitives() {
 
             uint64_t pop = static_cast<uint64_t>(day) * 55ULL;
             host->UpdateEntity(ckit::oos::SubsysId::PopJobs, 1337u, &pop, sizeof(pop));
-            uint64_t pop_c = (day >= 53) ? (pop ^ 1ULL) : pop; // 1-bit OOS injected on Day 53, entity 1337!
+            uint64_t pop_c = (day >= 53) ? (pop ^ 1ULL) : pop;
             client->UpdateEntity(ckit::oos::SubsysId::PopJobs, 1337u, &pop_c, sizeof(pop_c));
 
             host->CommitDay(day);
@@ -1973,7 +1916,6 @@ void TestWaveBPrimitives() {
 void TestWaveCPrimitives() {
     std::mt19937 rng(0xC001CAFEu);
 
-    // 1. SupernodeBitsetConnectivity + PrunedLandmarkLabeling2Hop exact differential parity
     {
         constexpr int32_t kN = 128;
         std::vector<std::vector<std::pair<int32_t, int64_t>>> adj(kN);
@@ -1983,13 +1925,11 @@ void TestWaveCPrimitives() {
             adj[u].push_back({ v, w });
             adj[v].push_back({ u, w });
         };
-        // Connected backbone + random hyperlanes + 4 long-range gateway shortcuts
         for (int32_t i = 0; i + 1 < kN; ++i) add_edge(i, i + 1, 100000LL + static_cast<int64_t>(rng() % 50000u));
         for (int32_t e = 0; e < 200; ++e) {
             add_edge(static_cast<int32_t>(rng() % kN), static_cast<int32_t>(rng() % kN),
                      80000LL + static_cast<int64_t>(rng() % 120000u));
         }
-        // Disconnect component [112..127] by removing bridge 111-112
         adj[111].erase(std::remove_if(adj[111].begin(), adj[111].end(), [](auto& p) { return p.first == 112; }), adj[111].end());
         adj[112].erase(std::remove_if(adj[112].begin(), adj[112].end(), [](auto& p) { return p.first == 111; }), adj[112].end());
 
@@ -2005,7 +1945,6 @@ void TestWaveCPrimitives() {
         }
         off[kN] = static_cast<int32_t>(dst.size());
 
-        // SupernodeBitsetConnectivity vs Union-Find reference under random 70% passable mask
         algo_core::SupernodeBitsetConnectivity sbc;
         sbc.BuildFromCsr(kN, off.data(), dst.data());
         uint8_t pass[kN]{};
@@ -2017,7 +1956,6 @@ void TestWaveCPrimitives() {
         uint16_t comp[kN]{};
         sbc.LabelComponents(kN, true, pass, comp, [](int32_t, auto&&) noexcept {});
 
-        // Reference Union-Find
         int32_t uf[kN];
         for (int32_t i = 0; i < kN; ++i) uf[i] = i;
         auto find_uf = [&](int32_t x) {
@@ -2045,7 +1983,6 @@ void TestWaveCPrimitives() {
             }
         }
 
-        // Exact 2-Hop PLL vs full Dijkstra oracle across ALL 128 x 128 = 16,384 pairs!
         algo_core::PrunedLandmarkLabeling2Hop pll;
         pll.BuildUndirected(kN, off, wedges);
         CHECK(pll.Ready() && pll.TotalLabelEntries() > 0u, "PLL built successfully");
@@ -2071,7 +2008,6 @@ void TestWaveCPrimitives() {
         }
     }
 
-    // 2. Shadow-SoA + OnlineTierSpeedModel + AdaptiveSpinController
     {
         algo_core::ProvAttrShadowSoa soa;
         soa.Resize(64u);
@@ -2087,7 +2023,6 @@ void TestWaveCPrimitives() {
         algo_core::OnlineTierSpeedModel tm;
         CHECK(tm.SpeedQ8(algo_core::CoreTier::PPhysPrimary) == 256u, "P-core base speed == 256");
         for (int i = 0; i < 64; ++i) {
-            // Simulate E-core running at exact 0.5x P-core speed (20000 actual vs 10000 ref)
             tm.Observe(algo_core::CoreTier::ECoreL3, 10000ULL, 20000ULL);
         }
         const uint32_t e_spd = tm.SpeedQ8(algo_core::CoreTier::ECoreL3);
@@ -2845,7 +2780,6 @@ void TestLargePageIoRingAndBoolFold() {
     std::printf("[PASS] engine_core::(LargePageBuffer + IoRingBatchReader) + clausewitz_kit::FlattenAndFoldBoolExpr verified\n");
 }
 
-
 void TestSdkHardeningRegressions() {
     {
         using namespace algo_core;
@@ -3146,7 +3080,6 @@ void TestSdkHardeningRegressions() {
 
     std::printf("[PASS] SDK Hardening Regressions (CCH random+delta+packed, PGM dup+tail, PurityLattice cycle+topo, KSWI2 cols=0, PLL/IWCOJ bounds, Spool SyncDirect, Coalescer re-entrancy, JIT skip-loop/INT32_MIN, SigEngine wrap/UTF16) verified\n");
 }
-
 
 }
 

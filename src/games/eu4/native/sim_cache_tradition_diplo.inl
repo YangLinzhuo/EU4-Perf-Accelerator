@@ -1,10 +1,3 @@
-// EU4 Tradition & Diplomacy Native Hooks (0-RVA, 100% bit-exact, 0-LSB OOS, Ironman/MP safe):
-//   1. SetArmyTradition (+0x3571D0) & SetNavyTradition (+0x3572A0) thundering-herd elimination
-//      with universal Runtime Mod-Safety Gate + exact-timing 0x2F08BF CountryCalcMod flush stub.
-//   2. CGovernment::HasReform (+0x7B1A80) 2-per-block zero-proxy fast scan.
-//   3. CRelation::HasAlliance (+0xA6ADE0) LTCG-safe single-pass W^X stub &
-//      CDiplomacyManager::MonAgreements (+0x28AB40) hoisted dip_mgr / fast empty-bucket skip.
-
 using FnSetTradition       = void(__fastcall*)(void* ctry, const int32_t* val);
 using FnCtryCalcModWm      = void(__fastcall*)(void* ctry, const char* reason, uint8_t flag);
 using FnCtryCachedDataUpd  = uint8_t(__fastcall*)(void* cached_data, const char* reason);
@@ -35,33 +28,22 @@ alignas(64) std::atomic<uint64_t> g_wm_diplo_mon_fast{0};
 alignas(64) std::atomic<uint64_t> g_wm_gov_attr_fast{0};
 alignas(64) std::atomic<uint64_t> g_wm_mismatches{0};
 
-// ============================================================================
-// M1: SetArmyTradition / SetNavyTradition Thundering-Herd Elimination
-// ============================================================================
 constexpr uint32_t kWmMaxCids = 8192u;
 alignas(64) std::atomic<uint8_t> g_wm_trad_cm_dirty[kWmMaxCids]{};
 
-// Runtime Mod-Safety Gate state (re-checked per session epoch & static_mods ptr)
 alignas(64) std::atomic<uint64_t> g_wm_safety_ses{0};
 alignas(8)  std::atomic<uintptr_t> g_wm_safety_smods{0};
 alignas(4)  std::atomic<uint8_t>  g_wm_army_safe{0};
 alignas(4)  std::atomic<uint8_t>  g_wm_navy_safe{0};
 alignas(4)  std::atomic<uint32_t> g_wm_safety_logged{0};
 
-// Universal modifier-name whitelist: ONLY modifiers proven NEVER read by
-// RefreshKnowledge (0x93FE30), UpdatePowerProjection (0x3D00C0 -> mod 0xB7),
-// UpdateOpinions (0x38B1F0), CalcMaxManpower (0x34D160), CalcMaxSailors (0x34DEA0),
-// or UpdateEnvoyCount (0x2E1670).
 bool IsTraditionModifierNameSafe(const char* name) noexcept {
     if (!name || !name[0]) return false;
     const size_t len = std::strlen(name);
 
-    // Estate loyalty equilibrium modifiers (e.g. nobles_loyalty_modifier, burghers_loyalty_modifier, etc.)
     if (len > 17u && std::strcmp(name + len - 17u, "_loyalty_modifier") == 0) return true;
-    // Special unit fractions (e.g. allowed_tercio_fraction, allowed_samurai_fraction, allowed_geobukseon_fraction, ...)
     if (len > 17u && std::strncmp(name, "allowed_", 8u) == 0 &&
         std::strcmp(name + len - 9u, "_fraction") == 0) return true;
-    // Faction influence & mechanic monthly tick modifiers (never diplomacy/opinion/favor/trust)
     if (len > 10u && std::strcmp(name + len - 10u, "_influence") == 0) {
         if (std::strstr(name, "estate") == nullptr && std::strstr(name, "papal") == nullptr) return true;
     }
@@ -169,20 +151,15 @@ bool AuditStaticCModifierSafe(const void* cmod_void, const uint8_t* def_beg, siz
                               char* out_bad_name, size_t out_bad_sz) noexcept {
     if (!cmod_void || !def_beg || def_cnt == 0u) return false;
     const auto* m = reinterpret_cast<const uint8_t*>(cmod_void);
-    // Custom/extra modifier vector at +0xA8..+0xB0 (verified from +0x8EA318):
-    // if non-empty, bail out conservatively!
     const uintptr_t extra_beg = *reinterpret_cast<const uintptr_t*>(m + 0xA8u);
     const uintptr_t extra_end = *reinterpret_cast<const uintptr_t*>(m + 0xB0u);
     if (extra_beg != extra_end) {
         if (out_bad_name && out_bad_sz) strncpy_s(out_bad_name, out_bad_sz, "<extra_mod_vec>", _TRUNCATE);
         return false;
     }
-    // Verified on eu4.exe +0x8EA470 (CModifier::AddTo):
-    // BOTH flat (m[0x10]!=0) and sparse (m[0x10]==0) store 8-byte {int32_t id, int32_t val} pairs
-    // at *(m + 0x58) with count *(int32_t*)(m + 0x64); unused slots have id == 0x286 (sentinel).
     const auto* data_ptr = *reinterpret_cast<const int32_t* const*>(m + 0x58u);
     const int32_t sz = *reinterpret_cast<const int32_t*>(m + 0x64u);
-    if (sz <= 0) return true; // Empty modifier -> trivially safe!
+    if (sz <= 0) return true;
     if (!data_ptr) return false;
 
     for (int32_t i = 0; i < sz; ++i) {
@@ -268,7 +245,6 @@ void __fastcall Hook_SetTraditionImpl(void* ctry, const int32_t* val) {
         if (cd && cd[0x18u] != 0u) return;
 
         if (t_wm_mon_ctry_cur == ctry) {
-            // Inside MonCtrySer: CountryCalcMod(ctry, "country.cpp:10766", 1) runs ~100 insns later!
             cb[eu4::OFF_Ctry_RKDirty] = 0u;
             *reinterpret_cast<uintptr_t*>(cb + eu4::OFF_Ctry_RKReason) = prev_reason;
             SC_HOT_INC(g_wm_trad_rk_elided_mon);
@@ -315,45 +291,25 @@ void* EmitM1DailyFlushStub(uintptr_t eu4_base) {
     auto u32 = [&](uint32_t v) { std::memcpy(buf + n, &v, 4); n += 4; };
     auto u64 = [&](uint64_t v) { std::memcpy(buf + n, &v, 8); n += 8; };
 
-    // Fast inline check before calling C++ helper? Calling C++ helper with aligned stack is ~3ns when not dirty,
-    // wait: r14 = ctry; save shadow space (0x28 to keep 16B alignment: caller at 0x2F08BF is already 16B aligned,
-    // so sub rsp, 0x20 keeps 16B alignment!).
-    // Actually: fast inline check on g_wm_trad_cm_dirty[cid] right in ASM avoids even a call on 99.9% of days!
-    // mov rax, [r14 + 0x20]         ; 49 8B 46 20
-    // shr rax, 0x20                 ; 48 C1 E8 20
-    // movsx rax, ax                 ; 48 0F BF C0
-    // cmp eax, 0x2000               ; 3D 00 20 00 00
-    // jae skip_flush                ; 73 1A
-    // mov rcx, &g_wm_trad_cm_dirty  ; 48 B9 <imm64>
-    // cmp byte ptr [rcx + rax], 0   ; 80 3C 01 00
-    // je skip_flush                 ; 74 0C
-    // mov rcx, r14                  ; 49 8B CE
-    // mov rax, &M1_FlushTrad...     ; 48 B8 <imm64>
-    // call rax                      ; FF D0 (caller already has >=0x20 shadow space & 16B aligned rsp!)
-    // skip_flush:
-    // cmp byte ptr [r14 + 0x2885], 0 ; 41 80 BE 85 28 00 00 00
-    // jmp rel32 (FlushRes)          ; E9 <rel32>
-
-    b(0x49); b(0x8B); b(0x46); b(0x20);             // mov rax, [r14 + 0x20]
-    b(0x48); b(0xC1); b(0xE8); b(0x20);             // shr rax, 32
-    b(0x48); b(0x0F); b(0xBF); b(0xC0);             // movsx rax, ax
-    b(0x3D); u32(kWmMaxCids);                       // cmp eax, 8192
+    b(0x49); b(0x8B); b(0x46); b(0x20);
+    b(0x48); b(0xC1); b(0xE8); b(0x20);
+    b(0x48); b(0x0F); b(0xBF); b(0xC0);
+    b(0x3D); u32(kWmMaxCids);
     const size_t jae_pos = n;
-    b(0x73); b(0x00);                               // jae skip_flush (patched below)
-    b(0x48); b(0xB9); u64(reinterpret_cast<uint64_t>(g_wm_trad_cm_dirty)); // mov rcx, imm64
-    b(0x80); b(0x3C); b(0x01); b(0x00);             // cmp byte ptr [rcx + rax], 0
+    b(0x73); b(0x00);
+    b(0x48); b(0xB9); u64(reinterpret_cast<uint64_t>(g_wm_trad_cm_dirty));
+    b(0x80); b(0x3C); b(0x01); b(0x00);
     const size_t je_pos = n;
-    b(0x74); b(0x00);                               // je skip_flush (patched below)
-    b(0x49); b(0x8B); b(0xCE);                      // mov rcx, r14
-    b(0x48); b(0x83); b(0xEC); b(0x20);             // sub rsp, 0x20 (preserve caller shadow space + 16B align)
+    b(0x74); b(0x00);
+    b(0x49); b(0x8B); b(0xCE);
+    b(0x48); b(0x83); b(0xEC); b(0x20);
     b(0x48); b(0xB8); u64(reinterpret_cast<uint64_t>(&M1_FlushTradCalcModIfDirty));
-    b(0xFF); b(0xD0);                               // call rax
-    b(0x48); b(0x83); b(0xC4); b(0x20);             // add rsp, 0x20
+    b(0xFF); b(0xD0);
+    b(0x48); b(0x83); b(0xC4); b(0x20);
     const size_t skip_pos = n;
     buf[jae_pos + 1] = static_cast<uint8_t>(skip_pos - (jae_pos + 2));
     buf[je_pos  + 1] = static_cast<uint8_t>(skip_pos - (je_pos  + 2));
 
-    // Re-execute exact original 8 bytes at RVA_CtryDailyUpd_FlushSite
     std::memcpy(buf + n, reinterpret_cast<const void*>(eu4_base + eu4::RVA_CtryDailyUpd_FlushSite), 8u);
     n += 8u;
     const uintptr_t res_va = eu4_base + eu4::RVA_CtryDailyUpd_FlushRes;
@@ -364,42 +320,35 @@ void* EmitM1DailyFlushStub(uintptr_t eu4_base) {
     return buf;
 }
 
-// ============================================================================
-// M5.4a: CRelation::HasAlliance (+0x0A6ADE0) — LTCG-Safe Single-Pass W^X Stub
-// CRITICAL LTCG ABI INVARIANT: eu4.exe+0x3D5C58 keeps R10 live across call
-// 0xA6ADE0 because vanilla 0xA6ADE0 is a leaf that only clobbers {RAX,RCX,RDX,R8,R9}.
-// This 83-byte W^X stub clobbers ONLY {RAX,RDX,R8,R9} (strict subset of vanilla!),
-// preserving RCX, R10, R11, all callee-saved GPRs, XMM0..15, and RSP!
-// Replaces vanilla's redundant double linear scan of dip_mgr+0x128 with 1 pass.
-// ============================================================================
+// LTCG ABI: caller eu4.exe+0x3D5C58 keeps R10 live across 0xA6ADE0; stub clobbers only {RAX,RDX,R8,R9}.
 void* EmitRelHasAllianceStub() {
     static constexpr uint8_t kStubBytes[83] = {
-        0x48, 0x8B, 0x01,                         // mov    rax, [rcx]
-        0x4C, 0x8B, 0x49, 0x10,                   // mov    r9, [rcx + 0x10]
-        0x49, 0xC1, 0xE9, 0x20,                   // shr    r9, 32
-        0x48, 0x8B, 0x90, 0x28, 0x01, 0x00, 0x00, // mov    rdx, [rax + 0x128]
-        0x4C, 0x63, 0x80, 0x34, 0x01, 0x00, 0x00, // movsxd r8, dword [rax + 0x134]
-        0x4D, 0x85, 0xC0,                         // test   r8, r8
-        0x7E, 0x18,                               // jle    ret_false (0x36)
-        0x49, 0xC1, 0xE0, 0x04,                   // shl    r8, 4
-        0x49, 0x01, 0xD0,                         // add    r8, rdx
-        0x41, 0x0F, 0xBF, 0xC1,                   // movsx  eax, r9w
-        0x39, 0x02,                               // loop: cmp dword [rdx], eax
-        0x74, 0x0C,                               // je     found (0x39)
-        0x48, 0x83, 0xC2, 0x10,                   // add    rdx, 0x10
-        0x4C, 0x39, 0xC2,                         // cmp    rdx, r8
-        0x75, 0xF3,                               // jne    loop (0x29)
-        0x30, 0xC0,                               // ret_false: xor al, al
-        0xC3,                                     // ret
-        0x48, 0x8B, 0x42, 0x08,                   // found: mov rax, [rdx + 8]
-        0x48, 0x85, 0xC0,                         // test   rax, rax
-        0x74, 0xF4,                               // je     ret_false (0x36)
-        0x48, 0x8B, 0x40, 0x18,                   // mov    rax, [rax + 0x18]
-        0x48, 0xC1, 0xE8, 0x20,                   // shr    rax, 32
-        0x66, 0x44, 0x39, 0xC8,                   // cmp    ax, r9w
-        0x75, 0xE6,                               // jne    ret_false (0x36)
-        0xB0, 0x01,                               // mov    al, 1
-        0xC3                                      // ret
+        0x48, 0x8B, 0x01,
+        0x4C, 0x8B, 0x49, 0x10,
+        0x49, 0xC1, 0xE9, 0x20,
+        0x48, 0x8B, 0x90, 0x28, 0x01, 0x00, 0x00,
+        0x4C, 0x63, 0x80, 0x34, 0x01, 0x00, 0x00,
+        0x4D, 0x85, 0xC0,
+        0x7E, 0x18,
+        0x49, 0xC1, 0xE0, 0x04,
+        0x49, 0x01, 0xD0,
+        0x41, 0x0F, 0xBF, 0xC1,
+        0x39, 0x02,
+        0x74, 0x0C,
+        0x48, 0x83, 0xC2, 0x10,
+        0x4C, 0x39, 0xC2,
+        0x75, 0xF3,
+        0x30, 0xC0,
+        0xC3,
+        0x48, 0x8B, 0x42, 0x08,
+        0x48, 0x85, 0xC0,
+        0x74, 0xF4,
+        0x48, 0x8B, 0x40, 0x18,
+        0x48, 0xC1, 0xE8, 0x20,
+        0x66, 0x44, 0x39, 0xC8,
+        0x75, 0xE6,
+        0xB0, 0x01,
+        0xC3
     };
     auto* buf = reinterpret_cast<uint8_t*>(perf_hook::AllocNearStub(sizeof(kStubBytes)));
     if (!buf) return nullptr;
@@ -408,9 +357,6 @@ void* EmitRelHasAllianceStub() {
     return buf;
 }
 
-// ============================================================================
-// M5.4b: CDiplomacyManager::MonAgreements (+0x028AB40) — Hoisted dip_mgr + Fast Empty Skip
-// ============================================================================
 void __fastcall Hook_DiploMonAgreements(void* owner_void) {
     if (!owner_void || g_cfg.verify_mode) {
         g_orig_wm_diplo_mon(owner_void);
@@ -425,8 +371,6 @@ void __fastcall Hook_DiploMonAgreements(void* owner_void) {
         return;
     }
 
-    // Fast hoisted loop: cache last dip_mgr + buckets pointer across consecutive relations (99.9% identical!)
-    // and only reload owner+0x18 after a virtual call (matching vanilla 0x28AB90 reload semantics!).
     const uint8_t* cached_dip  = nullptr;
     const uint8_t* cached_bkts = nullptr;
     const uint8_t* rels = beg;
@@ -440,7 +384,7 @@ void __fastcall Hook_DiploMonAgreements(void* owner_void) {
         const int16_t ocid16 = static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(rel + 0x10u)) >> 32);
         const int64_t bkt_off = static_cast<int64_t>(ocid16) * 24LL;
         const int32_t bcnt = *reinterpret_cast<const int32_t*>(cached_bkts + bkt_off + 0x14);
-        if (bcnt <= 0) continue; // 99% fast-skip without touching bkt+0x08!
+        if (bcnt <= 0) continue;
 
         auto* it  = *reinterpret_cast<uint8_t* const* const*>(cached_bkts + bkt_off + 8);
         auto* ite = it + static_cast<size_t>(bcnt);
@@ -454,7 +398,6 @@ void __fastcall Hook_DiploMonAgreements(void* owner_void) {
                 auto* vt = *reinterpret_cast<void* const* const*>(item);
                 using FnV70 = void(__fastcall*)(void*);
                 reinterpret_cast<FnV70>(vt[0x70 / 8])(item);
-                // Re-read rels & invalidate dip cache after arbitrary virtual call
                 rels = *reinterpret_cast<const uint8_t* const*>(owner + 0x18u);
                 cached_dip = nullptr;
             }
@@ -463,9 +406,6 @@ void __fastcall Hook_DiploMonAgreements(void* owner_void) {
     SC_HOT_INC(g_wm_diplo_mon_fast);
 }
 
-// ============================================================================
-// M5.3c: CGovernment::HasReform (+0x07B1A80) — 2-per-Block Zero-Proxy Fast Scan
-// ============================================================================
 uint8_t __fastcall Hook_GovHasAttr7B1A80(const void* gov_void, const void* target_ptr) {
     if (!gov_void) return 0u;
     const auto* g = reinterpret_cast<const uint8_t*>(gov_void);
@@ -479,13 +419,11 @@ uint8_t __fastcall Hook_GovHasAttr7B1A80(const void* gov_void, const void* targe
             const size_t mask = map_sz - 1u;
             size_t cur = off;
             const size_t end = off + sz;
-            // Handle odd starting index first
             if ((cur & 1u) != 0u) {
                 const void* const* blk = map[(cur >> 1) & mask];
                 if (blk[1] == target_ptr) { res = 1u; goto done_gov; }
                 ++cur;
             }
-            // Pairwise scan: 1 block load per 2 elements!
             while (cur + 1u < end) {
                 const void* const* blk = map[(cur >> 1) & mask];
                 if (blk[0] == target_ptr || blk[1] == target_ptr) { res = 1u; goto done_gov; }
@@ -533,7 +471,6 @@ void NotifyTraditionDiploSessionReset() noexcept {
 void InitTraditionDiploHooks(uintptr_t eu4_base) {
     if (!eu4_base) return;
 
-    // M1: SetArmyTradition + SetNavyTradition + DailyUpdate exact-timing flush mid-hook
     if (eu4::kHookSetArmyTradition.rva && eu4::kHookSetArmyTradition.near_len >= 5u &&
         eu4::kHookSetNavyTradition.rva && eu4::kHookSetNavyTradition.near_len >= 5u &&
         eu4::RVA_CtryDailyUpd_FlushSite && eu4::RVA_CtryDailyUpd_FlushRes &&
@@ -563,7 +500,6 @@ void InitTraditionDiploHooks(uintptr_t eu4_base) {
         }
     }
 
-    // M5.4a: CRelation::HasAlliance (+0x0A6ADE0) — LTCG-safe W^X micro-stub (preserves R10/R11/XMM!)
     if (eu4::kHookRelHasAlliance.rva && eu4::kHookRelHasAlliance.near_len >= 5u) {
         void* stub = EmitRelHasAllianceStub();
         if (stub) {
@@ -574,13 +510,11 @@ void InitTraditionDiploHooks(uintptr_t eu4_base) {
         }
     }
 
-    // M5.4b: CDiplomacyManager::MonAgreements (+0x028AB40)
     if (eu4::kHookDiploMonAgreements.rva && eu4::kHookDiploMonAgreements.near_len >= 5u) {
         g_wm_diplo_mon_installed = InstallHookSpec(
             eu4::kHookDiploMonAgreements, &Hook_DiploMonAgreements, &g_orig_wm_diplo_mon);
     }
 
-    // M5.3c: CGovernment::HasReform (+0x07B1A80)
     if (eu4::kHookGovAttr7B1A80.rva && eu4::kHookGovAttr7B1A80.near_len >= 5u) {
         g_wm_gov_attr_installed = InstallHookSpec(
             eu4::kHookGovAttr7B1A80, &Hook_GovHasAttr7B1A80, &g_orig_wm_gov_attr);

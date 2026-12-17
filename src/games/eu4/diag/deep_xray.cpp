@@ -462,8 +462,21 @@ bool SwapIatSlot(uintptr_t slot_addr, void* new_fn, void** out_orig) {
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), PAGE_READWRITE, &old_prot))
         return false;
-    void* prev = InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot_addr), new_fn);
-    if (out_orig) *out_orig = prev;
+    auto* slot = reinterpret_cast<PVOID volatile*>(slot_addr);
+    void* prev = nullptr;
+    for (;;) {
+        void* cur = *slot;
+        if (!cur) break;
+        if (out_orig) {
+            *out_orig = cur;
+            MemoryBarrier();
+        }
+        void* obs = InterlockedCompareExchangePointer(slot, new_fn, cur);
+        if (obs == cur) {
+            prev = cur;
+            break;
+        }
+    }
     DWORD tmp = 0;
     VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), old_prot, &tmp);
     return prev != nullptr;

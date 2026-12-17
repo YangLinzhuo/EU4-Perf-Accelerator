@@ -1,9 +1,3 @@
-// Optimization Hooks (0-RVA, 100% bit-exact, 0-LSB OOS, Ironman/MP safe):
-//   K4:  CCountry::GetMonthlyPowerUpkeep (0-RVA) — bypass dead 1,400-relation tooltip loop when tooltip==nullptr && type==1
-//   K5a: CCountry::UpdateTotalDevelopment (0-RVA) — fuse 5 owned-province passes into 1 single pass
-//   K5b: Sub_93F2A0 (0-RVA) — hoist g_ModDefTable check + inline FastProvDev
-//   K6:  CCountry::UpdatePowerProjection (0-RVA) — 10-field O(1) no-op guard (+ restore ctry[0x2294] = 0)
-
 using FnGetMonthlyPowerUpkeep  = int32_t(__fastcall*)(void* ctry, int32_t power_type, void* tooltip);
 using FnPowerUpkeepBase        = int32_t(__fastcall*)(void* ctry_plus_140, int32_t power_type, uint8_t flag3, void* tooltip);
 using FnGetMaxFreeDipLeaders   = int32_t(__fastcall*)(void* ctry, void* tooltip);
@@ -49,7 +43,6 @@ alignas(64) std::atomic<uint64_t> g_wk_pp_skip{0};
 alignas(64) std::atomic<uint64_t> g_wk_rk_fused{0};
 alignas(64) std::atomic<uint64_t> g_wk_mismatches{0};
 
-// Shared 0-LSB tribal capital bonus sum helper (exact match to 0xA0D6B0/0xA0DFF0/0xA0DB50)
 __forceinline int32_t ComputeTribalCapDevBonusSum(const uint8_t* ctry) noexcept {
     const auto* tribal = *reinterpret_cast<const uint8_t* const*>(ctry + 0x9A78u);
     if (!tribal) return 0;
@@ -59,7 +52,6 @@ __forceinline int32_t ComputeTribalCapDevBonusSum(const uint8_t* ctry) noexcept 
     return bt + bp + bm;
 }
 
-// Exact 0-LSB autonomy scaling verified from Sub_338DD0 (0x338F31..0x338FCB).
 __forceinline int32_t ScaleDevByAutonomyExact(int32_t dev, const uint8_t* prov) noexcept {
     const int32_t lo  = *reinterpret_cast<const int32_t*>(prov + 0x2DF0u);
     const int32_t raw = *reinterpret_cast<const int32_t*>(prov + 0x428u);
@@ -70,9 +62,6 @@ __forceinline int32_t ScaleDevByAutonomyExact(int32_t dev, const uint8_t* prov) 
     return static_cast<int32_t>((static_cast<int64_t>(dev) * static_cast<int64_t>(1000 - aut_div)) / 1000LL);
 }
 
-// ============================================================================
-// K4: CCountry::GetMonthlyPowerUpkeep (0-RVA)
-// ============================================================================
 __declspec(noinline) int32_t Hook_GetMonthlyPowerUpkeep_Verify(
     void* ctry, int32_t power_type, int32_t fast_res) {
     const int32_t orig_res = g_orig_wk_power_upkeep(ctry, power_type, nullptr);
@@ -89,18 +78,14 @@ int32_t __fastcall Hook_GetMonthlyPowerUpkeep(void* ctry, int32_t power_type, vo
     }
     auto* cb = reinterpret_cast<uint8_t*>(ctry);
 
-    // 1. Base power upkeep from CCountry+0x140 (exact match to 0x384A96..0x384AAB).
     int32_t total = fn_wk_power_upkeep_base(cb + 0x140u, 1, 0u, nullptr);
 
-    // 2. Keep cached mods lazy-init side effect (costs ~1 ns with K1).
     (void)fn_wk_get_cached_mods(cb + 0x28C0u);
 
-    // 3. Diplomatic relations over cap (0x384B5A..0x384BFA, bypassing dead 1,400-relation tooltip loop!).
     const int32_t rel_over = *reinterpret_cast<const int32_t*>(cb + 0x98C4u) -
                              *reinterpret_cast<const int32_t*>(cb + 0x98C8u);
     if (rel_over > 0) total += rel_over;
 
-    // 4. DIP leader upkeep (0x3852D6..0x3853D4).
     const int32_t max_free = fn_wk_max_free_dip_ldr(ctry, nullptr);
     int32_t ldr_cnt = 0;
     const uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
@@ -148,9 +133,6 @@ int32_t __fastcall Hook_GetMonthlyPowerUpkeep(void* ctry, int32_t power_type, vo
     return total;
 }
 
-// ============================================================================
-// K5a: CCountry::UpdateTotalDevelopment (0-RVA single-pass owned-province fusion)
-// ============================================================================
 __declspec(noinline) void Hook_UpdateTotalDev_Verify(
     void* ctry, uint8_t skip_subj, int32_t e1c, int32_t e20, int32_t e24, int32_t e28, int32_t e2c, int32_t e30, int32_t e34) {
     g_orig_wk_upd_tot_dev(ctry, skip_subj);
@@ -267,7 +249,6 @@ void __fastcall Hook_UpdateTotalDev(void* ctry, uint8_t skip_subj) {
         }
     }
 
-    // If any sum is negative, delegate to vanilla so negative-dev warning logs match 100%.
     if (raw_sum < 0 || aut_sum < 0 || cap_sum < 0 || (skip_subj == 0u && subj_sum < 0)) {
         g_orig_wk_upd_tot_dev(ctry, skip_subj);
         return;
@@ -300,9 +281,6 @@ void __fastcall Hook_UpdateTotalDev(void* ctry, uint8_t skip_subj) {
     }
 }
 
-// ============================================================================
-// K5b: Sub_93F2A0 (0-RVA hoisted g_ModDefTable check + inline FastProvDev)
-// ============================================================================
 __declspec(noinline) void Hook_RkDevMod93F2A0_Verify(void* cached, int32_t v6c, int32_t v70) {
     g_orig_wk_rk_dev_mod(cached);
     const auto* cb = reinterpret_cast<const uint8_t*>(cached);
@@ -335,7 +313,6 @@ void __fastcall Hook_RkDevMod93F2A0(void* cached) {
     }
     const auto* mdtb = reinterpret_cast<const uint8_t*>(mdt);
 
-    // Hoist global mod 0x1D1 flag check ONCE outside owned-province loop!
     void* clamp_1d1 = *reinterpret_cast<void* const*>(mdtb + 0xAEA0u);
     uint32_t id_1d1 = *reinterpret_cast<const uint32_t*>(mdtb + 0xAEB4u);
     if (clamp_1d1) {
@@ -423,9 +400,6 @@ void __fastcall Hook_RkDevMod93F2A0(void* cached) {
     }
 }
 
-// ============================================================================
-// K6: CCountry::UpdatePowerProjection (0-RVA 10-field O(1) no-op guard)
-// ============================================================================
 __declspec(noinline) void Hook_UpdatePowerProjection_Verify(void* ctry) {
     const auto* cb = reinterpret_cast<const uint8_t*>(ctry);
     g_orig_wk_upd_pp(ctry);
@@ -446,7 +420,6 @@ void __fastcall Hook_UpdatePowerProjection(void* ctry) {
         return;
     }
     auto* cb = reinterpret_cast<uint8_t*>(ctry);
-    // Mathematically proven 10-field no-op guard (eu4.exe 0x3D00C0..0x3D1754):
     if (((*reinterpret_cast<const uint64_t*>(cb + 0x18F0u)) >> 56) == 0ULL &&
         *reinterpret_cast<const int32_t*>(cb + 0x2258u) == 0 &&
         *reinterpret_cast<const int32_t*>(cb + 0x6A8u) <= 0 &&
@@ -470,7 +443,6 @@ void __fastcall Hook_UpdatePowerProjection(void* ctry) {
 void InitWaveKHooks(uintptr_t eu4_base) {
     if (!eu4_base) return;
 
-    // K4: GetMonthlyPowerUpkeep
     if (eu4::kHookGetMonthlyPowerUpkeep.rva && eu4::kHookGetMonthlyPowerUpkeep.near_len >= 5u &&
         eu4::RVA_Fn_PowerUpkeepBase && eu4::RVA_Fn_GetMaxFreeDipLeaders &&
         eu4::RVA_Fn_CModHasMod && eu4::RVA_g_LeaderUpkeepCost && eu4::kHookCtryGetCachedMods.rva) {
@@ -482,7 +454,6 @@ void InitWaveKHooks(uintptr_t eu4_base) {
         g_wk_upkeep_installed   = InstallHookSpec(eu4::kHookGetMonthlyPowerUpkeep, &Hook_GetMonthlyPowerUpkeep, &g_orig_wk_power_upkeep);
     }
 
-    // K5a: UpdateTotalDevelopment
     if (eu4::kHookUpdateTotalDev.rva && eu4::kHookUpdateTotalDev.near_len >= 5u &&
         eu4::RVA_Fn_UpdTotDev_Check && eu4::RVA_Fn_CalcTotalDev && eu4::RVA_g_DevCapVal &&
         eu4::RVA_Fn_UpdTotDev_E2C && eu4::RVA_Fn_UpdTotDev_E34 && eu4::RVA_g_E34Min && eu4::RVA_g_E34Max &&
@@ -500,13 +471,11 @@ void InitWaveKHooks(uintptr_t eu4_base) {
         g_wk_totdev_installed = InstallHookSpec(eu4::kHookUpdateTotalDev, &Hook_UpdateTotalDev, &g_orig_wk_upd_tot_dev);
     }
 
-    // K5b: Sub_93F2A0
     if (eu4::kHookRkDevMod93F2A0.rva && eu4::kHookRkDevMod93F2A0.near_len >= 5u && eu4::RVA_g_ModDefTable) {
         g_wk_mod_def_table_ptr = reinterpret_cast<const uintptr_t*>(eu4_base + eu4::RVA_g_ModDefTable);
         g_wk_rk93f2_installed  = InstallHookSpec(eu4::kHookRkDevMod93F2A0, &Hook_RkDevMod93F2A0, &g_orig_wk_rk_dev_mod);
     }
 
-    // K6: UpdatePowerProjection
     if (eu4::kHookUpdatePowerProjection.rva && eu4::kHookUpdatePowerProjection.near_len >= 5u) {
         g_wk_pp_installed = InstallHookSpec(eu4::kHookUpdatePowerProjection, &Hook_UpdatePowerProjection, &g_orig_wk_upd_pp);
     }
@@ -522,7 +491,7 @@ void InitWaveKHooks(uintptr_t eu4_base) {
     }
 }
 
-void ShutdownWaveKHooks(bool /*process_terminating*/) {
+void ShutdownWaveKHooks(bool ) {
     g_wk_upkeep_installed = false;
     g_wk_totdev_installed = false;
     g_wk_rk93f2_installed = false;

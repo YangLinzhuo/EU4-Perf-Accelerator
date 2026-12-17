@@ -39,7 +39,6 @@ __forceinline int16_t TagOf(uint64_t info) noexcept {
 PathRangeConfig g_cfg{};
 uintptr_t       g_eu4_base = 0;
 
-// Read-mostly kill switches & session epoch isolated onto dedicated 64B cache lines.
 alignas(64) std::atomic<uint64_t> g_session_epoch{1};
 std::atomic<bool>                 g_range_disabled{false};
 std::atomic<bool>                 g_port_disabled{false};
@@ -48,13 +47,11 @@ std::atomic<bool>                 g_rough_disabled{false};
 std::atomic<bool>                 g_ets_disabled{false};
 std::atomic<bool>                 g_coring_disabled{false};
 
-// Cold read-mostly line dedicated to ultra-hot CtryGetCachedMods / ETS / RoughTravel flags.
 alignas(64) std::atomic<bool>     g_ctry_mods_disabled{false};
 alignas(64) std::atomic<uint8_t>  g_ctry_mods_slow_flag{1};
 bool                              g_pr_log_bench   = false;
 bool                              g_pr_verify_mode = false;
 
-// Write-hot per-subsystem counters isolated onto distinct 64B cache lines.
 alignas(64) std::atomic<uint64_t> g_range_calls{0};
 std::atomic<uint64_t> g_range_witness_hits{0};
 std::atomic<uint64_t> g_range_fast_outs{0};
@@ -153,7 +150,7 @@ struct RangeWitnessKey {
 };
 
 struct RangeWitnessVal {
-    int32_t related_idx; // -1 for own provinces, >= 0 for relation row index
+    int32_t related_idx;
     int32_t prov_id;
 };
 
@@ -497,7 +494,6 @@ struct PortItem {
     int16_t        self_id;
 };
 
-// Bit-exact match to eu4.exe 0x1417128A0(out, &v, 0) (CFixedPoint::Round(0) to nearest 1000).
 __forceinline int32_t RoundFixed1000(int32_t v) noexcept {
     const int32_t adj = (v > 0) ? 500 : -500;
     const int32_t s   = v + adj;
@@ -646,9 +642,6 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
             continue;
         }
 
-        // Exact disassembly-verified fast path for CProvince::GetDistance(..., flag=1) (0x2D2520):
-        // Pre-scan target's adjacency list ONCE per target instead of nports times, then use
-        // direct sea_matrix[t_mat * mat_dim + s_mat] row lookups (50x-200x faster, 100% bit-exact).
         const uint64_t t_grp   = ReadAt<uint64_t>(target, 0x338);
         const uint8_t* t_cls   = ReadAt<const uint8_t*>(target, 0x28);
         const int32_t  t_mat   = t_cls ? ReadAt<int32_t>(t_cls, 0x1B0) : -1;
@@ -697,9 +690,12 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
         };
 
         if (!fallback_all && t_mat >= 0 && t_mat < mat_dim) {
-            // Direct sea_matrix row lookup for all distant ports; exact g_fn_prov_dist for local-group ports.
             const int32_t* const sea_row = sea_matrix + static_cast<size_t>(t_mat) * static_cast<size_t>(mat_dim);
-            int32_t raw_thresh = best - 500;
+            auto calc_raw_thresh = [](int32_t b) noexcept -> int32_t {
+                const int32_t rem = b % 1000;
+                return (b > 0) ? ((rem == 0) ? (b - 501) : (b - rem + 499)) : (b + 499);
+            };
+            int32_t raw_thresh = calc_raw_thresh(best);
             for (size_t i = 0; i < nports; ++i) {
                 const PortItem& pt = tl_ports[i];
                 if (pt.s_mat < 0 || is_local_grp(pt.grp)) {
@@ -709,7 +705,7 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
                         best = d;
                         best_id = pt.self_id;
                         found = true;
-                        raw_thresh = best - 500;
+                        raw_thresh = calc_raw_thresh(best);
                     }
                 } else {
                     const int32_t raw = sea_row[pt.s_mat];
@@ -719,14 +715,12 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
                             best = d;
                             best_id = pt.self_id;
                             found = true;
-                            raw_thresh = best - 500;
+                            raw_thresh = calc_raw_thresh(best);
                         }
                     }
                 }
             }
         } else if (!fallback_all && t_mat < 0 && t_grp != 0 && !(t_owned && (target[0x958] & 0x10u) != 0)) {
-            // Inland target (0x2D2BDD..0x2D2DB6): distant ports can ONLY reach target if a neighbor is owned
-            // by my_tag or a subject of my_tag and has a non-empty landmass port list. Check once per target!
             bool has_friendly_nbr = false;
             if (!countries || row_cnt <= 0) {
                 has_friendly_nbr = true;
@@ -758,7 +752,6 @@ void RebuildPortTableFast(const uint8_t* gs, uint8_t* cb, int16_t* table, int32_
             }
 
             if (!has_friendly_nbr) {
-                // Distant ports are guaranteed unreachable (0x5F5DD18); only evaluate local-group / non-matrix ports.
                 for (size_t i = 0; i < nports; ++i) {
                     const PortItem& pt = tl_ports[i];
                     if (pt.s_mat < 0 || is_local_grp(pt.grp)) {
@@ -876,7 +869,7 @@ FnArmyGetModVal      g_orig_army_get_mod_val  = nullptr;
 
 struct ArmyModKey {
     uintptr_t army;
-    uint32_t  kind; // 0 = ZoC flag (0xE0), 1 = movement speed (0xFB)
+    uint32_t  kind;
     bool operator==(const ArmyModKey& o) const noexcept {
         return army == o.army && kind == o.kind;
     }
@@ -1091,12 +1084,12 @@ void* __fastcall Hook_EtsTableLookup(void* ets, bool* exists) {
 
     const uint32_t tid = __readgsdword(0x48);
     const uint64_t lg  = ReadAt<uint64_t>(root, 0x08);
-    if (lg >= 64u) {
+    if (lg == 0u || lg >= 64u) {
         return g_orig_ets_lookup(ets, exists);
     }
     const uint64_t mask = (1ULL << lg) - 1ULL;
     const uint32_t shift = (64u - static_cast<uint32_t>(lg)) & 63u;
-    uint64_t idx = (static_cast<uint64_t>(tid) * 0x9E3779B97F4A7C15ULL) >> shift;
+    uint64_t idx = ((static_cast<uint64_t>(tid) * 0x9E3779B97F4A7C15ULL) >> shift) & mask;
 
     for (uint64_t probes = 0; probes <= mask; ++probes) {
         const uint8_t* slot = root + ((idx + 1ULL) << 4);
@@ -1120,8 +1113,6 @@ void* __fastcall Hook_EtsTableLookup(void* ets, bool* exists) {
     return g_orig_ets_lookup(ets, exists);
 }
 
-// K1 + Cold helper for log_bench / verify_mode / disabled / fallback so hot path
-// of Hook_CtryGetCachedMods has ZERO stack frame, ZERO /GS cookie, and ONE flag load.
 __declspec(noinline) void* Hook_CtryGetCachedMods_Cold(void* cached) {
     if (g_pr_log_bench) PR_HOT_INC_1024(g_ctry_mods_calls);
     if (cached && !g_ctry_mods_disabled.load(std::memory_order_relaxed)) {
@@ -1151,7 +1142,6 @@ void* __fastcall Hook_CtryGetCachedMods(void* cached) {
     return Hook_CtryGetCachedMods_Cold(cached);
 }
 
-// (G6): CCountry::IsProvInCoringRange (0-RVA) SeqlockRing cache during read-only AI_FM.
 using FnIsProvInCoringRange = uint8_t(__fastcall*)(
     const void* country, const void* target_prov, const int32_t* mult_ptr,
     int32_t* out_dist, void* tooltip, uint8_t* out_flag6, uint8_t allow_col, uint8_t flag8);
@@ -1276,7 +1266,7 @@ uint8_t __fastcall Hook_IsProvInCoringRange(
     return res;
 }
 
-} // namespace
+}
 
 bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg) {
     g_cfg = cfg;

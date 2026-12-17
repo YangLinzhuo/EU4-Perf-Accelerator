@@ -168,7 +168,6 @@ void InitPlugin(HMODULE hMod) {
     eng::os::InitOsTune();
     auto pe_id = eng::compat::InitCompatShield(eu4_base, reinterpret_cast<uintptr_t>(hMod), "eu4_perf_accel.dll");
 
-    // Default to dynamic 0-RVA resolution; set [general] use_dynamic_sigs=0 for static presets.
     const bool use_dyn_default = (GetPrivateProfileIntA("general", "use_dynamic_sigs", 1, ini) != 0);
     const bool force_dyn       = (GetPrivateProfileIntA("general", "force_dynamic_sigs", 0, ini) != 0);
 
@@ -223,8 +222,6 @@ void InitPlugin(HMODULE hMod) {
                 eng::compat::ProbeForeignLexerHooks(eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
                 FormatPeSummary(pe_id, sf);
             } else {
-                // ApplyAllResolvedToEu4 already zeroed unresolved globals; MUST force safe [ABORT]
-                // instead of falling through with stale Steam/GOG storefront state and jumping to eu4_base + 0!
                 eu4::g_active_storefront = eu4::Storefront::Unknown;
                 sf = eu4::Storefront::Unknown;
                 pe_id.anchors_ok = false;
@@ -736,10 +733,11 @@ void ShutdownPlugin(bool process_terminating) {
         if (g_active.deep_xray)   eu4_xray::WriteDeepXRayReport();
 
         if (!process_terminating) {
-            if (g_active.deep_xray)   eu4_xray::PreUnhookDeepXRay(false);
-            if (g_active.slab_alloc)  eng::slab::ShutdownSlabAllocator();
-            if (g_active.render)      eu4_render::PreUnhookRenderAccel(false);
-            if (g_active.thread_pool) eu4_parpool::PreUnhookThreadPoolAccel(false);
+            if (g_active.deep_xray)    eu4_xray::PreUnhookDeepXRay(false);
+            if (g_active.slab_alloc)   eng::slab::ShutdownSlabAllocator();
+            if (g_active.render)       eu4_render::PreUnhookRenderAccel(false);
+            if (g_active.thread_pool)  eu4_parpool::PreUnhookThreadPoolAccel(false);
+            if (g_active.parser_accel) eu4_parser::PreUnhookParserAccel(false);
             perf_hook::UninstallAllHooks();
 
             Sleep(20);

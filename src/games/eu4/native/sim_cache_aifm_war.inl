@@ -1,8 +1,3 @@
-// EU4 AI Foreign Minister & War Native Hooks (0-RVA, 100% bit-exact, 0-LSB OOS, Ironman/MP safe):
-//   1. CCountry::CalcLibertyDesire — non-subject instant early-out + 1D SeqlockRing cache
-//   2. CAIForeignMinister::AddOrUpdateActionScore — O(K) -> O(1) thread-local hash index
-//   3. CWar::CalcWarScore — AI_FM read-only SeqlockRing cache
-
 using FnCalcLibertyDesire = int32_t*(__fastcall*)(
     const void* subject, int32_t* out_ld, const void* mods, void* tooltip, int32_t indent, uint8_t flag6);
 using FnAiFmAddAction = void(__fastcall*)(
@@ -33,7 +28,6 @@ alignas(64) std::atomic<uint64_t> g_wg_mismatches{0};
 
 thread_local int tl_wg_verifying = 0;
 
-// G1: Direct-indexed 1D SeqlockRing (8192 slots = 4096 countries x 2 flag6 states, 0 hash collisions)
 struct WgLdKey {
     uint64_t oep_ses      = 0;
     uint64_t overlord_tag = 0;
@@ -48,7 +42,6 @@ using WgLdCache = eng::algo::SeqlockRing<WgLdKey, int32_t, kWgLdSlots, 64>;
 static_assert(sizeof(WgLdCache::Slot) == 64, "WgLdCache::Slot must fit in one 64B cache line");
 WgLdCache* g_wg_ld_cache = nullptr;
 
-// G3: CWar::CalcWarScore SeqlockRing (4096 slots x 64B = 256 KB)
 struct WgWarScoreKey {
     uintptr_t war_ptr   = 0;
     uint64_t  tags_pack = 0;
@@ -68,7 +61,6 @@ using WgWarScoreCache = eng::algo::SeqlockRing<WgWarScoreKey, int32_t, kWgWsSlot
 static_assert(sizeof(WgWarScoreCache::Slot) == 64, "WgWarScoreCache::Slot must fit in one 64B cache line");
 WgWarScoreCache* g_wg_ws_cache = nullptr;
 
-// G1: CCountry::CalcLibertyDesire
 int32_t* __fastcall Hook_CalcLibertyDesire(
     const void* subject, int32_t* out_ld, const void* mods, void* tooltip, int32_t indent, uint8_t flag6) {
     if (!subject || !out_ld || tl_wg_verifying > 0) {
@@ -77,8 +69,6 @@ int32_t* __fastcall Hook_CalcLibertyDesire(
 
     const auto* sb = reinterpret_cast<const uint8_t*>(subject);
 
-    // Fast Path 1: Non-subject instant early-out (GetSubjectType @ 0x3D79F0 returns nullptr whenever +0x18F7 == 0).
-    // Bit-exact for ALL callers (including tooltip != nullptr).
     if (sb[0x18F7u] == 0u) {
         SC_HOT_INC(g_wg_ld_calls);
         SC_HOT_INC(g_wg_ld_nonsubj);
@@ -98,7 +88,6 @@ int32_t* __fastcall Hook_CalcLibertyDesire(
         return out_ld;
     }
 
-    // Fast Path 2: 1D Cross-Thread SeqlockRing Cache for subjects during read-only AI_FM.
     // Verify mods == subject's own cached CModifier (subject + 0x28D0) so custom/stack modifiers never alias.
     if (tl_in_ai_fm <= 0 || tooltip != nullptr || !g_wg_ld_cache ||
         mods != (sb + 0x28D0u) ||
@@ -165,7 +154,6 @@ int32_t* __fastcall Hook_CalcLibertyDesire(
     return ret;
 }
 
-// G2: CAIForeignMinister::AddOrUpdateActionScore — O(K) -> O(1) Thread-Local Hash Index
 void __fastcall Hook_AiFmAddAction(
     void* this_fm, uint64_t actor_tag, uint64_t target_tag, uint64_t third_tag,
     int32_t action_type, const int32_t* score_ptr, uint64_t arg7_unused, const int32_t* extra_ptr) {
@@ -246,7 +234,6 @@ void __fastcall Hook_AiFmAddAction(
             SC_HOT_INC(g_wg_act_o1);
             return;
         }
-        // Negative non-ongoing action must be erased & deleted via EU4's exact allocator/order.
         g_orig_wg_add_action(this_fm, actor_tag, target_tag, third_tag, action_type, score_ptr, arg7_unused, extra_ptr);
         auto** new_data = *reinterpret_cast<AiFmAction***>(fm + 0xAB0u);
         const int32_t new_count = *reinterpret_cast<const int32_t*>(fm + 0xABCu);
@@ -259,7 +246,6 @@ void __fastcall Hook_AiFmAddAction(
         return;
     }
 
-    // NotFound in m_vecActions:
     if (score < *g_wg_min_act_score) {
         AiFmAction tmp{};
         tmp.actor_tag   = actor_tag;
@@ -277,7 +263,6 @@ void __fastcall Hook_AiFmAddAction(
         }
     }
 
-    // Insert new AiFmAction*: O(1) fast append when capacity allows; vanilla geometric grow when full.
     if (data != nullptr && count < cap) {
         auto* e = static_cast<AiFmAction*>(fn_op_new(sizeof(AiFmAction)));
         if (e) {
@@ -313,7 +298,6 @@ void __fastcall Hook_AiFmAddAction(
     }
 }
 
-// G3: CWar::CalcWarScore
 int32_t __fastcall Hook_WarCalcWarScore(
     const void* war, uint64_t tag1, uint64_t tag2, void* tooltip, uint8_t flag5) {
     if (tl_in_ai_fm <= 0 || tooltip != nullptr || !war || !g_wg_ws_cache || tl_wg_verifying > 0 ||

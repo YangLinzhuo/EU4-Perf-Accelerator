@@ -213,7 +213,6 @@ struct PlanSlot {
 PlanSlot* g_plan_cache = nullptr;
 
 __forceinline bool IsHoistableCrossScope(uint32_t flags) {
-    // Only hoist loop-invariant scopes (ROOT=0x2, PREV=0x4, FROM=0x8, PREV_PREV=0x10).
     // Never hoist event_target (0x1000), since the loop body may rebind it via save_event_target_as.
     uint32_t sb = flags & ~0x4000u;
     return (sb == 0x0002u) || (sb == 0x0004u) || (sb == 0x0008u) ||
@@ -325,7 +324,6 @@ EveryProvPlan* GetOrBuildPlan(void* eff_void) {
                     for (ptrdiff_t bi = 0; bi < b_cnt && all_if_guarded; ++bi) {
                         auto* ie = reinterpret_cast<const uint8_t*>(b_beg[bi]);
                         if (!ie || *reinterpret_cast<const uintptr_t*>(ie) != vt_if) { all_if_guarded = false; break; }
-                        // Must have NO else_if (+0xF0) and NO embedded else (+0xB8+0x10..+0x18).
                         if (*reinterpret_cast<void* const*>(ie + 0xF0) != nullptr) { all_if_guarded = false; break; }
                         auto* eb = *reinterpret_cast<void* const* const*>(ie + 0xB8 + 0x10);
                         auto* ee = *reinterpret_cast<void* const* const*>(ie + 0xB8 + 0x18);
@@ -684,7 +682,6 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
             if (!eu4_accel::TryExecuteParallelDisjointRegions(
                     eff_void, prep_blk, reg_pids.data(), static_cast<uint32_t>(reg_pids.size()),
                     child_scope, arg3, plan->oreg, oreg_disjoint)) {
-                // Overlapping regions fallback: MUST re-evaluate limit per province to preserve 1-pass vanilla semantics!
                 l_exec = 0;
                 uint64_t dummy_scan = 0;
                 for (int32_t pid : reg_pids) {
@@ -1080,7 +1077,6 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
             if (!eu4_accel::TryExecuteParallelDisjointRegions(
                     eff_void, prep_blk, reg_pids.data(), static_cast<uint32_t>(reg_pids.size()),
                     child_scope, arg3, plan->oreg, oreg_disjoint)) {
-                // Overlapping regions fallback: MUST re-evaluate limit per province to preserve 1-pass vanilla semantics!
                 l_exec = 0;
                 uint64_t dummy_scan = 0;
                 for (int32_t pid : reg_pids) {
@@ -1441,7 +1437,6 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
             if (!eu4_accel::TryExecuteParallelDisjointRegions(
                     eff_void, prep_blk, reg_pids.data(), static_cast<uint32_t>(reg_pids.size()),
                     child_scope, arg3, plan->oreg, oreg_disjoint)) {
-                // Overlapping regions fallback: MUST re-evaluate limit per province to preserve 1-pass vanilla semantics!
                 l_exec = 0;
                 uint64_t dummy_scan = 0;
                 for (int32_t pid : reg_pids) {

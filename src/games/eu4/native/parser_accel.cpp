@@ -76,10 +76,15 @@ FnChecksumInvoke  g_orig_checksum_invoke = nullptr;
 FnDatabaseLoad    g_orig_database_load   = nullptr;
 FnMenuChecksumPoll g_orig_menu_checksum  = nullptr;
 HANDLE            g_db_load_done_evt     = nullptr;
+std::atomic<uint32_t> g_checksum_inflight{0};
 std::atomic<bool> g_menu_checksum_logged{false};
 LARGE_INTEGER     g_checksum_qpc_freq{};
 
 void __fastcall DetourChecksumTaskInvoke(void* buffer) {
+    g_checksum_inflight.fetch_add(1u, std::memory_order_acq_rel);
+    struct InflightGuard {
+        ~InflightGuard() noexcept { g_checksum_inflight.fetch_sub(1u, std::memory_order_release); }
+    } inflight_guard;
     LARGE_INTEGER t0{}, t1{}, t2{};
     QueryPerformanceCounter(&t0);
     DWORD wait_res = WAIT_OBJECT_0;
@@ -134,7 +139,6 @@ using eng::algo::RapidMix;
 using eng::algo::HashLowerAscii64;
 using eng::algo::HashStringView64;
 
-// Supports safe QSBR table swap on menu reload (never permanently disables!).
 constexpr uint32_t kTokHashSize   = 524288u;
 constexpr uint32_t kTokHashMask   = kTokHashSize - 1u;
 constexpr size_t   kTokArenaBytes = 16u * 1024u * 1024u;
@@ -1673,7 +1677,6 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
     const char* simd_name = (g_simd_level == algo::text_simd::SimdLevel::Avx2)  ? "AVX2" :
                             (g_simd_level == algo::text_simd::SimdLevel::Ssse3) ? "SSSE3" : "Scalar";
 
-    bool ok = true;
     if (cfg.fast_lexer) {
         g_lexer_installed = (eu4::TOK_LexerGt != 0u && eu4::TOK_LexerLt != 0u) &&
                             (eu4::kVHookTextLexerGnt.slot_rva != 0u && eu4::kVHookTextLexerGnt.fn_rva != 0u) &&
@@ -1683,7 +1686,6 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                                 eu4_base + eu4::kVHookTextLexerGnt.fn_rva,
                                 reinterpret_cast<void*>(&DetourTextLexerGnt),
                                 reinterpret_cast<void**>(&g_orig_lexer_gnt));
-        ok &= g_lexer_installed;
         char buf[220];
         sprintf_s(buf, "  [P1 v2.0] SIMD(%s) CTextLexer + Umbra TokenMap + Unicode-Coexist (%s, 0B .text): %s",
                   simd_name,
@@ -1705,7 +1707,6 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                 reinterpret_cast<void*>(&DetourReadFixedPoint),
                 reinterpret_cast<void**>(&g_orig_read_fixed));
         }
-        ok &= g_fixed_installed;
         char buf[180];
         sprintf_s(buf, "  [P2] Fast ReadFixedPoint ASCII Parser (%s): %s",
                   cfg.verify_parser ? "SHADOW_VERIFY" : "FAST_ACCEL",
@@ -1753,7 +1754,6 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                     reinterpret_cast<void**>(&g_orig_physfs_exists));
             }
         }
-        ok &= g_vfs_installed;
         char buf[220];
         sprintf_s(buf, "  [P3+P5A " EU4_PERF_VERSION_TAG "] VFS Cache Stat=%s OpenRead=%s DeleteInval=%s (SEQUENTIAL_SCAN, auto-reclaim): %s",
                   g_vfs_installed ? "OK" : "OFF",
@@ -1868,7 +1868,6 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
             if (mc_ok && mp_ok) txn.Commit();
         }
         g_meta_installed = (mc_ok && mp_ok);
-        ok &= g_meta_installed;
         char buf[180];
         sprintf_s(buf, "  [P4 v2.0] Pre-Hashed Linear O(L) Metascript Expander (%s): %s",
                   cfg.verify_parser ? "SHADOW_VERIFY" : "FAST_ACCEL",
@@ -1876,7 +1875,9 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
         AppendLog(buf);
     }
 
-    return ok;
+    return g_lexer_installed || g_fixed_installed || g_vfs_installed ||
+           g_vfs_open_installed || g_vfs_exists_installed ||
+           g_checksum_installed || g_checksum_defer_installed || g_meta_installed;
 }
 
 void OnStartupPhaseDone() {
@@ -1913,13 +1914,23 @@ void OnStartupPhaseDone() {
     }
 }
 
+void PreUnhookParserAccel(bool process_terminating) {
+    (void)process_terminating;
+    if (g_db_load_done_evt) {
+        SetEvent(g_db_load_done_evt);
+    }
+}
+
 void ShutdownParserAccel(bool process_terminating) {
     if (g_db_load_done_evt) {
         SetEvent(g_db_load_done_evt);
     }
     g_startup_prefetch.shutdown(process_terminating);
     if (!process_terminating) {
-        if (g_db_load_done_evt) {
+        for (uint32_t waited = 0; waited < 5000u && g_checksum_inflight.load(std::memory_order_acquire) != 0u; ++waited) {
+            Sleep(1);
+        }
+        if (g_db_load_done_evt && g_checksum_inflight.load(std::memory_order_acquire) == 0u) {
             CloseHandle(g_db_load_done_evt);
             g_db_load_done_evt = nullptr;
         }

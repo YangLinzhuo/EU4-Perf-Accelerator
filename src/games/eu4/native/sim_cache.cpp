@@ -156,7 +156,6 @@ FnGeneric4 g_orig_monthly_serial = nullptr;
 FnGeneric4 g_orig_init_save      = nullptr;
 FnGeneric4 g_orig_set_fort_maint = nullptr;
 
-// Read-hot invalidation epochs isolated onto dedicated 64B cache lines away from write-hot telemetry counters.
 alignas(64) std::atomic<uint32_t>  g_global_epoch{1};
 alignas(64) std::atomic<uint32_t>  g_country_mod_epoch[4096]{};
 alignas(64) std::atomic<uint32_t>  g_country_mod_global_bump{1};
@@ -541,8 +540,6 @@ int32_t* __fastcall Hook_GetRelativeStrength(
         return out_fixed;
     }
 
-    // Slow path (naval / war allies / >32 subjects): always evaluate live via vanilla function
-    // so mid-day casualties/ally changes and cross-core scheduling can never cause MP OOS.
     return g_orig_rel_str(this_ctry, out_fixed, other_tag, a4, s0, s1, s2, s3, s4, s5, s6, s7);
 }
 
@@ -2468,9 +2465,6 @@ thread_local int      tl_in_ai_fm = 0;
 thread_local uint64_t tl_aifm_seq = 0;
 
 uint64_t __fastcall Hook_AiForeignMinTimed(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    // Bump thread-local tl_aifm_seq instead of global g_ai_fm_epoch so sibling worker
-    // AI_FM entries never wipe each other's actor memos (~7x/call thrashing eliminated).
-    // Global g_ai_fm_epoch still bumps on all state mutations (diplo/mil/global/session).
     ++tl_aifm_seq;
     ++tl_in_ai_fm;
     if (!g_cfg.log_bench) {
@@ -2662,7 +2656,6 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
         return;
     }
 
-    // Vanilla only removes a timed modifier when cur_date > exp and exp >= year 2 start.
     constexpr int32_t kYear2StartRaw = 43800000 + 2 * 365 * 24;
     const int32_t cur_date = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
     const int32_t pid = *reinterpret_cast<const int32_t*>(pb + 0x20);
@@ -2822,9 +2815,6 @@ void __fastcall Hook_UpdateTradeRouteClear(void* ctry) {
         g_orig_trd_clr(ctry);
         return;
     }
-    // Only 4 sites in eu4.exe read rel[0x46] & 4 (0x02EE070, CRelation::IsDefault/WriteMembers on save,
-    // CRelation::Copy on ChangeTags). When gs+0x74C8 == 0, 0x02EE070 only clears bit 2 and returns.
-    // Defer clearing in O(1) and flush on DetourCountryWriteMembers, DetourChangeTags, pause, or gs+0x74C8 != 0.
     const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (gs != 0u && *reinterpret_cast<const uint64_t*>(gs + 0x74C8u) == 0ULL && !g_cfg.verify_mode) {
         g_trdclr_deferred.store(true, std::memory_order_relaxed);
@@ -3133,13 +3123,21 @@ void __fastcall Hook_UpdateBorderDist(void* this_ctry, uint8_t flag_dl) {
                 int16_t scid = static_cast<int16_t>((*sit) >> 32);
                 if (scid < 0 || static_cast<size_t>(scid) >= carr_cnt) continue;
                 const uint8_t* subj = carr[scid];
-                if (!subj) continue;
+                if (!subj || subj[0x18F7] == 0) continue;
                 const uint8_t* st = fn_get_subj_type(subj);
                 if (!st || st[0x151] == 0) continue;
                 const auto* sp = *reinterpret_cast<const int32_t* const*>(subj + 0x1338);
                 int32_t scnt   = *reinterpret_cast<const int32_t*>(subj + 0x1344);
                 for (int32_t k = 0; k < scnt; ++k) {
                     AppendBorderProv(sp[k], o_cap, prov_base, prov_cnt, map_pdata, tl_other_provs);
+                }
+                const uint8_t* scol = *reinterpret_cast<const uint8_t* const*>(subj + 0x9A78);
+                if (scol) {
+                    const auto* scbeg = *reinterpret_cast<const int32_t* const*>(scol + 0x30);
+                    int32_t sccnt     = *reinterpret_cast<const int32_t*>(scol + 0x3C);
+                    for (int32_t k = 0; k < sccnt; ++k) {
+                        AppendBorderProv(scbeg[k], o_cap, prov_base, prov_cnt, map_pdata, tl_other_provs);
+                    }
                 }
             }
 
@@ -3381,7 +3379,6 @@ void __fastcall Hook_ProvUpdTradePow(void* prov) {
         return;
     }
 
-    // Guard: both province modifier and controller modifier must be finalized (state == 2)
     if (*reinterpret_cast<const int32_t*>(pb + 0x988) != 2 ||
         *reinterpret_cast<const int32_t*>(ctrl_c + 0x28C8) != 2) {
         g_orig_prov_upd_tp(prov);
@@ -3764,7 +3761,6 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
         fn_vec_str_assign  = reinterpret_cast<FnVecStrAssign>(eu4_base + eu4::RVA_Fn_VecStrAssign);
         fn_vec_u32_reserve = reinterpret_cast<FnVecU32Reserve>(eu4_base + eu4::RVA_Fn_VecU32Reserve);
         fn_msvc_str_assign = reinterpret_cast<FnMsvcStrAssign>(eu4_base + eu4::RVA_Fn_MsvcStrAssign);
-        // 0-RVA resolution of S15/S32/S34 helpers from existing symbols + ProvCalc36 table slots.
         fn_s32_get_tol_core    = eu4::RVA_CtryGetTolCore ? reinterpret_cast<FnCtryGetTolCore>(eu4_base + eu4::RVA_CtryGetTolCore) : nullptr;
         fn_s32_get_cached_mods = eu4::kHookCtryGetCachedMods.rva ? reinterpret_cast<FnCtryGetCachedMods>(eu4_base + eu4::kHookCtryGetCachedMods.rva) : nullptr;
         fn_s15_get_manp_raw    = eu4::kHookProvGetManp.rva ? reinterpret_cast<FnProvGetDev>(eu4_base + eu4::kHookProvGetManp.rva) : nullptr;
@@ -3778,7 +3774,7 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
                 uintptr_t found = 0;
                 for (size_t i = 0; i + pat_len + 5u <= scan_len; ++i) {
                     if (std::memcmp(fn_ptr + i, pat, pat_len) == 0 && fn_ptr[i + pat_len] == 0xE8u) {
-                        if (found != 0) return 0; // must be unique
+                        if (found != 0) return 0;
                         int32_t rel = 0;
                         std::memcpy(&rel, fn_ptr + i + pat_len + 1u, 4);
                         found = reinterpret_cast<uintptr_t>(fn_ptr + i + pat_len + 5u) + static_cast<intptr_t>(rel);

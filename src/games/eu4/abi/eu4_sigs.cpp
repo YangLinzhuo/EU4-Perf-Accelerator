@@ -494,13 +494,13 @@ void EvaluateSubsystemCaps(const std::vector<uint32_t>& s,
 }
 
 struct WaveGExtras {
-    uint32_t ld_fn           = 0; // CCountry::CalcLibertyDesire
-    uint32_t act_fn          = 0; // CAIForeignMinister::AddOrUpdateActionScore
-    uint32_t act_ongoing_fn  = 0; // CAIAction::IsOngoingDiplomaticRelation
-    uint32_t act_min_score_g = 0; // g_AiFmMinActionScore global (int32_t)
-    uint32_t warscore_fn     = 0; // CWar::CalcWarScore
-    uint32_t str_maxfl_fn    = 0; // CCountryCachedData::CalcStrMaxFL
-    uint32_t corerange_fn    = 0; // CCountry::IsProvInCoringRange
+    uint32_t ld_fn           = 0;
+    uint32_t act_fn          = 0;
+    uint32_t act_ongoing_fn  = 0;
+    uint32_t act_min_score_g = 0;
+    uint32_t warscore_fn     = 0;
+    uint32_t str_maxfl_fn    = 0;
+    uint32_t corerange_fn    = 0;
 };
 
 bool ContainsBytes(const uint8_t* hay, size_t hlen, const uint8_t* needle, size_t nlen) {
@@ -801,8 +801,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
     const size_t rsz = pe.rdata.SpanSize();
     if (tsz < 64u || rsz < 0x80u) return;
 
-    // 1. Kick off .rdata trigger-vtable & effect-vtable scan in parallel (when !is_live_relocated)
-    //    since it only depends on pe + sym_rvas (zero dependency on Step 1/2 .text scans!).
     static constexpr uint8_t kPatAbsolutism[] = {
         0xB8, 0xD3, 0x4D, 0x62, 0x10, 0xF7, 0x69, 0x4C,
         0xC1, 0xFA, 0x06, 0x8B, 0xC2, 0xC1, 0xE8, 0x1F,
@@ -1130,7 +1128,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         tv_handles[1] = CreateThread(nullptr, 0, &TvThunk::Entry, &tv_thunks[1], 0, nullptr);
     }
 
-    // 1b. CGovAttrBool leaf: unique RIP-free body (boost::get<bool> on [rcx+0xF8]).
     static constexpr uint8_t kPatLeaf[] = {
         0x48, 0x8B, 0x99, 0xF8, 0x00, 0x00, 0x00,
         0x48, 0x85, 0xDB, 0x74, 0x45,
@@ -1195,7 +1192,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
     }
     if (!wl_aibld_amb) out_wl.ai_build_buildings_fn = wl_aibld_fn;
 
-    // 1d. g_EstateDb extracted directly from kProbeCtryUpdEstates (0-RVA, <0.01ms).
     if (SYM_kProbeCtryUpdEstates < sym_rvas.size() && sym_rvas[SYM_kProbeCtryUpdEstates] != 0u) {
         uint32_t ub = 0, ue = 0;
         if (pe.LookupFunction(sym_rvas[SYM_kProbeCtryUpdEstates], ub, ue) && ue > ub + 16u) {
@@ -1219,7 +1215,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // CalcStrMaxFL is already 0-RVA resolved in sym_rvas.
     if (SYM_RVA_Fn_CalcStrMaxFL < sym_rvas.size()) {
         out_wg.str_maxfl_fn = sym_rvas[SYM_RVA_Fn_CalcStrMaxFL];
     }
@@ -1239,7 +1234,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
     const uint32_t rva_ctry_cmods   = (SYM_kHookCtryGetCachedMods < sym_rvas.size()) ? sym_rvas[SYM_kHookCtryGetCachedMods] : 0u;
     const uint32_t rva_ets_lookup   = (SYM_kHookEtsTableLookup < sym_rvas.size()) ? sym_rvas[SYM_kHookEtsTableLookup] : 0u;
 
-    // Pre-extract N6 CalcTotalUnrest (0xAA7230) in 1 hop from kProbeOutlinerUpdate (0x128CD30) before the 0xE8 pass!
     uint32_t rva_calc_total_unrest = 0u;
     {
         const uint32_t rva_outl = (SYM_kProbeOutlinerUpdate < sym_rvas.size()) ? sym_rvas[SYM_kProbeOutlinerUpdate] : 0u;
@@ -1266,7 +1260,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // 2. Single fused memchr(0xE8) pass over .text for dynamic trigger/hook extras.
     static constexpr uint8_t kPatEvOptCheck[]  = { 0xB8, 0xAC, 0x00, 0x00, 0x00, 0xBA, 0x94, 0x00, 0x00, 0x00, 0x80, 0xBE, 0xB3, 0x00, 0x00, 0x00, 0x00 };
     static constexpr uint8_t kPatRebel100k[]   = { 0x81, 0xBF, 0x48, 0x01, 0x00, 0x00, 0xA0, 0x86, 0x01, 0x00 };
     static constexpr uint8_t kPatUnitTypeStr[] = { 0x8B, 0x47, 0x20, 0x03, 0x47, 0x1C, 0x0F, 0xAF, 0x05 };
@@ -1305,8 +1298,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
     bool wl_cm_amb = false, wl_opin_amb = false;
     bool wn_evopt_amb = false, wn_rebel_amb = false, wn_unit_str_amb = false, wn_calc_ae_amb = false;
 
-    // Fast 256-bit bloom filter over the 15 watched call targets in the fused memchr(0xE8) pass:
-    // rejects >95% of .text E8 instructions in 1 shift+mask instead of 15 sequential compares!
     uint64_t e8_tgt_bloom[4]{};
     auto add_e8_tgt = [&](uint32_t rva) noexcept {
         if (rva != 0u) e8_tgt_bloom[(rva >> 10) & 3u] |= (1ULL << ((rva >> 4) & 63u));
@@ -1685,7 +1676,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         out_wn.fn_rebel_add_a85650    = wn_rebel_add;
     }
     if (!wn_unit_str_amb && wn_unit_str_fn != 0u) {
-        // Contract check: verify [opt_prov+0x594] * 1000 load inside CalcUnitTypeStrength.
         static constexpr uint8_t kPatProv594[8] = { 0x94, 0x05, 0x00, 0x00, 0xE8, 0x03, 0x00, 0x00 };
         const uint8_t* ufp = pe.RvaToPtr(wn_unit_str_fn, 0xD20u);
         if (ufp && ContainsBytes(ufp, 0xD20u, kPatProv594, sizeof(kPatProv594))) {
@@ -1697,7 +1687,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         out_wn.g_ae_cache_ets = wn_ae_ets_g;
     }
 
-    // 2b. Fast exact-VA pass over .rdata (~0.3ms) + join/merge parallel trigger-vtable workers!
     {
         const uint64_t pb       = pe.ptr_base;
         const uint64_t ls_va    = ls_fn  ? (pb + ls_fn)  : 0ULL;
@@ -1793,7 +1782,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
             }
         }
 
-        // Complete or join trigger-vtable workers
         for (int ti = 0; ti < 2; ++ti) {
             if (tv_handles[ti]) {
                 WaitForSingleObject(tv_handles[ti], INFINITE);
@@ -1873,8 +1861,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
     if (ws_hit && !ws_ambig) out_wg.warscore_fn  = ws_hit;
     if (cr_hit && !cr_ambig) out_wg.corerange_fn = cr_hit;
 
-    // 3. Fast 2-hop call-graph lookup from kProbeAiForeignMin (DoUpdate -> EvaluateActions -> AddOrUpdateActionScore)
-    //    (sub-0.1ms!), falling back to full .text scan only if call-graph fails.
     static constexpr uint8_t kPatAddAction[] = {
         0x80, 0x7B, 0x24, 0x00, 0x75, 0x04, 0xC6, 0x43, 0x24, 0x01,
         0x89, 0x43, 0x28, 0x8B, 0x07, 0xC1, 0xE8, 0x1F, 0x84, 0xC0
@@ -1965,7 +1951,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         ExtractWaveG2FromAddActionFn(pe, act_hit, act_end, act_site_rva, sizeof(kPatAddAction), out_wg);
     }
 
-    // 4. Country economy & PP extras: 0-RVA call-graph & body extraction from kHookCtryMonthlySerial & kHookRefreshKnowledge (<0.1ms).
     auto read_rel32_call = [&](const uint8_t* buf, uint32_t base_rva, size_t e8_off) -> uint32_t {
         if (buf[e8_off] != 0xE8u) return 0u;
         int32_t rel = 0;
@@ -1989,8 +1974,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
             const uint8_t* fb = pe.RvaToPtr(mb, me - mb);
             const size_t fsz = static_cast<size_t>(me - mb);
             if (fb) {
-                // K5a (UpdateTotalDevelopment) + K6 (UpdatePowerProjection)
-                // 33 D2 49 8B CC E8 <r1> 49 8B CC E8 <r2> 49 8B CC E8 <r3> 4D 39 B4 24 90 0F 00 00
                 uint32_t td_hit = 0, pp_hit = 0;
                 bool td_amb = false;
                 for (size_t k = 0; k + 34u <= fsz; ++k) {
@@ -2013,8 +1996,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                     out_wk.upd_pp_fn      = pp_hit;
                 }
 
-                // K4 (GetMonthlyPowerUpkeep): 45 33 C0 33 D2 49 8B CC E8 <rel32> whose callee contains
-                // both `add rcx, 0x140` and `mov r12d, [r15+0x98c4]`.
                 static constexpr uint8_t kPatUpkCall[] = { 0x45, 0x33, 0xC0, 0x33, 0xD2, 0x49, 0x8B, 0xCC, 0xE8 };
                 static constexpr uint8_t kPatUpkA[]    = { 0x48, 0x81, 0xC1, 0x40, 0x01, 0x00, 0x00 };
                 static constexpr uint8_t kPatUpkB[]    = { 0x45, 0x8B, 0xA7, 0xC4, 0x98, 0x00, 0x00 };
@@ -2042,7 +2023,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // K4 sub-symbols from GetMonthlyPowerUpkeep body
     if (out_wk.power_upkeep_fn != 0u) {
         uint32_t ub = 0, ue = 0;
         if (pe.LookupFunction(out_wk.power_upkeep_fn, ub, ue) && ue > ub + 64u) {
@@ -2075,7 +2055,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // K5a sub-symbols from UpdateTotalDevelopment body
     if (out_wk.upd_tot_dev_fn != 0u) {
         uint32_t db = 0, de = 0;
         if (pe.LookupFunction(out_wk.upd_tot_dev_fn, db, de) && de > db + 64u) {
@@ -2120,7 +2099,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // K5b (Sub_93F2A0 + g_ModDefTable) from kHookRefreshKnowledge
     const uint32_t rva_rk = (SYM_kHookRefreshKnowledge < sym_rvas.size()) ? sym_rvas[SYM_kHookRefreshKnowledge] : 0u;
     if (rva_rk != 0u && out_wk.upd_tot_dev_fn != 0u) {
         uint32_t rb = 0, re = 0;
@@ -2163,8 +2141,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // 5. 0-RVA call-graph & table extractions (<0.1ms total, ZERO extra .text scans!).
-    // L3: CCountry::AddModList1F0 (0x3283C0) via kVHookAddCtryModEff_fn -> 0x328B40 -> 0x3283C0
     const uint32_t rva_add_cmod_eff = (SYM_kVHookAddCtryModEff_fn < sym_rvas.size()) ? sym_rvas[SYM_kVHookAddCtryModEff_fn] : 0u;
     if (rva_add_cmod_eff != 0u) {
         uint32_t ab = 0, ae = 0;
@@ -2217,7 +2193,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // L4: TokenToStr (0x14C6F00) from RVA_EffGetSrcProvId (0x5EDAD0)
     const uint32_t rva_eff_src_prov = (SYM_RVA_EffGetSrcProvId < sym_rvas.size()) ? sym_rvas[SYM_RVA_EffGetSrcProvId] : 0u;
     if (rva_eff_src_prov != 0u) {
         uint32_t eb = 0, ee = 0;
@@ -2237,7 +2212,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // L5.1: UpdateCoalitionTargets (0x38B070, split .pdata) from kHookProvSetOwner -> {0xB60B80, 0xCC220}
     const uint32_t rva_set_owner = (SYM_kHookProvSetOwner < sym_rvas.size()) ? sym_rvas[SYM_kHookProvSetOwner] : 0u;
     if (rva_set_owner != 0u) {
         uint32_t sb = 0, se = 0;
@@ -2269,7 +2243,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // L5.2: CalcDiploRelSlots (0x93E630) from CalcMod_LoopSite root fn -> CountsTowardsRelLimit (0xA752B0)
     const uint32_t rva_cm_loop = (SYM_RVA_CalcMod_LoopSite < sym_rvas.size()) ? sym_rvas[SYM_RVA_CalcMod_LoopSite] : 0u;
     if (rva_cm_loop != 0u) {
         const uint32_t cm_root = sig_engine::ResolveRootFunctionRva(pe, rva_cm_loop);
@@ -2305,7 +2278,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // L5.2 helper: UpdateActiveCountries (0x75AB30) from kHookDailySub (0x75BBE0)
     const uint32_t rva_daily_sub = (SYM_kHookDailySub < sym_rvas.size()) ? sym_rvas[SYM_kHookDailySub] : 0u;
     if (rva_daily_sub != 0u) {
         uint32_t db = 0, de = 0;
@@ -2332,7 +2304,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // L5.3: CountProvBuildings (0xA034B0) via AiBuildBuildings (0x118D20, split .pdata) -> CanBuildBuilding (0x32ACB0) -> 0xA034B0
     if (out_wl.ai_build_buildings_fn != 0u && pe.IsTextRva(out_wl.ai_build_buildings_fn, 0x600u)) {
         static constexpr uint8_t kPatCntBldPre[] = { 0x45, 0x84, 0xFF, 0x75, 0x77, 0x49, 0x8B, 0xCD, 0xE8 };
         std::vector<uint32_t> acallees;
@@ -2355,7 +2326,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // L6.1: CList<CTag>::push_back (0xDF120) from RefreshKnowledge (RVA_RK_OuterFastSite)
     const uint32_t rva_rk_fast = (SYM_RVA_RK_OuterFastSite < sym_rvas.size()) ? sym_rvas[SYM_RVA_RK_OuterFastSite] : 0u;
     if (rva_rk_fast != 0u && pe.IsTextRva(rva_rk_fast, 0x200u)) {
         const uint8_t* fb = pe.RvaToPtr(rva_rk_fast, 0x200u);
@@ -2370,7 +2340,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // L6.2: ProvCalcS26 (0x95FD00) and ProvCalcS33 (0x95F9A0) + S33_A07320 directly from RVA_Tbl_ProvCalc36
     const uint32_t rva_tbl36 = (SYM_RVA_Tbl_ProvCalc36 < sym_rvas.size()) ? sym_rvas[SYM_RVA_Tbl_ProvCalc36] : 0u;
     if (rva_tbl36 != 0u && pe.IsRdataRva(rva_tbl36, 36u * 8u)) {
         const auto* tbl36 = reinterpret_cast<const uint64_t*>(pe.RvaToPtr(rva_tbl36, 36u * 8u));
@@ -2399,16 +2368,12 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // 6. 0-RVA call-graph & table extractions (<0.1ms total, ZERO extra .text scans!).
-    // M1: SetArmyTradition (0x3571D0), SetNavyTradition (0x3572A0), OFF_Ctry_RKDirty (0x2882), OFF_Ctry_RKReason (0x2858)
-    //     + M5.4: CDiplo::MonAgreements (0x28AB40) — all from MonCtrySer (kHookCtryMonthlySerial)!
     const uint32_t rva_mon_cser = (SYM_kHookCtryMonthlySerial < sym_rvas.size()) ? sym_rvas[SYM_kHookCtryMonthlySerial] : 0u;
     if (rva_mon_cser != 0u) {
         uint32_t mb = 0, me = 0;
         if (pe.LookupFunction(rva_mon_cser, mb, me) && me > mb + 0x100u) {
             const uint8_t* mf = pe.RvaToPtr(mb, me - mb);
             const size_t msz = static_cast<size_t>(me - mb);
-            // M5.4: lea rdi, [r12 + 0x14F8]; mov rcx, rdi; call 0x28AB40
             static constexpr uint8_t kPatMonAgr[] = {
                 0x49, 0x8D, 0xBC, 0x24, 0xF8, 0x14, 0x00, 0x00, 0x48, 0x8B, 0xCF, 0xE8
             };
@@ -2420,7 +2385,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                     }
                 }
             }
-            // M1: scan callees of MonCtrySer for AddArmyTradition (mov r8d, [rcx+0xE40]) & AddNavyTradition (mov r8d, [rcx+0xE44])
             static constexpr uint8_t kPatAddArmy[] = { 0x44, 0x8B, 0x81, 0x40, 0x0E, 0x00, 0x00, 0x44, 0x03, 0xC2 };
             static constexpr uint8_t kPatAddNavy[] = { 0x44, 0x8B, 0x81, 0x44, 0x0E, 0x00, 0x00, 0x44, 0x03, 0xC2 };
             std::vector<uint32_t> mcallees;
@@ -2458,7 +2422,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
             const size_t fsz = static_cast<size_t>(fe - fb);
             if (!pfn) return;
             for (size_t k = 0; k + 21u <= fsz; ++k) {
-                // C6 87 <u32> 01  48 8D 05 <s32>  48 89 87 <u32>
                 if (pfn[k] == 0xC6u && pfn[k + 1u] == 0x87u && pfn[k + 6u] == 0x01u &&
                     pfn[k + 7u] == 0x48u && pfn[k + 8u] == 0x8Du && pfn[k + 9u] == 0x05u &&
                     pfn[k + 14u] == 0x48u && pfn[k + 15u] == 0x89u && pfn[k + 16u] == 0x87u) {
@@ -2477,7 +2440,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // M1: OFF_StaticMods_ArmyTrad (0x8D0) & OFF_StaticMods_NavyTrad (0x8E0) from RVA_CalcMod_SlotTable120[49/50]
     const uint32_t rva_cm_tbl120 = (SYM_RVA_CalcMod_SlotTable120 < sym_rvas.size()) ? sym_rvas[SYM_RVA_CalcMod_SlotTable120] : 0u;
     if (rva_cm_tbl120 != 0u && pe.IsRdataRva(rva_cm_tbl120, 52u * 8u)) {
         const auto* tbl120 = reinterpret_cast<const uint64_t*>(pe.RvaToPtr(rva_cm_tbl120, 52u * 8u));
@@ -2492,11 +2454,9 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                 uint32_t smod_off = 0u;
                 bool saw_ctry_off = false;
                 for (size_t k = 0; k + 7u <= 0x80u; ++k) {
-                    // mov rsi, qword ptr [rax + disp32] : 48 8B B0 <u32>
                     if (!smod_off && fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0xB0u) {
                         std::memcpy(&smod_off, fp + k + 3u, 4);
                     }
-                    // movsxd rcx, dword ptr [rax + disp32] : 48 63 88 <u32>
                     if (fp[k] == 0x48u && fp[k + 1u] == 0x63u && fp[k + 2u] == 0x88u) {
                         uint32_t co = 0u;
                         std::memcpy(&co, fp + k + 3u, 4);
@@ -2510,8 +2470,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // M1: CCountry::DailyUpdate flush site (0x2F08BF), reason string (0x1C58700), CachedDataUpd (0x4426F0), OFF_Ctry_CachedData (0x23C8)
-    //     from DailySub -> 0x75B0D0 -> CCountry::DailyUpdate (0x2EE280)!
     const uint32_t rva_rk_fn = (SYM_kHookRefreshKnowledge < sym_rvas.size()) ? sym_rvas[SYM_kHookRefreshKnowledge] : 0u;
     const uint32_t rva_cm_fn = (SYM_kHookCountryCalcMod < sym_rvas.size()) ? sym_rvas[SYM_kHookCountryCalcMod] : 0u;
     if (rva_daily_sub != 0u && rva_rk_fn != 0u && rva_cm_fn != 0u) {
@@ -2535,7 +2493,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                     if (!cf) continue;
                     for (size_t k = 0; k + 0x60u <= csz; ++k) {
                         if (cf[k] == 0xE8u && read_rel32_call(cf, cb, k) == rva_rk_fn) {
-                            // Verify CountryCalcMod call right after: 45 33 C0 48 8D 15 <s32> 49 8B CE E8 <cm>
                             if (cf[k + 5u] == 0x45u && cf[k + 6u] == 0x33u && cf[k + 7u] == 0xC0u &&
                                 cf[k + 8u] == 0x48u && cf[k + 9u] == 0x8Du && cf[k + 10u] == 0x15u &&
                                 cf[k + 18u] == 0xE8u && read_rel32_call(cf, cb, k + 18u) == rva_cm_fn) {
@@ -2543,7 +2500,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                                 std::memcpy(&rel_str, cf + k + 11u, 4);
                                 out_wm.daily_reason_str = static_cast<uint32_t>(
                                     static_cast<int64_t>(cb + k + 15u) + static_cast<int64_t>(rel_str));
-                                // Find mov rcx, [r14 + disp32]; call 0x4426F0 and cmp byte ptr [r14 + 0x2885], 0
                                 for (size_t j = k + 23u; j + 16u <= k + 0x60u; ++j) {
                                     if (!out_wm.cached_data_upd_fn &&
                                         cf[j] == 0x49u && cf[j + 1u] == 0x8Bu && cf[j + 2u] == 0x8Eu && cf[j + 7u] == 0xE8u) {
@@ -2566,25 +2522,21 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // M2: RefreshKnowledge mid-sites (0x942222..0x942273, 0x94030B..0x94038E, 0x9404DA..0x94056E) + AddBorderProv (0x40E770)
     if (rva_rk_fn != 0u) {
         uint32_t rb = 0, re = 0;
         if (pe.LookupFunction(rva_rk_fn, rb, re) && re > rb + 0x1000u) {
             const uint8_t* rf = pe.RvaToPtr(rb, re - rb);
             const size_t rsz_fn = static_cast<size_t>(re - rb);
             if (rf) {
-                // M2.1: BorderDiv loop: 8B 4C 24 48 85 C9 7E 51 45 8B DC 48 8B 1D
                 static constexpr uint8_t kPatBorderDiv[] = {
                     0x8B, 0x4C, 0x24, 0x48, 0x85, 0xC9, 0x7E, 0x51, 0x45, 0x8B, 0xDC, 0x48, 0x8B, 0x1D
                 };
-                // M2.2a: Zero 1C38 & 1C50: 48 8D 97 38 1C 00 00 48 8B 87 40 1C 00 00
                 static constexpr uint8_t kPatZero1C38[] = {
                     0x48, 0x8D, 0x97, 0x38, 0x1C, 0x00, 0x00, 0x48, 0x8B, 0x87, 0x40, 0x1C, 0x00, 0x00
                 };
                 static constexpr uint8_t kPatZero1C38Exit[] = {
                     0x4C, 0x89, 0xB7, 0x70, 0x1C, 0x00, 0x00
                 };
-                // M2.2b: Zero 2060..2090: 48 8B 87 60 20 00 00 48 8B 8F 68 20 00 00
                 static constexpr uint8_t kPatZero2060[] = {
                     0x48, 0x8B, 0x87, 0x60, 0x20, 0x00, 0x00, 0x48, 0x8B, 0x8F, 0x68, 0x20, 0x00, 0x00
                 };
@@ -2618,7 +2570,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                         }
                     }
                 }
-                // M2.3: AddBorderProvince (0x40E770) — callee of RefreshKnowledge containing 48 8B 83 F0 1A 00 00 & 48 8D 8B 90 1A 00 00
                 static constexpr uint8_t kPatAddBorder[] = { 0x48, 0x8D, 0x8B, 0x90, 0x1A, 0x00, 0x00 };
                 std::vector<uint32_t> rcallees;
                 rcallees.reserve(64);
@@ -2636,14 +2587,12 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // M3: EffResolveEventTgt (0x5EDC90), g_EventTgtNames (0x2357D80), g_EventTgtEmptyStr (0x1FD3278) from EffGetSrcCountry (0x5ED880)
     const uint32_t rva_eff_src_ctry = (SYM_RVA_EffGetSrcCountry < sym_rvas.size()) ? sym_rvas[SYM_RVA_EffGetSrcCountry] : 0u;
     if (rva_eff_src_ctry != 0u) {
         uint32_t eb = 0, ee = 0;
         if (pe.LookupFunction(rva_eff_src_ctry, eb, ee) && ee > eb + 0x180u) {
             const uint8_t* ef = pe.RvaToPtr(eb, ee - eb);
             const size_t esz = static_cast<size_t>(ee - eb);
-            // 66 83 7E 34 00 7C ?? 48 8B D7 48 8B CE E8 <5EDC90>
             if (ef) {
                 for (size_t k = 0; k + 24u <= esz; ++k) {
                     if (ef[k] == 0x66u && ef[k + 1u] == 0x83u && ef[k + 2u] == 0x7Eu && ef[k + 3u] == 0x34u &&
@@ -2661,7 +2610,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
             const uint8_t* tf = pe.RvaToPtr(tb, te - tb);
             const size_t tsz_fn = static_cast<size_t>(te - tb);
             if (tf) {
-                // 48 8B 3D <g_EventTgtNames>  48 8D 1D <g_EventTgtEmptyStr>
                 for (size_t k = 0; k + 14u <= tsz_fn; ++k) {
                     if (tf[k] == 0x48u && tf[k + 1u] == 0x8Bu && tf[k + 2u] == 0x3Du &&
                         tf[k + 7u] == 0x48u && tf[k + 8u] == 0x8Du && tf[k + 9u] == 0x1Du) {
@@ -2677,7 +2625,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // M5.4: CRel::HasAlliance (0xA6ADE0) directly from CountsTowardsRelLimit (out_wl.counts_towards_rel_limit_fn)
     if (out_wl.counts_towards_rel_limit_fn != 0u) {
         uint32_t cb = 0, ce = 0;
         if (pe.LookupFunction(out_wl.counts_towards_rel_limit_fn, cb, ce) && ce > cb + 0x40u) {
@@ -2695,7 +2642,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // M5.3: CIsPartOfHRE::Eval (0xC67420) & CCultureTrigger::Eval (0xC09500) directly from vtable[6] (+0x30)
     auto read_vtbl_slot6 = [&](uint32_t vtbl_rva) -> uint32_t {
         if (!vtbl_rva || !pe.IsRdataRva(vtbl_rva + 0x30u, 8u)) return 0u;
         const auto* p6 = reinterpret_cast<const uint64_t*>(pe.RvaToPtr(vtbl_rva + 0x30u, 8u));
@@ -2707,9 +2653,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
     const uint32_t rva_vtbl_cult = (SYM_RVA_Vtbl_TrigCulture < sym_rvas.size()) ? sym_rvas[SYM_RVA_Vtbl_TrigCulture] : 0u;
     out_wm.fn_trig_culture     = read_vtbl_slot6(rva_vtbl_cult);
 
-    // 7. 0-RVA call-graph & table extractions (<0.1ms total, ZERO extra .text scans!).
-    // N3: CDiplomacy::GetValidCasusBellis (0x440DA0) + GetDB (0x1F9210) + VecPushTag (0xDFDE0)
-    //     3-hop call-graph from out_wm.cached_data_upd_fn (0x4426F0) -> 0x442FE0 -> 0x442720 -> 0x440DA0!
     if (out_wm.cached_data_upd_fn != 0u) {
         uint32_t ub = 0, ue = 0;
         if (pe.LookupFunction(out_wm.cached_data_upd_fn, ub, ue) && ue > ub + 16u) {
@@ -2764,14 +2707,12 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                     const uint8_t* gf = pe.RvaToPtr(gb, ge - gb);
                     const size_t gsz = static_cast<size_t>(ge - gb);
                     if (gf) {
-                        // First E8 call in 0x440DA0 is GetDatabase (0x1F9210)
                         for (size_t k = 0; k + 5u <= 0x60u && k + 5u <= gsz; ++k) {
                             if (gf[k] == 0xE8u) {
                                 out_wn.fn_get_db_1f9210 = read_rel32_call(gf, gb, k);
                                 break;
                             }
                         }
-                        // Push tag realloc helper: 4C 8D 45 68 E8 <0xDFDE0>
                         static constexpr uint8_t kPatPushTag[] = { 0x4C, 0x8D, 0x45, 0x68, 0xE8 };
                         for (size_t k = 0; k + sizeof(kPatPushTag) + 4u <= gsz; ++k) {
                             if (gf[k] == 0x4Cu && std::memcmp(gf + k, kPatPushTag, sizeof(kPatPushTag)) == 0) {
@@ -2785,7 +2726,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // N7a: HRE Emperor Access (0x8275E0) -> HasMilAccessOrOverlord (0x3BB250) from kHookInGameIdle (0x8137C0)
     const uint32_t rva_ig_idle = (SYM_kHookInGameIdle < sym_rvas.size()) ? sym_rvas[SYM_kHookInGameIdle] : 0u;
     if (rva_ig_idle != 0u) {
         uint32_t ib = 0, ie = 0;
@@ -2803,7 +2743,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
                 if (hf && ContainsBytes(hf, hsz, kPatHreCmp1, sizeof(kPatHreCmp1)) &&
                     ContainsBytes(hf, hsz, kPatHreCmp2, sizeof(kPatHreCmp2))) {
                     out_wn.fn_hre_emperor_access = cand;
-                    // Inside 0x8275E0: 48 8B D7 E8 <0x3BB250> 84 C0 0F 85
                     for (size_t k = 0; k + 12u <= hsz; ++k) {
                         if (hf[k] == 0x48u && hf[k + 1u] == 0x8Bu && hf[k + 2u] == 0xD7u && hf[k + 3u] == 0xE8u &&
                             hf[k + 8u] == 0x84u && hf[k + 9u] == 0xC0u && hf[k + 10u] == 0x0Fu && hf[k + 11u] == 0x85u) {
@@ -2817,7 +2756,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // N8.2: CProvince::GetLastCoreActivityDate (0x9FA230) from kHookCtryMonthlySerial (0x2F36C0) -> 0x302EE0 -> 0x9FA230
     if (rva_mon_cser != 0u) {
         uint32_t mb = 0, me = 0;
         if (pe.LookupFunction(rva_mon_cser, mb, me) && me > mb + 0x100u) {
@@ -2849,7 +2787,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // N8.4: ProvCalc36[27] (0x95FE20) -> tail JMP 0xB44F50
     if (rva_tbl36 != 0u && pe.IsRdataRva(rva_tbl36, 36u * 8u)) {
         const auto* tbl36 = reinterpret_cast<const uint64_t*>(pe.RvaToPtr(rva_tbl36, 36u * 8u));
         if (tbl36 && tbl36[27] >= pe.ptr_base) {
@@ -2873,7 +2810,6 @@ void ResolveWaveEAndGExtras(const sig_engine::PeView& pe,
         }
     }
 
-    // N8.6a: CBorderStamp::Rebuild (0x2C8F00) from CCountry VTable slot (+0x20 past WriteMembers -> 0x2E14C0)
     const uint32_t rva_cwm_slot = (SYM_kVHookCountryWriteMem_slot < sym_rvas.size()) ? sym_rvas[SYM_kVHookCountryWriteMem_slot] : 0u;
     if (rva_cwm_slot != 0u && pe.IsRdataRva(rva_cwm_slot + 0x20u, 8u)) {
         const auto* p20 = reinterpret_cast<const uint64_t*>(pe.RvaToPtr(rva_cwm_slot + 0x20u, 8u));
@@ -3273,6 +3209,7 @@ void ApplyPostContractOverrides(const sig_engine::PeView& pe,
     apply_extra_global("RVA_Vtbl_TrigHasOwnerAccCult", eu4::RVA_Vtbl_TrigHasOwnerAccCult);
     apply_extra_global("RVA_Vtbl_TrigIsPartOfHRE", eu4::RVA_Vtbl_TrigIsPartOfHRE);
     apply_extra_global("RVA_Vtbl_TrigOwnerCulture", eu4::RVA_Vtbl_TrigOwnerCulture);
+    apply_extra_global("RVA_Vtbl_TrigProvGroup", eu4::RVA_Vtbl_TrigProvGroup);
     apply_extra_global("RVA_Vtbl_TrigIsRevolutionary", eu4::RVA_Vtbl_TrigIsRevolutionary);
     apply_extra_global("RVA_Fn_PowerUpkeepBase", eu4::RVA_Fn_PowerUpkeepBase);
     apply_extra_global("RVA_Fn_GetMaxFreeDipLeaders", eu4::RVA_Fn_GetMaxFreeDipLeaders);
@@ -3285,6 +3222,7 @@ void ApplyPostContractOverrides(const sig_engine::PeView& pe,
     apply_extra_global("RVA_Fn_UpdTotDev_E34", eu4::RVA_Fn_UpdTotDev_E34);
     apply_extra_global("RVA_g_E34Min", eu4::RVA_g_E34Min);
     apply_extra_global("RVA_g_E34Max", eu4::RVA_g_E34Max);
+    apply_extra_global("RVA_g_ModDefTable", eu4::RVA_g_ModDefTable);
     apply_extra_global("RVA_Vtbl_TrigNonSovSubjHolds", eu4::RVA_Vtbl_TrigNonSovSubjHolds);
     apply_extra_global("RVA_Fn_DateGetDayOfYear", eu4::RVA_Fn_DateGetDayOfYear);
     apply_extra_global("RVA_Vtbl_TrigIsHomeOwnerArea", eu4::RVA_Vtbl_TrigIsHomeOwnerArea);
@@ -3344,6 +3282,227 @@ void ApplyPostContractOverrides(const sig_engine::PeView& pe,
     apply_extra_off("TOK_LexerLt", eu4::TOK_LexerLt);
 
     out.force_disabled_count = static_cast<uint32_t>(ov.force_disable_subsystems.size());
+}
+
+void SyncPostContractHooksToSymRvas(std::vector<uint32_t>& dst) noexcept {
+    auto sync_hook = [&](uint16_t id, const eu4::HookSpec& hs) noexcept {
+        if (id < dst.size()) {
+            dst[id] = (hs.rva != 0u && hs.near_len >= 5u) ? static_cast<uint32_t>(hs.rva) : 0u;
+        }
+    };
+    auto sync_vhook = [&](uint16_t slot_id, uint16_t fn_id, const eu4::VTableHookSpec& vhs) noexcept {
+        if (slot_id < dst.size()) dst[slot_id] = static_cast<uint32_t>(vhs.slot_rva);
+        if (fn_id < dst.size())   dst[fn_id]   = static_cast<uint32_t>(vhs.fn_rva);
+    };
+    if (SYM_RVA_Vtbl_TrigProvGroup < dst.size()) dst[SYM_RVA_Vtbl_TrigProvGroup] = static_cast<uint32_t>(eu4::RVA_Vtbl_TrigProvGroup);
+    if (SYM_RVA_g_ModDefTable < dst.size())      dst[SYM_RVA_g_ModDefTable]      = static_cast<uint32_t>(eu4::RVA_g_ModDefTable);
+#define EU4_SYNC_H(x) sync_hook(SYM_##x, eu4::x)
+#define EU4_SYNC_V(x) sync_vhook(SYM_##x##_slot, SYM_##x##_fn, eu4::x)
+    EU4_SYNC_H(kHookReadFixedPoint);
+    EU4_SYNC_H(kHookPhysfsPlatformStat);
+    EU4_SYNC_H(kHookPhysfsPlatformOpenRead);
+    EU4_SYNC_H(kHookPhysfsPlatformDelete);
+    EU4_SYNC_H(kHookCalcChecksumHashFile);
+    EU4_SYNC_H(kHookZipDeflateStream);
+    EU4_SYNC_H(kHookZipExtractFile);
+    EU4_SYNC_H(kHookAppUpdateOneFrame);
+    EU4_SYNC_H(kHookYieldToRender);
+    EU4_SYNC_H(kHookInGameRender);
+    EU4_SYNC_H(kHookGetRelativeStrength);
+    EU4_SYNC_H(kHookProvGetTax);
+    EU4_SYNC_H(kHookProvGetProd);
+    EU4_SYNC_H(kHookProvGetManp);
+    EU4_SYNC_H(kHookProvCalcModInvalid);
+    EU4_SYNC_H(kProbeHasMilAccess);
+    EU4_SYNC_H(kProbeGetFortLevel);
+    EU4_SYNC_H(kProbeUpdateBorderDist);
+    EU4_SYNC_H(kProbeProvGetDev);
+    EU4_SYNC_H(kProbeProvGetUnrest);
+    EU4_SYNC_H(kProbeOutlinerUpdate);
+    EU4_SYNC_H(kHookDiploSetRelEntry);
+    EU4_SYNC_H(kHookDiploClear);
+    EU4_SYNC_H(kHookCtryRebuildAtWar);
+    EU4_SYNC_H(kHookCtryUpdateWarLists);
+    EU4_SYNC_H(kHookCtrySetOverlord);
+    EU4_SYNC_H(kHookCtryInit);
+    EU4_SYNC_H(kHookCtryMonthlySerial);
+    EU4_SYNC_H(kHookGSInitSavegame);
+    EU4_SYNC_H(kHookProvSetFortMaint);
+    EU4_SYNC_H(kHookGovMechUiGuard);
+    EU4_SYNC_H(kHookClimateWinter);
+    EU4_SYNC_H(kHookProvPruneMods);
+    EU4_SYNC_H(kProbeCtryUpdEstates);
+    EU4_SYNC_H(kProbeCtryTrdRouteClr);
+    EU4_SYNC_H(kProbeMonthRebelFac);
+    EU4_SYNC_H(kProbeAiForeignMin);
+    EU4_SYNC_H(kHookMetaCond);
+    EU4_SYNC_H(kHookMetaParam);
+    EU4_SYNC_H(kHookEventCanTrigger);
+    EU4_SYNC_H(kHookRefreshKnowledge);
+    EU4_SYNC_H(kHookUpdateTruce);
+    EU4_SYNC_H(kHookRelCheckA758C0);
+    EU4_SYNC_H(kHookRelUndA6BCF0);
+    EU4_SYNC_H(kHookCtryCheck35A470);
+    EU4_SYNC_H(kHookEstateUpdatePriv);
+    EU4_SYNC_H(kHookAiCalcProvVal);
+    EU4_SYNC_H(kHookProvSetOwner);
+    EU4_SYNC_H(kHookProvSetOwner2);
+    EU4_SYNC_H(kHookProvSetOwner3);
+    EU4_SYNC_H(kHookProvSetReligion);
+    EU4_SYNC_H(kHookProvAddCore);
+    EU4_SYNC_H(kHookProvRemCore);
+    EU4_SYNC_H(kHookProvXferClaim);
+    EU4_SYNC_H(kHookProvAddClaim);
+    EU4_SYNC_H(kHookProvRemClaim);
+    EU4_SYNC_H(kHookDailyUpdate);
+    EU4_SYNC_H(kHookDailySub);
+    EU4_SYNC_H(kHookMonthlySub);
+    EU4_SYNC_H(kHookGetFromScope);
+    EU4_SYNC_H(kHookGetVariable);
+    EU4_SYNC_H(kHookSetVariable);
+    EU4_SYNC_H(kHookHasVariable);
+    EU4_SYNC_H(kHookProvReset);
+    EU4_SYNC_H(kHookCountryReset);
+    EU4_SYNC_H(kHookMapClear);
+    EU4_SYNC_H(kHookNativeMut1);
+    EU4_SYNC_H(kHookNativeMut2);
+    EU4_SYNC_H(kHookNativeMut3);
+    EU4_SYNC_H(kHookNativeMut4);
+    EU4_SYNC_H(kHookChangeTags);
+    EU4_SYNC_H(kHookAndTrig);
+    EU4_SYNC_H(kHookFlagsSet);
+    EU4_SYNC_H(kHookFlagsClear);
+    EU4_SYNC_H(kHookFlagsClearAll);
+    EU4_SYNC_H(kHookCountryCalcMod);
+    EU4_SYNC_H(kHookRecalcEstate);
+    EU4_SYNC_H(kHookEstateIsValid);
+    EU4_SYNC_H(kHookGovReformIsPotential);
+    EU4_SYNC_H(kHookGovReformIsValid);
+    EU4_SYNC_H(kHookCopyStaticModAssign);
+    EU4_SYNC_H(kHookValidateReforms);
+    EU4_SYNC_H(kHookDiploActionCond);
+    EU4_SYNC_H(kHookNewDiploVisible);
+    EU4_SYNC_H(kHookNewDiploAllowed);
+    EU4_SYNC_H(kHookNewDiploAIWill);
+    EU4_SYNC_H(kHookMonProg3E0C30);
+    EU4_SYNC_H(kHookCtryMod34D160);
+    EU4_SYNC_H(kHookCtryMod34DEA0);
+    EU4_SYNC_H(kHookCtryMod2E1670);
+    EU4_SYNC_H(kHookMercCanHire);
+    EU4_SYNC_H(kHookAddAvailMercs);
+    EU4_SYNC_H(kHookUpdateTriggeredMods);
+    EU4_SYNC_H(kHookCTrigModEval);
+    EU4_SYNC_H(kHookGetLoyaltyEquil);
+    EU4_SYNC_H(kHookDiploAddActive);
+    EU4_SYNC_H(kHookInGameIdle);
+    EU4_SYNC_H(kHookAlertMgrUpdate);
+    EU4_SYNC_H(kHookTopBarUpdate);
+    EU4_SYNC_H(kHookHREStripUpdate);
+    EU4_SYNC_H(kHookUpdateSession);
+    EU4_SYNC_H(kHookDailyTbb1);
+    EU4_SYNC_H(kHookDailyProvTbb2);
+    EU4_SYNC_H(kHookProvCalcS12);
+    EU4_SYNC_H(kHookProvCalcS15);
+    EU4_SYNC_H(kHookProvCalcS21);
+    EU4_SYNC_H(kHookProvCalcS22);
+    EU4_SYNC_H(kHookProvUpdTradePow);
+    EU4_SYNC_H(kHookDailyProvTbb1);
+    EU4_SYNC_H(kHookThreadPoolInit);
+    EU4_SYNC_H(kHookThreadPoolWorker);
+    EU4_SYNC_H(kHookParallelFor);
+    EU4_SYNC_H(kHookParallelWait2);
+    EU4_SYNC_H(kHookLargeFileDtor);
+    EU4_SYNC_H(kHookLargeFileStart);
+    EU4_SYNC_H(kHookLargeFileAccept);
+    EU4_SYNC_H(kHookLargeFileSendNext);
+    EU4_SYNC_H(kHookLargeFileUpdate);
+    EU4_SYNC_H(kHookNakamaSend);
+    EU4_SYNC_H(kHookReaderReadBlob);
+    EU4_SYNC_H(kHookWriterWriteBlob);
+    EU4_SYNC_H(kHookBookmarkDiploExec);
+    EU4_SYNC_H(kHookCModAdd);
+    EU4_SYNC_H(kHookCModGetVal);
+    EU4_SYNC_H(kHookMt19937Next);
+    EU4_SYNC_H(kHookIsTradeNodeDownstream);
+    EU4_SYNC_H(kHookCtryRemoveTimedMods);
+    EU4_SYNC_H(kHookUpdateTrust);
+    EU4_SYNC_H(kHookOpinionProvOwn);
+    EU4_SYNC_H(kHookOpinionProvSubj);
+    EU4_SYNC_H(kHookGetToleranceOfReligion);
+    EU4_SYNC_H(kHookGovHasReformAttr);
+    EU4_SYNC_H(kHookFindStaticModifier);
+    EU4_SYNC_H(kHookSuperRegionTrig);
+    EU4_SYNC_H(kHookIsInSameFederation);
+    EU4_SYNC_H(kHookAreaTrig);
+    EU4_SYNC_H(kHookRegionTrig);
+    EU4_SYNC_H(kHookProvGroupTrig);
+    EU4_SYNC_H(kHookCalcBaseWarScore);
+    EU4_SYNC_H(kHookIsWithinAdjDepth);
+    EU4_SYNC_H(kHookCalcAiProvWeight);
+    EU4_SYNC_H(kHookIsProvInRange);
+    EU4_SYNC_H(kHookUpdatePortTable);
+    EU4_SYNC_H(kHookAiArmySearch);
+    EU4_SYNC_H(kHookUnitPathSearch);
+    EU4_SYNC_H(kHookUnitNeighbourMoves);
+    EU4_SYNC_H(kHookArmyHasMod);
+    EU4_SYNC_H(kHookArmyGetModVal);
+    EU4_SYNC_H(kHookRoughTravel);
+    EU4_SYNC_H(kHookEtsTableLookup);
+    EU4_SYNC_H(kHookCtryGetCachedMods);
+    EU4_SYNC_H(kHookProvAddTempMod);
+    EU4_SYNC_H(kHookProvReadMember);
+    EU4_SYNC_H(kHookChecksumTaskInvoke);
+    EU4_SYNC_H(kHookDatabaseLoad);
+    EU4_SYNC_H(kHookMenuChecksumPoll);
+    EU4_SYNC_V(kVHookSetVarEff);
+    EU4_SYNC_V(kVHookChangeVarEff);
+    EU4_SYNC_V(kVHookSubVarEff);
+    EU4_SYNC_V(kVHookMulVarEff);
+    EU4_SYNC_V(kVHookDivVarEff);
+    EU4_SYNC_V(kVHookRoundVarEff);
+    EU4_SYNC_V(kVHookSqrtVarEff);
+    EU4_SYNC_V(kVHookModVarEff);
+    EU4_SYNC_V(kVHookCheckVarTrig);
+    EU4_SYNC_V(kVHookIsEqVarTrig);
+    EU4_SYNC_V(kVHookVarArithTrig);
+    EU4_SYNC_V(kVHookWriteMembers);
+    EU4_SYNC_V(kVHookReadMember);
+    EU4_SYNC_V(kVHookProvWriteMem);
+    EU4_SYNC_V(kVHookCountryWriteMem);
+    EU4_SYNC_V(kVHookOrTrig);
+    EU4_SYNC_V(kVHookNotTrig);
+    EU4_SYNC_V(kVHookIfEff);
+    EU4_SYNC_V(kVHookEveryProvEff);
+    EU4_SYNC_V(kVHookEveryOwnedEff);
+    EU4_SYNC_V(kVHookProvGroupEff);
+    EU4_SYNC_V(kVHookProvGroup2Eff);
+    EU4_SYNC_V(kVHookRegionEff);
+    EU4_SYNC_V(kVHookProvList6783E0);
+    EU4_SYNC_V(kVHookWhileEff);
+    EU4_SYNC_V(kVHookAddProvModEff);
+    EU4_SYNC_V(kVHookRemProvModEff);
+    EU4_SYNC_V(kVHookAddCtryModEff);
+    EU4_SYNC_V(kVHookRemCtryModEff);
+    EU4_SYNC_V(kVHookHasProvModTrig);
+    EU4_SYNC_V(kVHookHasCtryModTrig);
+    EU4_SYNC_V(kVHookAnyProvTrig);
+    EU4_SYNC_V(kVHookHasProvFlag);
+    EU4_SYNC_V(kVHookHasCountryFlag);
+    EU4_SYNC_V(kVHookFlagsReadMember);
+    EU4_SYNC_V(kVHookExportVarEff);
+    EU4_SYNC_V(kVHookLocResolve);
+    EU4_SYNC_V(kVHookAndBoolWrap);
+    EU4_SYNC_V(kVHookScopeSwitchTrig);
+    EU4_SYNC_V(kVHookScopeSwitchEff);
+    EU4_SYNC_V(kVHookTriggerSwitchEff);
+    EU4_SYNC_V(kVHookTextLexerGnt);
+    EU4_SYNC_V(kVHookAnyCountryTrig);
+    EU4_SYNC_V(kVHookAnyKnownCountryTrig);
+    EU4_SYNC_V(kVHookChangeBaseDevEff);
+    EU4_SYNC_V(kVHookEveryCountryEff);
+    EU4_SYNC_V(kVHookAllProvCount);
+#undef EU4_SYNC_H
+#undef EU4_SYNC_V
 }
 
 bool RunResolveInternal(uintptr_t module_base,
@@ -3682,7 +3841,7 @@ bool RunResolveInternal(uintptr_t module_base,
         eu4::RVA_Vtbl_TrigHasOwnerAccCult = wj.owner_acc_cult_vtbl;
         eu4::RVA_Vtbl_TrigIsPartOfHRE     = wj.is_part_hre_vtbl;
         eu4::RVA_Vtbl_TrigOwnerCulture    = wj.owner_cult_vtbl;
-        eu4::RVA_Vtbl_TrigProvGroup       = wj.prov_group_vtbl;
+        if (eu4::RVA_Vtbl_TrigProvGroup == 0) eu4::RVA_Vtbl_TrigProvGroup = wj.prov_group_vtbl;
         eu4::RVA_Vtbl_TrigIsRevolutionary = wj.is_rev_vtbl;
 
         WaveKExtras wk{};
@@ -3720,7 +3879,7 @@ bool RunResolveInternal(uintptr_t module_base,
         eu4::RVA_g_E34Max                 = wk.e34_max_g;
 
         ApplyWaveGHookSpec(pe, wk.rk_dev_mod_fn, eu4::kHookRkDevMod93F2A0);
-        eu4::RVA_g_ModDefTable            = wk.mod_def_table_g;
+        if (eu4::RVA_g_ModDefTable == 0) eu4::RVA_g_ModDefTable = wk.mod_def_table_g;
 
         ApplyWaveGHookSpec(pe, wk.upd_pp_fn, eu4::kHookUpdatePowerProjection);
         eu4::RVA_Vtbl_TrigNonSovSubjHolds = wk.non_sov_subj_holds_vtbl;
@@ -3842,6 +4001,9 @@ bool RunResolveInternal(uintptr_t module_base,
 
     ApplyPostContractOverrides(pe, override_table, out, ov_pos);
 
+    std::vector<uint32_t> caps_sym_rvas = sym_rvas;
+    SyncPostContractHooksToSymRvas(caps_sym_rvas);
+
     for (uint32_t i = 0; i < kSymCount; ++i) {
         if (sym_rvas[i] != 0) {
             ++out.resolved_symbols;
@@ -3858,7 +4020,7 @@ bool RunResolveInternal(uintptr_t module_base,
         }
     }
 
-    EvaluateSubsystemCaps(sym_rvas, off_vals, extra_blob, eu4::TOK_LexerGt, eu4::TOK_LexerLt, out.caps);
+    EvaluateSubsystemCaps(caps_sym_rvas, off_vals, extra_blob, eu4::TOK_LexerGt, eu4::TOK_LexerLt, out.caps);
     out.caps.all_resolved = (out.unresolved_symbols == 0 && out.resolved_offsets == out.total_offsets &&
                              eu4::TOK_LexerGt != 0u && eu4::TOK_LexerLt != 0u);
     g_active_caps = out.caps;

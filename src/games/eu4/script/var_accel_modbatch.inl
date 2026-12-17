@@ -174,8 +174,6 @@ __forceinline bool CtryHasModDef(const uint8_t* ctry, void* mod_def) noexcept {
     return false;
 }
 
-// Classify whether a CModifier touches sailor mods {0x31..0x34} (bit 1 -> 34DEA0)
-// or envoy mods {0x1F..0x22} (bit 2 -> 2E1670). Verified from eu4.exe +0x8EA470, +0x34DEA0, +0x2E1670.
 __forceinline uint8_t ClassifyCModSailorEnvoyBits(const void* mod_def) noexcept {
     if (!mod_def) return 0x3u;
     const auto* m = reinterpret_cast<const uint8_t*>(mod_def);
@@ -353,9 +351,6 @@ void __fastcall DetourAddProvModEff(void* eff_void, void* scope, uint64_t a3, ui
             if (t_par_mod_collector) t_par_mod_collector->AddNoopSkip();
             return;
         }
-        // Lock-free per-worker two-phase add_province_modifier.
-        // Record in thread-local overlay for exact same-iter has_province_modifier/remove visibility,
-        // and defer CProvince::AddTempMod + CalcRevolt + CalcModifier to Main thread in sorted (iter_idx, sub_seq) order!
         if (t_par_mod_collector) {
             const int32_t dur = *reinterpret_cast<const int32_t*>(eff + 0x38);
             const uint8_t hidden = *reinterpret_cast<const uint8_t*>(eff + 0x68);
@@ -435,8 +430,6 @@ void __fastcall DetourRemProvModEff(void* eff_void, void* scope, uint64_t a3, ui
             if (had_def_add && t_par_mod_collector) {
                 t_par_mod_collector->PushRemoveDeferred(t_par_iter_order, t_par_mod_sub_seq++, pid, prov, mod_def);
             }
-            // + P0 lock-free shard: Exclusive disjoint province in worker -> unlink matching temp_mods
-            // in exact vanilla backwards order, deferring virtual dtor + CProvince::CalcModifier to Main thread!
             if (had_native && t_par_mod_collector) {
                 auto** beg = *reinterpret_cast<uint8_t***>(prov + 0x2F0);
                 auto** end = *reinterpret_cast<uint8_t***>(prov + 0x2F8);
@@ -825,7 +818,6 @@ void __fastcall DetourRemCtryModEff(void* eff_void, void* scope, uint64_t a3, ui
     NotifyCountryModListChanged(ctry_for_bloom);
 }
 
-// Pure VTable O(1) No-Op pre-check for CRemoveBuildingEffect (+0x622970 -> +0xA049A0).
 void __fastcall DetourRemBuildingEff(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!g_cfg.verify_mode && eff_void && scope) {
         const int32_t pid = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(scope) + 0x28u);
@@ -956,6 +948,15 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
                 auto fn = reinterpret_cast<FnEffExec>(vt[0x78 / 8]);
                 fn(ch, scope, a3, a4);
             }
+        }
+    }
+    if (iter > 0 && body_blk) {
+        if (!IsProvinceFlatTable(dst_tbl) && !t_in_parallel_worker) {
+            g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
+            NoteCountryVarMutated(dst_tbl);
+        }
+        if (eu4_simcache::IsInAiForeignMinister()) {
+            eu4_simcache::BumpDiploMemoEpoch();
         }
     }
 }
@@ -1245,14 +1246,11 @@ uint64_t __fastcall DetourMut4(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     return RunTargetedCountryMut(&cid, 1u, true, a1, a2, a3, a4, g_orig_mut4);
 }
 uint64_t __fastcall DetourChangeTags(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    // Flush any deferred rel[0x46] &= 0xFB before 0xA6AE80 CRelation::Copy runs inside ChangeTags.
     eu4_simcache::FlushDeferredTradeRouteClearAll();
     uint64_t r = 0;
     if (!g_cfg.fast_variables) {
         r = g_orig_change_tags(a1, a2, a3, a4);
     } else if (!g_cfg.verify_mode && a2 != 0 && a3 != 0) {
-        // ChangeTags (0x763B70) takes (CGameState*, const CCountryTag* old_tag, const CCountryTag* new_tag)
-        // and only transfers country state between old_cid and new_cid (0 province CVariables refs).
         int16_t cids[2]{};
         uint32_t cnt = 0u;
         const int16_t old_cid = static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(a2)) >> 32);

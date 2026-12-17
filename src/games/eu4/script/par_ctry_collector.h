@@ -8,19 +8,19 @@
 namespace eu4_accel {
 
 enum class ParallelCtryMutOp : uint8_t {
-    VarSet            = 0,  // set_variable / export_to_variable -> FlatSet(cid, var_id, val)
-    VarAdd            = 1,  // change_variable   -> FixedAdd(cur, val)
-    VarSub            = 2,  // subtract_variable -> FixedSub(cur, val)
-    VarMul            = 3,  // multiply_variable -> FixedMul(cur, val)
-    VarDiv            = 4,  // divide_variable   -> FixedDiv(cur, val == 0 ? 1 : val)
-    FlagSet           = 5,  // set_country_flag (static fid) -> replay native v[0x78]
-    FlagClr           = 6,  // clr_country_flag (static fid) -> replay native v[0x78]
-    ModAdd            = 7,  // add_country_modifier -> replay DetourAddCtryModEff in EstateBatchGuard
-    VarSetFromCtryVar = 8,  // set_variable with country rhs_var_id -> FlatSet(cid, var_id, FlatGetNoImport(tbl, rhs_var_id))
-    VarAddFromCtryVar = 9,  // change_variable   with country rhs_var_id
-    VarSubFromCtryVar = 10, // subtract_variable with country rhs_var_id
-    VarMulFromCtryVar = 11, // multiply_variable with country rhs_var_id
-    VarDivFromCtryVar = 12, // divide_variable   with country rhs_var_id
+    VarSet            = 0,
+    VarAdd            = 1,
+    VarSub            = 2,
+    VarMul            = 3,
+    VarDiv            = 4,
+    FlagSet           = 5,
+    FlagClr           = 6,
+    ModAdd            = 7,
+    VarSetFromCtryVar = 8,
+    VarAddFromCtryVar = 9,
+    VarSubFromCtryVar = 10,
+    VarMulFromCtryVar = 11,
+    VarDivFromCtryVar = 12,
 };
 
 struct SmallVarIdSet {
@@ -42,8 +42,6 @@ struct SmallVarIdSet {
         else any = true;
     }
 
-    // Flag IDs are 0-based [0..0xFFFE] with 0xFFFF = invalid/dynamic; map fid -> fid + 1
-    // so flag_id == 0 is tracked distinctly while 0xFFFF conservatively sets any = true.
     __forceinline void InsertFlagId(uint16_t fid) noexcept {
         if (fid == 0xFFFFu) {
             any = true;
@@ -134,4 +132,4 @@ struct ParallelCtryMutCollectorT {
     }
 };
 
-} // namespace eu4_accel
+}

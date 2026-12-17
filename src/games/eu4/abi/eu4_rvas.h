@@ -105,7 +105,7 @@ inline uintptr_t RVA_Vtbl_ScopeSwitchTrig = 0x1D076F0;
 inline uintptr_t RVA_Vtbl_HasDlcTrig      = 0x1D172B0;
 inline uintptr_t RVA_Vtbl_TrigGovReform   = 0x1D07830;
 inline uintptr_t RVA_Vtbl_TrigGovAttr     = 0x1D05760;
-inline uintptr_t RVA_Vtbl_TrigGovAttrBool = 0; // RVA (0x1CF7490, CGovAttrBoolTrigger)
+inline uintptr_t RVA_Vtbl_TrigGovAttrBool = 0;
 inline uintptr_t RVA_Vtbl_TrigGovFlag     = 0x1CF3168;
 inline uintptr_t RVA_Vtbl_TrigOverlordB   = 0x1CF3AE8;
 inline uintptr_t RVA_Vtbl_TrigCtryInt     = 0x1D079F0;
@@ -789,7 +789,7 @@ inline uintptr_t RVA_Fn_ProvGetUnrest     = 0xA07320;
 
 inline uintptr_t RVA_Fn_TrigGovRef        = 0xD135C0;
 inline uintptr_t RVA_Fn_TrigGovAttr       = 0xD10C70;
-inline uintptr_t RVA_Fn_TrigGovAttrBool   = 0; // RVA (0x0C89720, CGovAttrBoolTrigger::v[6])
+inline uintptr_t RVA_Fn_TrigGovAttrBool   = 0;
 inline uintptr_t RVA_Fn_TrigGovFlag       = 0xCB1FA0;
 inline uintptr_t RVA_Fn_TrigOverlordB     = 0xC983B0;
 inline uintptr_t RVA_Fn_TrigCtryInt       = 0xD17F70;
@@ -1191,7 +1191,6 @@ inline HookSpec kHookMenuChecksumPoll = {
     {0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0x30, 0x04, 0x00, 0x00, 0x48, 0x8B, 0xF9}
 };
 
-// Dynamic 0-RVA symbols: AI ForceManager & WarScore.
 inline HookSpec  kHookCalcLibertyDesire = {"Ctry_CalcLibertyDesire", 0, 0, 0, {}};
 inline HookSpec  kHookAiFmAddAction     = {"AiFm_AddOrUpdAction",    0, 0, 0, {}};
 inline HookSpec  kHookWarCalcWarScore   = {"CWar_CalcWarScore",      0, 0, 0, {}};
@@ -1200,7 +1199,6 @@ inline HookSpec  kHookIsProvInCoreRange = {"Ctry_IsProvInCoreRange", 0, 0, 0, {}
 inline uintptr_t RVA_Fn_AiFmIsOngoing   = 0;
 inline uintptr_t RVA_g_AiFmMinActScore  = 0;
 
-// Dynamic 0-RVA symbols: country flags & ship/absolutism triggers.
 inline uintptr_t      RVA_Vtbl_TrigAbsolutism = 0;
 inline uintptr_t      RVA_Vtbl_TrigLightShip  = 0;
 inline uintptr_t      RVA_Vtbl_TrigHeavyShip  = 0;
@@ -1209,7 +1207,6 @@ inline uintptr_t      RVA_Vtbl_ClrCtryFlagEff = 0;
 inline VTableHookSpec kVHookSetCtryFlagEff    = {"SetCtryFlagEff", 0, 0};
 inline VTableHookSpec kVHookClrCtryFlagEff    = {"ClrCtryFlagEff", 0, 0};
 
-// Dynamic 0-RVA symbols: country triggers & estate database.
 inline uintptr_t RVA_Vtbl_TrigFormerColonial = 0;
 inline uintptr_t RVA_Vtbl_TrigIsIsland       = 0;
 inline uintptr_t RVA_Vtbl_TrigNumOfLoans     = 0;
@@ -1220,16 +1217,13 @@ inline uintptr_t RVA_Vtbl_TrigUsesDoom       = 0;
 inline uintptr_t RVA_Fn_CtryUsesDoom         = 0;
 inline uintptr_t RVA_g_EstateDb              = 0;
 
-// Dynamic 0-RVA symbols: trade/culture/HRE triggers.
 inline uintptr_t RVA_Vtbl_TrigSameTradeNode   = 0;
 inline uintptr_t RVA_Vtbl_TrigHasOwnerAccCult = 0;
 inline uintptr_t RVA_Vtbl_TrigIsPartOfHRE     = 0;
 
-// Dynamic 0-RVA symbols: culture/revolutionary triggers.
 inline uintptr_t RVA_Vtbl_TrigOwnerCulture    = 0;
 inline uintptr_t RVA_Vtbl_TrigIsRevolutionary = 0;
 
-// Dynamic 0-RVA symbols: country economy, upkeep, total dev & power projection.
 inline HookSpec  kHookGetMonthlyPowerUpkeep   = {"Ctry_GetMonthlyPowerUpkeep", 0, 0, 0, {}};
 inline uintptr_t RVA_Fn_PowerUpkeepBase       = 0;
 inline uintptr_t RVA_Fn_GetMaxFreeDipLeaders  = 0;
@@ -1249,7 +1243,6 @@ inline HookSpec  kHookRkDevMod93F2A0          = {"Ctry_RkDevMod93F2A0",        0
 inline HookSpec  kHookUpdatePowerProjection   = {"Ctry_UpdatePowerProjection", 0, 0, 0, {}};
 inline uintptr_t RVA_Vtbl_TrigNonSovSubjHolds = 0;
 
-// Dynamic 0-RVA symbols: random events, coalition, diplo slots & province buildings.
 inline HookSpec  kHookCountryCheckRandomEvents = {"Ctry_CheckRandomEvents",    0, 0, 0, {}};
 inline uintptr_t RVA_Fn_DateGetDayOfYear       = 0;
 inline HookSpec  kHookCtryAddModList1F0        = {"Ctry_AddModList1F0",        0, 0, 0, {}};
@@ -1271,43 +1264,41 @@ inline HookSpec  kHookProvCalcS26              = {"Prov_CalcS26",              0
 inline HookSpec  kHookProvCalcS33              = {"Prov_CalcS33",              0, 0, 0, {}};
 inline uintptr_t RVA_Fn_S33_A07320             = 0;
 
-// Dynamic 0-RVA symbols: tradition RK elision, sparse RK, event targets & alliance/diplo.
 inline HookSpec       kHookSetArmyTradition       = {"Ctry_SetArmyTradition",   0, 0, 0, {}};
 inline HookSpec       kHookSetNavyTradition       = {"Ctry_SetNavyTradition",   0, 0, 0, {}};
-inline uintptr_t      RVA_CtryDailyUpd_FlushSite  = 0; // cmp byte ptr [r14+0x2885], 0 (8B)
-inline uintptr_t      RVA_CtryDailyUpd_FlushRes   = 0; // +8
-inline uintptr_t      RVA_CtryDailyUpd_ReasonStr  = 0; // "country.cpp:9210"
-inline uintptr_t      RVA_Fn_CtryCachedDataUpd    = 0; // CCountryCachedData::Update
-inline uint32_t       OFF_Ctry_RKDirty            = 0; // 0x2882
-inline uint32_t       OFF_Ctry_RKReason           = 0; // 0x2858
-inline uint32_t       OFF_Ctry_CachedData         = 0; // 0x23C8
-inline uint32_t       OFF_StaticMods_ArmyTrad     = 0; // 0x8D0
-inline uint32_t       OFF_StaticMods_NavyTrad     = 0; // 0x8E0
+inline uintptr_t      RVA_CtryDailyUpd_FlushSite  = 0;
+inline uintptr_t      RVA_CtryDailyUpd_FlushRes   = 0;
+inline uintptr_t      RVA_CtryDailyUpd_ReasonStr  = 0;
+inline uintptr_t      RVA_Fn_CtryCachedDataUpd    = 0;
+inline uint32_t       OFF_Ctry_RKDirty            = 0;
+inline uint32_t       OFF_Ctry_RKReason           = 0;
+inline uint32_t       OFF_Ctry_CachedData         = 0;
+inline uint32_t       OFF_StaticMods_ArmyTrad     = 0;
+inline uint32_t       OFF_StaticMods_NavyTrad     = 0;
 
-inline uintptr_t      RVA_RK_BorderDivStart       = 0; // 0x942222
-inline uintptr_t      RVA_RK_BorderDivExit        = 0; // 0x942273
-inline uintptr_t      RVA_RK_Zero1C38Start        = 0; // 0x94030B
-inline uintptr_t      RVA_RK_Zero1C38Exit         = 0; // 0x94038E
-inline uintptr_t      RVA_RK_Zero2060Start        = 0; // 0x9404DA
-inline uintptr_t      RVA_RK_Zero2060Exit         = 0; // 0x94056E
+inline uintptr_t      RVA_RK_BorderDivStart       = 0;
+inline uintptr_t      RVA_RK_BorderDivExit        = 0;
+inline uintptr_t      RVA_RK_Zero1C38Start        = 0;
+inline uintptr_t      RVA_RK_Zero1C38Exit         = 0;
+inline uintptr_t      RVA_RK_Zero2060Start        = 0;
+inline uintptr_t      RVA_RK_Zero2060Exit         = 0;
 inline HookSpec       kHookAddBorderProv          = {"Ctry_AddBorderProv",      0, 0, 0, {}};
 
-inline uintptr_t      RVA_Fn_EffResolveEventTgt   = 0; // 0x5EDC90
-inline uintptr_t      RVA_g_EventTgtNames         = 0; // 0x2357D80
-inline uintptr_t      RVA_g_EventTgtEmptyStr      = 0; // 0x1FD3278
+inline uintptr_t      RVA_Fn_EffResolveEventTgt   = 0;
+inline uintptr_t      RVA_g_EventTgtNames         = 0;
+inline uintptr_t      RVA_g_EventTgtEmptyStr      = 0;
 
-inline uintptr_t      RVA_Vtbl_SaveEventTgtEff    = 0; // 0x1C9BF68
-inline uintptr_t      RVA_Fn_SaveEventTgtScope    = 0; // 0x6FAA30
+inline uintptr_t      RVA_Vtbl_SaveEventTgtEff    = 0;
+inline uintptr_t      RVA_Fn_SaveEventTgtScope    = 0;
 
-inline uintptr_t      RVA_Vtbl_RemBuildingEff     = 0; // 0x1C97DA8
+inline uintptr_t      RVA_Vtbl_RemBuildingEff     = 0;
 inline VTableHookSpec kVHookRemBuildingEff        = {"RemBuildingEff",          0, 0};
 inline HookSpec       kHookRelHasAlliance         = {"CRel_HasAlliance",        0, 0, 0, {}};
 inline HookSpec       kHookDiploMonAgreements     = {"CDiplo_MonAgreements",    0, 0, 0, {}};
-inline uintptr_t      RVA_Fn_TrigIsPartOfHRE      = 0; // 0xC67420
-inline uintptr_t      RVA_Fn_TrigCulture          = 0; // 0xC09500
+inline uintptr_t      RVA_Fn_TrigIsPartOfHRE      = 0;
+inline uintptr_t      RVA_Fn_TrigCulture          = 0;
 inline HookSpec       kHookGovAttr7B1A80          = {"CGov_HasAttr7B1A80",      0, 0, 0, {}};
 
-// Dynamic 0-RVA symbols: event-option RK, CB K-SWI, neighbor/dynasty triggers & late-game hooks.
 inline VTableHookSpec kVHookSelectEventOpt        = {"SelectEventOpt_Exec",     0, 0};
 inline uintptr_t      RVA_Str_EvOptRKReason       = 0;
 inline uintptr_t      RVA_Fn_ResolveEventHandle   = 0;
@@ -1329,8 +1320,8 @@ inline HookSpec       kHookProvCalcS27            = {"Prov_CalcS27_B44F50",     
 inline HookSpec       kHookBorderStampRebuild     = {"BorderStamp_Rebuild",     0, 0, 0, {}};
 inline HookSpec       kHookCalcAggressiveExp      = {"Ctry_CalcAE",             0, 0, 0, {}};
 inline uintptr_t      RVA_g_AeCacheEts            = 0;
-inline uint32_t       TOK_LexerGt                 = 0;
-inline uint32_t       TOK_LexerLt                 = 0;
+inline uint32_t       TOK_LexerGt                 = 0x1D3;
+inline uint32_t       TOK_LexerLt                 = 0x1D4;
 
 #include "eu4_rvas_gog.inl"
 

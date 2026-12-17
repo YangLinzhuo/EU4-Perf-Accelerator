@@ -239,8 +239,6 @@ __forceinline bool IsStaticTagOrProvToken(int32_t tok) noexcept {
     return false;
 }
 
-// Fast inline cross-scope source resolver matching eu4.exe +0x5EDAD0 & +0x5ED880 bit-for-bit.
-// Eliminates the 0x510B stack frame + TokenToString + CScope ctor/dtor on owner/controller/PREV/FROM/ROOT/THIS/event_target/static tags.
 bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& out_pid, uint64_t& out_tag) noexcept {
     out_pid = 0;
     out_tag = 0ULL;
@@ -249,7 +247,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
 
     if (sb != 0u && (sb & (sb - 1u)) == 0u) {
         switch (sb) {
-            case 0x0010u: { // owner (prov -> ctry)
+            case 0x0010u: {
                 const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28u);
                 if (pid <= 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return false;
                 const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
@@ -259,7 +257,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0020u: { // controller (prov -> ctry)
+            case 0x0020u: {
                 const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28u);
                 if (pid <= 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return false;
                 const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
@@ -269,7 +267,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0004u: { // PREV
+            case 0x0004u: {
                 const auto* psc = *reinterpret_cast<const uint8_t* const*>(sc + 0x20u);
                 if (!psc) return false;
                 const int32_t pid = *reinterpret_cast<const int32_t*>(psc + 0x28u);
@@ -279,7 +277,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0002u: { // FROM
+            case 0x0002u: {
                 const auto* fsc = *reinterpret_cast<const uint8_t* const*>(sc + 0x10u);
                 if (!fsc) return false;
                 const int32_t pid = *reinterpret_cast<const int32_t*>(fsc + 0x28u);
@@ -289,7 +287,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0001u: { // THIS
+            case 0x0001u: {
                 const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28u);
                 if (pid > 0) { out_pid = pid; HOT_INC(g_wm_xscope_inline_hits); return true; }
                 if (pid < 0) return false;
@@ -297,7 +295,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0008u: { // ROOT
+            case 0x0008u: {
                 const auto* rsc = *reinterpret_cast<const uint8_t* const*>(sc + 0x18u);
                 if (!rsc) return false;
                 const int32_t pid = *reinterpret_cast<const int32_t*>(rsc + 0x28u);
@@ -307,21 +305,21 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0040u: { // emperor
+            case 0x0040u: {
                 const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
                 if (!gs) return false;
                 out_tag = *reinterpret_cast<const uint64_t*>(gs + 0x15E0u);
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0100u: { // revolution_target
+            case 0x0100u: {
                 const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
                 if (!gs) return false;
                 out_tag = *reinterpret_cast<const uint64_t*>(gs + 0x1B50u);
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
-            case 0x0080u: { // capital
+            case 0x0080u: {
                 const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
                 const uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
                 if (!gs || !cm) return false;
@@ -380,7 +378,6 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
             HOT_INC(g_wm_xscope_inline_hits);
             return true;
         }
-        // Static 3-char tag or numeric province ID cache (1-time lookup per immutable AST node).
         const uintptr_t k = reinterpret_cast<uintptr_t>(eff_void);
         const uint32_t base_idx = static_cast<uint32_t>((k >> 4) * 0x9E3779B1u) & (kStaticXScopeCacheSz - 1u);
         for (uint32_t probe = 0; probe < 8u; ++probe) {
@@ -829,8 +826,6 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
         return;
     }
 
-    // Defer country-to-country variable ops (has_rhs_var && !cross) inside parallel workers
-    // so rhs_var_id is evaluated during ordered Main-thread commit instead of reading stale country state!
     if (t_in_parallel_worker && t_par_ctry_collector != nullptr && lhs_id != 0 &&
         dst_tbl != nullptr && dst_cv != nullptr && !IsProvinceFlatTable(dst_tbl)) {
         const uint32_t eflags = *reinterpret_cast<const uint32_t*>(eff + 0x2Cu);
@@ -866,7 +861,6 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
         return;
     }
 
-    // Lock-free deferred write-only country variable mutation inside parallel workers.
     if (t_in_parallel_worker && t_par_ctry_collector != nullptr && !IsProvinceFlatTable(dst_tbl)) {
         const int16_t cid = static_cast<int16_t>(dst_tbl - g_country_tables);
         if (cid >= 0 && static_cast<uint32_t>(cid) < kMaxCountries) {

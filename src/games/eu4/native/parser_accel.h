@@ -47,6 +47,7 @@ struct ParserStats {
 
 bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg);
 void OnStartupPhaseDone();
+void PreUnhookParserAccel(bool process_terminating = false);
 void ShutdownParserAccel(bool process_terminating = false);
 ParserStats GetParserStats();
 

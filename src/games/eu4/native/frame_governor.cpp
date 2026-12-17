@@ -194,7 +194,6 @@ bool EvalFgSkipCached() {
     return skip;
 }
 
-// SEH-guarded verification that no newly fired player event is waiting to be shown by CInGameIdler::Idle.
 bool HasNoUnshownPlayerEvents(uintptr_t gs, void* idler) {
     if (!gs || !idler || !g_eu4_base) return false;
 

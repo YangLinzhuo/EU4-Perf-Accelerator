@@ -1,11 +1,6 @@
 #pragma once
 #include <cstdint>
 
-// Auto-generated Normalized Body & Struct-Displacement Contracts for EU4.
-// Source PE: ts=0x66FE6AB9 img=0x25E0000
-// Refresh after any EU4 game update via:
-//   test_offline.exe --dump-contracts <path/to/eu4.exe> <out_header.h>
-// Format: X(name, hook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define EU4_BODY_CONTRACT_SLOTS(X) \
     X("ReadFixedPoint", kHookReadFixedPoint, 0xAF61723D6F98EC60ULL, 0x216DC52A221711CDULL, 0x8861947D7EC5482CULL, 0x0000000000000000ULL) \
     X("Physfs_Stat", kHookPhysfsPlatformStat, 0x980DB19219B825ECULL, 0xB4D0A31596C0C944ULL, 0x0760E91284081AE6ULL, 0x0000000000000000ULL) \
@@ -197,7 +192,6 @@
     X("BorderStamp_Rebuild", kHookBorderStampRebuild, 0x6979818D79F89F3EULL, 0xEF86D97F10652B7EULL, 0x947F118E5232C8CAULL, 0x0000000000000000ULL) \
     X("Ctry_CalcAE", kHookCalcAggressiveExp, 0x4AFAE3524882B193ULL, 0x583E79BC0305CC53ULL, 0xC8EC2465B1DE000CULL, 0x0000000000000000ULL)
 
-// Format: X(name, vhook_spec, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define EU4_VTABLE_BODY_CONTRACT_SLOTS(X) \
     X("SetVarEff", kVHookSetVarEff, 0xE49612078D143B3AULL, 0x9EB36B7A13A6BE98ULL, 0xA1F1EFB30900ED24ULL, 0x0000000000000000ULL) \
     X("ChangeVarEff", kVHookChangeVarEff, 0xB767A10FB7BA15D0ULL, 0x15768A81A7754BEEULL, 0xE5A4AAED4BD57029ULL, 0x0000000000000000ULL) \

@@ -604,8 +604,6 @@ bool __fastcall FastTrig_Continent_1CFB310(void* trig, void* scope, uint64_t a3,
     uint32_t flg = *reinterpret_cast<const uint32_t*>(tr + 0x60);
     if ((flg & 0x4000u) != 0 && (flg & ~0x4000u) == 0x0004u) {
         const uint8_t* prev_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x20);
-        // Vanilla 0xC54E38..0xC54E78 resolves PREV's country tag -> capital->continent FIRST,
-        // only falling back to prev_sc->pid if capital->continent is null.
         const uint64_t ptag = prev_sc
             ? *reinterpret_cast<const uint64_t*>(prev_sc + (prev_sc[0x4B] ? 0x44u : 0x2Cu))
             : 0ULL;
@@ -688,7 +686,6 @@ struct StaticCultCacheSlot {
 constexpr uint32_t kStaticCultCacheSz = 2048u;
 StaticCultCacheSlot g_static_cult_cache[kStaticCultCacheSz]{};
 
-// Fast inline static CCultureTrigger (+0xC09500) matching eu4.exe +0xC09519..+0xC095BB bit-for-bit.
 bool __fastcall FastTrig_Culture_1D07A70(void* trig, void* scope, uint64_t a3, uint64_t a4) {
     auto* tb = reinterpret_cast<uint8_t*>(trig);
     auto* s = tb + 0x70u;
@@ -1250,8 +1247,6 @@ bool EmitEffectIR(void* child_void, std::vector<MicroOp>& out_ops,
                   uint32_t& pure_cnt, uint32_t& if_cnt, int depth) {
     if (!child_void) return true;
     if (out_ops.size() >= kBlockOpHardCap) return false;
-    // Overflow fallback at soft cap (56K ops) — emit MOP_NATIVE_CHILD for remaining
-    // subtree instead of aborting the entire block to blk = nullptr (eliminates L5_UNCOMPILED)!
     if (out_ops.size() >= kBlockOpOverflowSoftCap) {
         MicroOp mop{};
         mop.op = MOP_NATIVE_CHILD;
@@ -1619,8 +1614,6 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
     void* dst_cv = nullptr;
     FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
     if (!dst_tbl || !dst_cv) return false;
-    // never let compiled/JIT blocks write directly to shared country FlatTables
-    // from parallel workers; fall back to AST child dispatch so mutations defer cleanly to t_par_ctry_collector.
     if (t_in_parallel_worker && t_par_ctry_collector != nullptr && !IsProvinceFlatTable(dst_tbl)) {
         return false;
     }
@@ -1729,8 +1722,6 @@ void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64
     const bool xr = eu4_xray::IsDeepXRayEnabled();
     const bool batch_enabled = (g_cfg.estate_batch || g_cfg.prov_mod_opt || g_cfg.country_mod_opt);
 
-    // Only bypass EstateBatchGuard when batch coalescing is disabled; otherwise top-level
-    // compound effects must raise t_estate_batch_depth so estate/modifier recalcs coalesce.
     if (!xr && !batch_enabled && !HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
         g_orig_compound_eff(eff, scope, a3, a4);
         return;
@@ -2221,7 +2212,7 @@ __forceinline bool FastResolveScopeSwitch(uint8_t* new_scope, void* parent_scope
                 }
             }
         }
-        if (tok == 0x2A01) { // capital_scope (proven from 0x6FE29B..0x6FE30D)
+        if (tok == 0x2A01) {
             const uint8_t* c = GetCountryFromScopeFast(parent_scope);
             if (!c) return false;
             const int32_t cap_pid = *reinterpret_cast<const int32_t*>(c + 0x14B8);
@@ -2243,7 +2234,7 @@ __forceinline bool FastResolveScopeSwitch(uint8_t* new_scope, void* parent_scope
             *reinterpret_cast<uint64_t*>(new_scope + 0x44)  = 0x00000000002D2D2DULL;
             return true;
         }
-        if (tok == 0x2CB6) { // overlord (proven from 0x6FE312..0x6FE360)
+        if (tok == 0x2CB6) {
             const uint8_t* c = GetCountryFromScopeFast(parent_scope);
             if (!c) return false;
             const uint64_t ov_tag = *reinterpret_cast<const uint64_t*>(c + 0x18F0);
@@ -2251,7 +2242,7 @@ __forceinline bool FastResolveScopeSwitch(uint8_t* new_scope, void* parent_scope
             InitFastCountryScope(new_scope, parent_scope, ov_tag);
             return true;
         }
-        if (tok == 0x2CAC || tok == 0x35B4 || tok == 0x2939) { // emperor / emperor_of_china / revolution_target
+        if (tok == 0x2CAC || tok == 0x35B4 || tok == 0x2939) {
             const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
             if (!gs) return false;
             uint64_t tag = 0;

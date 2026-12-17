@@ -78,7 +78,6 @@ void MarkWorldReligDirty();
 
 void InvalidateStaticMap();
 
-// Per-thread guard for empty/RK-clean CSelectEventOptionCommand::Execute RK elision.
 void SetEvOptRkElideGuard(void* ctry, const void* reason_str, uint64_t prov_ep, uint32_t mil_ep, uint32_t cmod_ep);
 void ClearEvOptRkElideGuard();
 

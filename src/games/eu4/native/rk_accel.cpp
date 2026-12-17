@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -285,8 +286,16 @@ bool      g_relig_overflow = false;
 int32_t   g_last_max_cid = 0;
 uint32_t  g_rk_fbk_logged = 0;
 
+struct StaticAdjSnap {
+    uintptr_t             prov_base    = 0;
+    int32_t               all_prov_cnt = 0;
+    int32_t               max_pid      = 0;
+    std::vector<uint32_t> fwd_adj_off;
+    std::vector<int32_t>  fwd_adj_dst;
+};
 bool      g_static_built = false;
-std::atomic<bool> g_static_built_ready{false};
+std::atomic<const StaticAdjSnap*> g_static_adj_snap{nullptr};
+std::vector<std::unique_ptr<StaticAdjSnap>> g_static_adj_pool;
 uintptr_t g_static_prov_base = 0;
 int32_t   g_static_all_prov_cnt = 0;
 uintptr_t g_static_pv_beg = 0;
@@ -294,8 +303,6 @@ int32_t   g_static_pv_cnt = 0;
 int32_t   g_max_pid = 0;
 std::vector<uint32_t> g_rev_adj_off;
 std::vector<int32_t>  g_rev_adj_dst;
-std::vector<uint32_t> g_fwd_adj_off;
-std::vector<int32_t>  g_fwd_adj_dst;
 
 std::vector<int32_t> g_valid_land_idx;
 std::vector<void*>   g_valid_land_prov;
@@ -419,16 +426,21 @@ bool EnsureStaticMap(uintptr_t gs) {
         }
     }
 
+    auto snap = std::make_unique<StaticAdjSnap>();
+    snap->prov_base    = prov_base;
+    snap->all_prov_cnt = all_prov_cnt;
+    snap->max_pid      = g_max_pid;
+
     g_rev_adj_off.assign(static_cast<size_t>(g_max_pid) + 1, 0);
-    g_fwd_adj_off.assign(static_cast<size_t>(g_max_pid) + 1, 0);
+    snap->fwd_adj_off.assign(static_cast<size_t>(g_max_pid) + 1, 0);
     for (int32_t id = 0; id < g_max_pid; ++id) {
         g_rev_adj_off[static_cast<size_t>(id) + 1] = g_rev_adj_off[static_cast<size_t>(id)] + deg[static_cast<size_t>(id)];
-        g_fwd_adj_off[static_cast<size_t>(id) + 1] = g_fwd_adj_off[static_cast<size_t>(id)] + fdeg[static_cast<size_t>(id)];
+        snap->fwd_adj_off[static_cast<size_t>(id) + 1] = snap->fwd_adj_off[static_cast<size_t>(id)] + fdeg[static_cast<size_t>(id)];
     }
     g_rev_adj_dst.assign(g_rev_adj_off[static_cast<size_t>(g_max_pid)], 0);
-    g_fwd_adj_dst.assign(g_fwd_adj_off[static_cast<size_t>(g_max_pid)], 0);
+    snap->fwd_adj_dst.assign(snap->fwd_adj_off[static_cast<size_t>(g_max_pid)], 0);
     std::vector<uint32_t> cur = g_rev_adj_off;
-    std::vector<uint32_t> fcur = g_fwd_adj_off;
+    std::vector<uint32_t> fcur = snap->fwd_adj_off;
 
     for (int32_t i = 0; i < all_prov_cnt; ++i) {
         uintptr_t p = all_provs[i];
@@ -445,7 +457,7 @@ bool EnsureStaticMap(uintptr_t gs) {
             uintptr_t rec = beg + k * 36ULL;
             int32_t nb_pid = *reinterpret_cast<const int32_t*>(rec + 0x00);
             if (nb_pid > 0 && nb_pid < g_max_pid) {
-                g_fwd_adj_dst[fcur[static_cast<size_t>(pid)]++] = nb_pid;
+                snap->fwd_adj_dst[fcur[static_cast<size_t>(pid)]++] = nb_pid;
                 if (*reinterpret_cast<const int32_t*>(rec + 0x1C) != 3) {
                     g_rev_adj_dst[cur[static_cast<size_t>(nb_pid)]++] = pid;
                 }
@@ -482,7 +494,9 @@ bool EnsureStaticMap(uintptr_t gs) {
     g_static_pv_cnt = pv_cnt;
     g_harm_world_valid = false;
     g_static_built = true;
-    g_static_built_ready.store(true, std::memory_order_release);
+    const StaticAdjSnap* pub_snap = snap.get();
+    g_static_adj_pool.push_back(std::move(snap));
+    g_static_adj_snap.store(pub_snap, std::memory_order_release);
 
     LARGE_INTEGER qnow{};
     QueryPerformanceCounter(&qnow);
@@ -1205,7 +1219,6 @@ bool PrepareRkBits(uintptr_t self_c) {
 }
 
 const uintptr_t* __fastcall RkOuterFastSweep(uintptr_t self_c, const uintptr_t* cur, const uintptr_t* end) {
-    // Only sample QPC ONCE per RefreshKnowledge call (never on 12M re-entries!)
     if (!g_rk_saw_outer_this_call) {
         g_rk_saw_outer_this_call = true;
         if (g_rk_cur_q1 != 0) {
@@ -1326,7 +1339,6 @@ const uintptr_t* __fastcall RkOuterFastSweep(uintptr_t self_c, const uintptr_t* 
             break;
         }
 
-        // Bit-2 flip check (0x94201B -> calls 0x38B340 if bit 2 changed; UpdateTruce never alters bit 2)
         if (((old45 ^ bits) & 0x04u) != 0u) {
             ++g_rk_sweep_fbk; ++g_rk_fbk_r[5];
             break;
@@ -1400,7 +1412,7 @@ const uintptr_t* __fastcall RkOuterFastSweep(uintptr_t self_c, const uintptr_t* 
         }
 
         bool bit_val = false;
-        if (self_289b) {
+        if (self_289b || self_mp_134 != 0) {
             const uint64_t otag = *reinterpret_cast<const uint64_t*>(other + 0x20);
             bit_val = g_fn_check_35a470(reinterpret_cast<void*>(self_c), reinterpret_cast<void*>(other), otag, nullptr);
         } else {
@@ -1442,9 +1454,6 @@ const uintptr_t* __fastcall RkOuterFastSweep(uintptr_t self_c, const uintptr_t* 
 }
 
 void __fastcall DetourRefreshKnowledge(void* ctry, void* a2, uint64_t a3, uint64_t a4) {
-    // Elide unconditional RefreshKnowledge at end of CSelectEventOptionCommand::Execute
-    // ONLY when option+after are strictly RK-clean, ctry[OFF_Ctry_RKDirty] stayed 0, AND
-    // cid's same-day RkDaySnap matches ALL current tick epochs (date, glob_ep, mil_ep, relig_gen, prov_cc_seq, prov_owner_ep).
     if (tl_evopt_rk_ctry != nullptr && ctry == tl_evopt_rk_ctry && a2 == tl_evopt_rk_reason) {
         tl_evopt_rk_ctry = nullptr;
         const auto* cb = reinterpret_cast<const uint8_t*>(ctry);
@@ -1492,7 +1501,6 @@ void __fastcall DetourRefreshKnowledge(void* ctry, void* a2, uint64_t a3, uint64
     }
 
     ++g_rk_depth;
-    // M2.2: capture prior [ctry+0x1A90..0x1A98] neighbor cids before RK clears 1A90!
     {
         const uintptr_t cu = reinterpret_cast<uintptr_t>(ctry);
         g_rk_prior_ctry = cu;
@@ -1929,7 +1937,6 @@ void* EmitDirtyRingTailStub(uintptr_t target_addr, const unsigned char* orig_byt
     return buf;
 }
 
-
 bool InstallDirtyMutatorHook(uintptr_t eu4_base, const eu4::HookSpec& spec,
                              DirtyProvRing* ring1, std::atomic<bool>* dirty1,
                              DirtyProvRing* ring2 = nullptr, std::atomic<bool>* dirty2 = nullptr,
@@ -1978,7 +1985,6 @@ void* EmitRkFastMidStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitRkOuterLoopSweepStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(128));
     if (!buf) return nullptr;
@@ -2019,7 +2025,6 @@ void* EmitRkOuterLoopSweepStub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void* EmitRkOuterFastStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(384));
@@ -2104,7 +2109,6 @@ void* EmitRkOuterFastStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitRkVerifyMidStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(256));
     if (!buf) return nullptr;
@@ -2134,7 +2138,6 @@ void* EmitRkVerifyMidStub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void* EmitFastUpdateTruceStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(96));
@@ -2171,7 +2174,6 @@ void* EmitFastUpdateTruceStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitFastA758C0Stub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(48));
     if (!buf) return nullptr;
@@ -2189,7 +2191,6 @@ void* EmitFastA758C0Stub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void* EmitFastA6BCF0Stub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(48));
@@ -2213,7 +2214,6 @@ void* EmitFastA6BCF0Stub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void* EmitFast35A470Stub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(128));
@@ -2259,7 +2259,6 @@ void* EmitFast35A470Stub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void* EmitHarmReligStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(144));
@@ -2310,7 +2309,6 @@ void* EmitHarmReligStub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void __fastcall VerifyRelLoop2Cb(uintptr_t ctry, int32_t idx, uintptr_t gs) {
     if (!ctry || !gs || idx < 0) return;
@@ -2457,7 +2455,6 @@ void* EmitRelLoop2FastStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitRelLoop2VerifyStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(128));
     if (!buf) return nullptr;
@@ -2485,7 +2482,6 @@ void* EmitRelLoop2VerifyStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitWarRepLoopFastStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
     if (!buf) return nullptr;
@@ -2504,7 +2500,6 @@ void* EmitWarRepLoopFastStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitLoopC2C6FFastStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
     if (!buf) return nullptr;
@@ -2522,7 +2517,6 @@ void* EmitLoopC2C6FFastStub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void __fastcall VerifyCalcModN4Cb(uintptr_t cache, int32_t site_id) {
     if (!cache || !g_fn_cm_dtor || !g_fn_cm_ctor) return;
@@ -2667,7 +2661,6 @@ void* EmitCalcModClear1FastStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitCalcModClear1VerifyStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(96));
     if (!buf) return nullptr;
@@ -2691,7 +2684,6 @@ void* EmitCalcModClear1VerifyStub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 void* EmitCalcModClear2FastStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
@@ -2719,7 +2711,6 @@ void* EmitCalcModClear2FastStub(uintptr_t eu4_base) {
     return buf;
 }
 
-
 void* EmitCalcModClear2VerifyStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(96));
     if (!buf) return nullptr;
@@ -2744,7 +2735,6 @@ void* EmitCalcModClear2VerifyStub(uintptr_t eu4_base) {
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
-
 
 bool RefreshN5Marks(uintptr_t r8, int32_t& out_cnt_a, uint64_t& out_cnt_b) {
     if (!r8) return false;
@@ -2988,9 +2978,6 @@ void* EmitRelLoop1Stub(uintptr_t eu4_base) {
     return buf;
 }
 
-// ============================================================================
-// (M2): RefreshKnowledge Sparse Border Loops + AddBorderProvince Fast-Path
-// ============================================================================
 void __fastcall RkSparseBorderDivCb(uintptr_t ctry, int32_t border_total) {
     if (!ctry || border_total <= 0) return;
     const uintptr_t cmgr = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
@@ -3043,7 +3030,6 @@ void __fastcall RkSparseBorderDivCb(uintptr_t ctry, int32_t border_total) {
         return;
     }
 
-    // Fallback for >256 neighbors: dense scan skipping 0 entries (0 * 1000 / N == 0)
     const int64_t denom = static_cast<int64_t>(border_total);
     for (int32_t k = 0; k < lim; ++k) {
         const int32_t cur = arr_beg[k];
@@ -3057,12 +3043,12 @@ void* EmitRkBorderDivStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
     if (!buf) return nullptr;
     StubEmit e{buf, 0};
-    e.b(0x8B); e.b(0xD1);                   // mov edx, ecx (border_total)
-    e.b(0x48); e.b(0x8B); e.b(0xCF);        // mov rcx, rdi (ctry)
-    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x20); // sub rsp, 0x20
+    e.b(0x8B); e.b(0xD1);
+    e.b(0x48); e.b(0x8B); e.b(0xCF);
+    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x20);
     e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&RkSparseBorderDivCb));
-    e.b(0xFF); e.b(0xD0);                   // call rax
-    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x20); // add rsp, 0x20
+    e.b(0xFF); e.b(0xD0);
+    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x20);
     e.jmp_rel32(eu4_base + eu4::RVA_RK_BorderDivExit);
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
@@ -3114,12 +3100,12 @@ void* EmitRkZero1C38Stub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
     if (!buf) return nullptr;
     StubEmit e{buf, 0};
-    e.b(0x48); e.b(0x8B); e.b(0xCF);        // mov rcx, rdi
+    e.b(0x48); e.b(0x8B); e.b(0xCF);
     e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x20);
     e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&RkSparseZero1C38Cb));
     e.b(0xFF); e.b(0xD0);
     e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x20);
-    e.b(0x45); e.b(0x33); e.b(0xF6);        // xor r14d, r14d (required by 0x94038E+!)
+    e.b(0x45); e.b(0x33); e.b(0xF6);        // xor r14d, r14d (required by 0x94038E+)
     e.jmp_rel32(eu4_base + eu4::RVA_RK_Zero1C38Exit);
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
@@ -3141,30 +3127,31 @@ void* EmitRkZero2060Stub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
     if (!buf) return nullptr;
     StubEmit e{buf, 0};
-    e.b(0x48); e.b(0x8B); e.b(0xCF);        // mov rcx, rdi
+    e.b(0x48); e.b(0x8B); e.b(0xCF);
     e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x20);
     e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&RkFastZero2060Cb));
     e.b(0xFF); e.b(0xD0);
     e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x20);
-    e.b(0x45); e.b(0x33); e.b(0xF6);        // xor r14d, r14d
+    e.b(0x45); e.b(0x33); e.b(0xF6);
     e.jmp_rel32(eu4_base + eu4::RVA_RK_Zero2060Exit);
     FlushInstructionCache(GetCurrentProcess(), buf, e.n);
     return buf;
 }
 
 void __fastcall Hook_AddBorderProvince(void* ctry_void, void* prov_void, int32_t* border_total) {
-    if (!g_static_built || !ctry_void || !prov_void || !border_total || g_fwd_adj_off.empty()) {
+    const StaticAdjSnap* snap = g_static_adj_snap.load(std::memory_order_acquire);
+    if (!snap || !ctry_void || !prov_void || !border_total || snap->fwd_adj_off.empty()) {
         g_orig_add_border_prov(ctry_void, prov_void, border_total);
         return;
     }
     const auto* prov = reinterpret_cast<const uint8_t*>(prov_void);
     const int32_t pid = *reinterpret_cast<const int32_t*>(prov + 0x20);
-    if (pid <= 0 || pid >= g_max_pid) {
+    if (pid <= 0 || pid >= snap->max_pid) {
         g_orig_add_border_prov(ctry_void, prov_void, border_total);
         return;
     }
-    const uint32_t e0 = g_fwd_adj_off[static_cast<size_t>(pid)];
-    const uint32_t e1 = g_fwd_adj_off[static_cast<size_t>(pid) + 1u];
+    const uint32_t e0 = snap->fwd_adj_off[static_cast<size_t>(pid)];
+    const uint32_t e1 = snap->fwd_adj_off[static_cast<size_t>(pid) + 1u];
     if (e0 == e1) {
         ++g_wm_rk_addborder_skip;
         return;
@@ -3172,8 +3159,8 @@ void __fastcall Hook_AddBorderProvince(void* ctry_void, void* prov_void, int32_t
 
     const int16_t my_cid = static_cast<int16_t>(
         (*reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(ctry_void) + 0x20)) >> 32);
-    const uintptr_t prov_base = g_static_prov_base;
-    const int32_t* dst = g_fwd_adj_dst.data();
+    const uintptr_t prov_base = snap->prov_base;
+    const int32_t* dst = snap->fwd_adj_dst.data();
 
     bool has_foreign = false;
     for (uint32_t e = e0; e < e1; ++e) {
@@ -3209,10 +3196,16 @@ void __fastcall Hook_AddBorderProvince(void* ctry_void, void* prov_void, int32_t
     g_orig_add_border_prov(ctry_void, prov_void, border_total);
 }
 
-// Hook non-leaf CBorderStamp::Rebuild (0x02C8F00) — uses read-only flat CSR
-// g_fwd_adj_off/g_fwd_adj_dst instead of chasing prov->map_data->adj[k] (36B) per province!
 void __fastcall Hook_BorderStampRebuild(void* bs_void, void* ctry_void) {
-    if (!bs_void || !ctry_void || !g_static_built_ready.load(std::memory_order_acquire)) {
+    const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (!bs_void || !ctry_void || !gs) {
+        g_orig_border_stamp_rebuild(bs_void, ctry_void);
+        return;
+    }
+    const StaticAdjSnap* snap = g_static_adj_snap.load(std::memory_order_acquire);
+    const uintptr_t cur_prov_base = *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces);
+    const int32_t   cur_all_prov_cnt = *reinterpret_cast<const int32_t*>(gs + eu4::OFF_GameState_AllProvCnt);
+    if (!snap || snap->prov_base != cur_prov_base || snap->all_prov_cnt != cur_all_prov_cnt) {
         g_orig_border_stamp_rebuild(bs_void, ctry_void);
         return;
     }
@@ -3224,15 +3217,14 @@ void __fastcall Hook_BorderStampRebuild(void* bs_void, void* ctry_void) {
         return;
     }
 
-    const int32_t max_pid = g_max_pid;
-    const uint32_t* adj_off = g_fwd_adj_off.data();
-    const int32_t*  adj_dst = g_fwd_adj_dst.data();
-    if (max_pid <= 1 || g_fwd_adj_off.size() < static_cast<size_t>(max_pid) + 1u) {
+    const int32_t max_pid = snap->max_pid;
+    const uint32_t* adj_off = snap->fwd_adj_off.data();
+    const int32_t*  adj_dst = snap->fwd_adj_dst.data();
+    if (max_pid <= 1 || snap->fwd_adj_off.size() < static_cast<size_t>(max_pid) + 1u) {
         g_orig_border_stamp_rebuild(bs_void, ctry_void);
         return;
     }
 
-    // Verify mode: snapshot arr[0..max_pid-1], run fast, restore & run vanilla, compare bit-exact!
     std::vector<int32_t> snap_before;
     std::vector<int32_t> snap_fast;
     const int32_t prev_stamp = *reinterpret_cast<const int32_t*>(bs + 0x08u);
@@ -3261,13 +3253,11 @@ void __fastcall Hook_BorderStampRebuild(void* bs_void, void* ctry_void) {
     };
 
     bool ok = true;
-    // 1. Linked list at ctry+0x1348 (controlled/occupied provinces)
     for (const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(ctry + 0x1348u);
          node != nullptr;
          node = *reinterpret_cast<const uint8_t* const*>(node + 0x10u)) {
         if (!stamp_pid(*reinterpret_cast<const int32_t*>(node))) { ok = false; break; }
     }
-    // 2. Owned array at ctry+0x1338 (count at ctry+0x1344)
     if (ok) {
         const int32_t n_own = *reinterpret_cast<const int32_t*>(ctry + 0x1344u);
         const int32_t* pids = *reinterpret_cast<const int32_t* const*>(ctry + 0x1338u);
@@ -3277,7 +3267,6 @@ void __fastcall Hook_BorderStampRebuild(void* bs_void, void* ctry_void) {
             }
         }
     }
-    // 3. Unit list at ctry+0xD18 (unit->+0xE8->+0x20)
     if (ok) {
         for (const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(ctry + 0xD18u);
              node != nullptr;
@@ -3452,7 +3441,6 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
             }
             ok &= g_rk_installed;
 
-            // (M2): Sparse BorderDiv + Sparse 1C38/1C50 Zero + Fast 2060 Zero + AddBorderProvince fast-path
             if (g_rk_installed) {
                 bool m2_div_ok = false, m2_z1_ok = false, m2_z2_ok = false;
                 if (eu4::RVA_RK_BorderDivStart && eu4::RVA_RK_BorderDivExit) {
@@ -3727,7 +3715,7 @@ void MarkWorldReligDirty() {
 }
 
 void InvalidateStaticMap() {
-    g_static_built_ready.store(false, std::memory_order_release);
+    g_static_adj_snap.store(nullptr, std::memory_order_release);
     g_static_built = false;
     std::memset(g_rk_day_snap, 0, sizeof(g_rk_day_snap));
     g_relig_built = false;

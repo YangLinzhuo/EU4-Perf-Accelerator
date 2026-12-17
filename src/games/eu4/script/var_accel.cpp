@@ -205,7 +205,7 @@ uintptr_t g_vtbl_scope_switch   = 0;
 uintptr_t g_vtbl_has_dlc        = 0;
 uintptr_t g_vtbl_trig_gov_ref   = 0;
 uintptr_t g_vtbl_trig_gov_attr  = 0;
-uintptr_t g_vtbl_trig_gov_attr_bool = 0; // 0x1CF7490 (100% pure read-only CGovAttrBoolTrigger)
+uintptr_t g_vtbl_trig_gov_attr_bool = 0;
 uintptr_t g_vtbl_trig_gov_flag  = 0;
 uintptr_t g_vtbl_trig_government = 0;
 uintptr_t g_vtbl_trig_subj_of_type = 0;
@@ -1146,8 +1146,6 @@ std::vector<CountryFlagBitset*> g_retired_ctry_bitsets;
 alignas(64) std::atomic<uint64_t> g_wn_cflag_inc_updates{0};
 alignas(64) std::atomic<uint64_t> g_wn_cflag_rebuilds{0};
 
-// Power-of-2 open-addressed hash table mapping CCountry CFlags* (+0x270 / +0x2F0) -> cid
-// 16384 slots keeps load factor <= 46% even on 3,800-country mods (2 CFlags pointers per country).
 constexpr uint32_t kCtryFlagsMapSz = 16384u;
 struct CtryFlagsMapEntry {
     uintptr_t ptr = 0;
@@ -1247,7 +1245,6 @@ inline void NotifyCountryFlagClear(int16_t cid, uint16_t flag_id) noexcept {
     const uint32_t gen = g_ctry_flag_idx_gen.load(std::memory_order_acquire);
     if (CountryFlagBitset* bs = g_ctry_flag_bitsets[flag_id].load(std::memory_order_acquire)) {
         if (bs->valid_gen.load(std::memory_order_acquire) == gen) {
-            // Only clear the bit if cid does NOT still hold flag_id in its other flag array!
             if (!CheckCountryFlagSimd(cid, flag_id)) {
                 bs->words[static_cast<uint32_t>(cid) >> 6].fetch_and(
                     ~(1ULL << (static_cast<uint32_t>(cid) & 63u)), std::memory_order_relaxed);
@@ -1816,7 +1813,6 @@ __forceinline void FlatSetNoImport(FlatTable* tbl, uint16_t var_id, int32_t val)
     if (!c) return;
     c->val[slot] = val;
     uint64_t bit = 1ULL << (slot & 63);
-    // Single-writer (sim thread / disjoint worker province): zero LOCK OR overhead!
     c->present[slot >> 6] |= bit;
     if (!g_cfg.verify_mode) {
         c->dirty[slot >> 6] |= bit;
@@ -1824,9 +1820,6 @@ __forceinline void FlatSetNoImport(FlatTable* tbl, uint16_t var_id, int32_t val)
             tbl->has_dirty.store(1, std::memory_order_release);
         }
     }
-    // Proven by IsPureSelfOnlyCountryTrig: g_pure_any_ctry_epoch only guards country-scope
-    // any_country variable reads. Province variable mutations never affect country scopes,
-    // eliminating the global LOCK XADD storm during parallel province/region loops.
     if (!IsProvinceFlatTable(tbl)) {
         g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
         NoteCountryVarMutated(tbl);
@@ -1872,7 +1865,6 @@ void SyncSingleVarIfDirty(FlatTable* tbl, void* cv, uint16_t var_id) {
     if ((static_cast<const volatile uint64_t*>(c->dirty)[slot >> 6] & bit) == 0) return;
 
     // Single-writer invariant: UI thread reads dirty & syncs value under flush_lock WITHOUT clearing dirty[]!
-    // Sim thread remains the sole writer to present[]/dirty[], eliminating all LOCK OR prefixes in JIT & VM.
     AcquireSRWLockExclusive(&tbl->flush_lock);
     if (IsFlatTableBoundToCv(tbl, cv)) {
         if ((static_cast<const volatile uint64_t*>(c->dirty)[slot >> 6] & bit) != 0) {
@@ -2187,8 +2179,6 @@ __forceinline bool IsBatchSafeTriggerVtbl(uintptr_t vt) {
            (g_vtbl_trig_gov_attr_bool != 0 && vt == g_vtbl_trig_gov_attr_bool);
 }
 
-// Recursive trigger tree batch-safety check (recursing AND/OR/NOT/AndBoolWrap/ScopeSwitchTrig)
-// so compound limit triggers (e.g. NOT={...}, OR={...}, owner={...}) do not spuriously flush batches!
 static bool IsBatchSafeTriggerTree(const void* trig, int depth = 0) noexcept {
     if (!trig) return true;
     if (depth > 8) return false;
@@ -2280,12 +2270,10 @@ const JitRuntime g_jit_runtime = {
     &JitFixedSqrtCb
 };
 
-// Strictly executes statically proven L1_PURE_PROV CompiledBlocks & disjoint outer-region loops
-// on the shared P-Core eng::par::DeterministicPool (WaitOnAddress + 150us spin + MXCSR determinism).
 enum class ParallelProvModOp : uint8_t {
-    RemoveUnlinked = 0, // unlinked entry in worker; main thread destroys entry + dirties prov
-    AddDeferred    = 1, // main thread runs CProvince::AddTempMod + dirties prov (needs_revolt=true)
-    RemoveDeferred = 2, // removed modifier that was AddDeferred earlier in same worker task
+    RemoveUnlinked = 0,
+    AddDeferred    = 1,
+    RemoveDeferred = 2,
 };
 
 struct ParallelProvModItem {
@@ -2293,7 +2281,7 @@ struct ParallelProvModItem {
     uint32_t          sub_seq  = 0u;
     int32_t           pid      = 0;
     void*             prov     = nullptr;
-    void*             ptr      = nullptr; // entry (RemoveUnlinked) or mod_def (AddDeferred / RemoveDeferred)
+    void*             ptr      = nullptr;
     int32_t           dur      = 0;
     uint8_t           hidden   = 0u;
     ParallelProvModOp op       = ParallelProvModOp::RemoveUnlinked;
@@ -2308,7 +2296,6 @@ struct ParallelProvModCollector {
 
     Shard shards[kMaxShards]{};
 
-    // Safe fallback only if called outside pool shards (worker_idx >= kMaxShards).
     alignas(64) SRWLOCK                      overflow_lock = SRWLOCK_INIT;
     std::vector<ParallelProvModItem>         overflow_items;
     alignas(64) std::atomic<uint64_t>        overflow_noop_skips{0u};
@@ -2844,7 +2831,6 @@ void ExecutePreparedBlock(CompiledBlock* blk, void* compound_eff, void* scope, u
 static bool IsReadOnlyOwnedByFlags(uint32_t flags) noexcept {
     if ((flags & 0x4000u) == 0u) return true;
     const uint32_t sb = flags & ~0x4000u;
-    // Verified from eu4.exe +0xB979B0 (TrigGetSrcCountry): pure read-only scope/owner/event_target resolvers.
     return sb == 0x0001u || sb == 0x0002u || sb == 0x0004u || sb == 0x0008u ||
            sb == 0x0010u || sb == 0x0020u || sb == 0x0080u || sb == 0x0100u ||
            sb == 0x0400u || sb == 0x0800u || sb == 0x1000u;
@@ -2987,27 +2973,23 @@ static bool RecordStaticProvRead(OuterRegionInfo& info, int32_t spid) noexcept {
 static bool ExportVarDependsOnProvMod(const void* eff_void) noexcept {
     if (!eff_void) return true;
     const auto* ce = reinterpret_cast<const uint8_t*>(eff_void);
-    if (*reinterpret_cast<void* const*>(ce + 0x4B0u) != nullptr) return true; // trigger_value: arbitrary
+    if (*reinterpret_cast<void* const*>(ce + 0x4B0u) != nullptr) return true;
     const int32_t who_tok = *reinterpret_cast<const int32_t*>(ce + 0x78u);
     const bool who_is_ctry = (ce[0x78u + 0x213u] != 0u) ||
                              who_tok == 0x2841 || who_tok == 0x2842 || who_tok == 0x2CB6;
     const int32_t mod_id = *reinterpret_cast<const int32_t*>(ce + 0x4A8u);
     if (mod_id != 0x286) {
-        // modifier_value: country modifier (ctry+0x28C0) is independent of deferred prov mod muts;
-        // province modifier (prov+0x998) depends on seen_prov_mod_mut!
         return !who_is_ctry;
     }
     const auto* vs = reinterpret_cast<const eu4::MsvcString*>(ce + 0x38u);
     if (!vs || vs->size == 0u || vs->size > 48u) return true;
     const char* s = vs->c_str();
     if (!s) return true;
-    // Numeric literal string (e.g. "0", "1.5", "-2") never depends on province modifiers.
     if ((s[0] >= '0' && s[0] <= '9') || s[0] == '-' || s[0] == '+') return false;
     const size_t n = vs->size;
     auto eq = [&](const char* lit) noexcept -> bool {
         return std::strlen(lit) == n && std::memcmp(s, lit, n) == 0;
     };
-    // Verified pure province export fields from eu4.exe +0x6A87D0 (independent of prov+0x998):
     if (eq("base_tax") || eq("base_production") || eq("base_manpower") ||
         eq("development") || eq("nationalism") || eq("culture") || eq("religion") ||
         eq("province_id") || eq("trade_goods") || eq("devastation") || eq("prosperity") ||
@@ -3015,7 +2997,6 @@ static bool ExportVarDependsOnProvMod(const void* eff_void) noexcept {
         return false;
     }
     if (who_is_ctry) {
-        // Verified pure country export fields from eu4.exe +0x6A7AF0 (independent of prov mods):
         if (eq("corruption") || eq("stability") || eq("treasury") || eq("num_of_cities") ||
             eq("army_tradition") || eq("navy_tradition") || eq("mercantilism") ||
             eq("overextension_percentage") || eq("inflation") || eq("num_of_ports") ||
@@ -3039,9 +3020,7 @@ static bool ExportVarDependsOnProvMod(const void* eff_void) noexcept {
     return true;
 }
 
-// + N8.5: Exact check whether export_to_variable reads country modifiers (ctry+0x28C0).
-// Eliminates false-positive seen_ctry_mod_read when exporting non-modifier scalar/province fields.
-static bool ExportVarReadsCtryMod(const void* eff_void) noexcept {
+static bool ExportVarReadsCtryMod(const void* eff_void, bool in_country_scope) noexcept {
     if (!eff_void) return true;
     const auto* ce = reinterpret_cast<const uint8_t*>(eff_void);
     if (*reinterpret_cast<void* const*>(ce + 0x4B0u) != nullptr) return true;
@@ -3052,8 +3031,7 @@ static bool ExportVarReadsCtryMod(const void* eff_void) noexcept {
                              who_tok == 0x2CAC || who_tok == 0x35B4 || who_tok == 0x2939;
     const int32_t mod_id = *reinterpret_cast<const int32_t*>(ce + 0x4A8u);
     if (mod_id != 0x286) {
-        // Province-scoped modifier_value (who unset, non-country) reads prov+0x998, not ctry+0x28C0.
-        return who_is_ctry || !who_unset;
+        return who_is_ctry || !who_unset || in_country_scope;
     }
     const auto* vs = reinterpret_cast<const eu4::MsvcString*>(ce + 0x38u);
     if (!vs || vs->size == 0u || vs->size > 48u) return true;
@@ -3096,8 +3074,6 @@ __forceinline bool IsParallelSafeExportVar(const void* eff_void, int region_dept
     const auto* ce = reinterpret_cast<const uint8_t*>(eff_void);
     const int32_t who_tok  = *reinterpret_cast<const int32_t*>(ce + 0x78);
     const int32_t with_tok = *reinterpret_cast<const int32_t*>(ce + 0x290);
-    // Proven from 0x6FDD20 (CScopeToken::IsSet): tok==0xF with byte[+0x213]==0 && byte[+0x216]==0
-    // is UNSET (uses current scope identically to tok==0)!
     const bool who_no_et  = (ce[0x78u + 0x216u] == 0u);
     const bool with_no_et = (ce[0x290u + 0x216u] == 0u);
     bool who_ok = (ce[0x78 + 0x213] != 0) ||
@@ -3125,8 +3101,6 @@ static void PreWarmParallelCountryReadState() {
     if (g_fn_get_fb_gov)  (void)g_fn_get_fb_gov();
     if (g_fn_get_def_gov) (void)g_fn_get_def_gov();
 
-    // Pre-import all active or variable-bearing country FlatTables (including dead global-holder tags like AAA)
-    // on Main thread so read-only country triggers/vars inside parallel workers never race on lazy import.
     if (g_country_tables) {
         uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
         int32_t ccnt = cm ? *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C) : 0;
@@ -3147,15 +3121,12 @@ static void PreWarmParallelCountryReadState() {
     }
 }
 
-// Scope kind stack for sound parallel AST analysis:
-// 0 = exclusive province owned by current worker, 1 = shared read-only country,
-// 2 = shared read-only province (e.g. capital_scope), 3 = shared read-only unknown (ROOT/FROM).
 enum ParScopeKind : uint8_t {
     PSK_EXCL_PROV    = 0,
     PSK_SHARED_CTRY  = 1,
     PSK_SHARED_PROV  = 2,
     PSK_SHARED_UNK   = 3,
-    PSK_SHARED_IMMUT = 4, // event_target: scope (may alias another worker's prov -> ONLY immutable reads!)
+    PSK_SHARED_IMMUT = 4,
 };
 
 struct ParWalkState {
@@ -3165,7 +3136,6 @@ struct ParWalkState {
     bool          seen_export_var      = false;
     bool          in_loop              = false;
     bool          used_deferred_mut    = false;
-    // + I2 + J3c: exact per-var_id and per-flag_id country R/W disjointness proof.
     bool          allow_ctry_mut       = false;
     SmallVarIdSet ctry_var_reads{};
     SmallVarIdSet ctry_var_writes{};
@@ -3192,10 +3162,6 @@ struct ParWalkState {
 
 static bool IsParallelSafeCultOrGroupTrig(const void* trig, int region_depth, const ParWalkState& st,
                                           size_t field_off = 0x68u) noexcept {
-    // Verified on eu4.exe +0x6FCFB0 (ResolveRelig / primary_culture), +0x6FD230 (ResolveReligGrp / culture_group),
-    // +0x6FD2C0 (ResolveCult / religion), +0x6FD520 (ResolveCultGrp / religion_group):
-    // Require s[0x18]==0 (no var-indexed lookup), s[0x1B]==0, s[0x1C]==0, s[0x1D]==0 (no export), s[0x1E]==0 (no rebel),
-    // and if s[0x1A]!=0 (scope ref), allow only ROOT(0x2D98), FROM(0x2992), current(0x29C6), or inner PREV(0x2D99).
     const uint8_t* s = reinterpret_cast<const uint8_t*>(trig) + field_off;
     if (s[0x18] != 0u || s[0x1B] != 0u || s[0x1C] != 0u || s[0x1D] != 0u || s[0x1E] != 0u) return false;
     if (s[0x1A] != 0u) {
@@ -3208,7 +3174,6 @@ static bool IsParallelSafeCultOrGroupTrig(const void* trig, int region_depth, co
 }
 
 static bool IsImmutableParallelTrig(const void* trig, uintptr_t vt) noexcept {
-    // Strictly excludes mutable per-province/per-country vars, flags, and modifiers.
     if (vt == g_vtbl_trig_owned_by ||
         (g_vtbl_trig_non_sov_subj_holds != 0u && vt == g_vtbl_trig_non_sov_subj_holds) ||
         (g_vtbl_trig_is_core != 0u && vt == g_vtbl_trig_is_core)) {
@@ -3465,8 +3430,6 @@ static bool IsWorkerSafeCompiledBlock(void* eff_void, CompiledBlock* blk, uintpt
                 return false;
             }
             uintptr_t vt = *reinterpret_cast<const uintptr_t*>(m.native_ptr);
-            // + M3.2 + N8.5: Cross-scope read-only var ops (THIS, owner, controller, emperor, rev_target,
-            // FROM, ROOT, PREV, event_target:, static country/province tag — validated at dispatch time!).
             if (vt == g_vtbl_set || vt == g_vtbl_chg || vt == g_vtbl_sub || vt == g_vtbl_mul ||
                 vt == g_vtbl_div || vt == g_vtbl_round || vt == g_vtbl_mod) {
                 const auto* ce = reinterpret_cast<const uint8_t*>(m.native_ptr);
@@ -3541,7 +3504,7 @@ static bool IsWorkerSafeCompiledBlock(void* eff_void, CompiledBlock* blk, uintpt
             if (vt == g_vtbl_export_var && IsParallelSafeExportVar(m.native_ptr, 0, 1u, &req_info) &&
                 (!blk_pst.seen_prov_mod_mut || !ExportVarDependsOnProvMod(m.native_ptr))) {
                 if (ExportVarDependsOnProvMod(m.native_ptr)) blk_pst.seen_export_var = true;
-                if (ExportVarReadsCtryMod(m.native_ptr)) blk_pst.seen_ctry_mod_read = true;
+                if (ExportVarReadsCtryMod(m.native_ptr, false)) blk_pst.seen_ctry_mod_read = true;
                 continue;
             }
             if ((vt == g_vtbl_scope_switch_eff && g_orig_scope_switch_eff != nullptr) ||
@@ -3668,8 +3631,6 @@ bool TryExecuteParallelPureProvLoop(void* eff_void, CompiledBlock* blk, const in
         return (seen[static_cast<uint32_t>(spid) >> 6] & (1ULL << (static_cast<uint32_t>(spid) & 63u))) != 0ULL;
     };
 
-    // Validate all cross-scope read targets do NOT alias any mutated province in seen[],
-    // and pre-import their FlatTables on Main thread before dispatching workers!
     int32_t extra_read_pids[20]{};
     uint8_t extra_read_cnt = 0u;
     for (uint8_t s = 0; s < req.static_prov_read_cnt; ++s) {
@@ -3822,7 +3783,6 @@ uint8_t ClassifyLoopBlockPurity(void* eff_void, CompiledBlock* blk, uintptr_t& o
         out_blocker_vtbl = 0;
         return 0;
     }
-    // Check L2_OWNER_PURE census classification for owner-mutating country-local blocks.
     if (tier >= 3u) {
         bool only_owner_pure = true;
         for (uint32_t i = 0; i < blk->count; ++i) {
@@ -3998,13 +3958,13 @@ static bool WalkParallelTrigSafe(void* trig, int region_depth, int depth, OuterR
             bool ok_tok = false;
             uint32_t blk_tok = 0xFFFFu;
 
-            if (td[0x213] != 0) { // Static country tag (proven from 0x6FDE49..0x6FDE61)
+            if (td[0x213] != 0) {
                 next_kind = PSK_SHARED_CTRY;
                 ok_tok = true;
             } else {
                 const int32_t tok = *reinterpret_cast<const int32_t*>(td);
                 blk_tok = static_cast<uint32_t>(tok);
-                if (tok == 0x2D99) { // PREV
+                if (tok == 0x2D99) {
                     if (st.sp >= 2u) {
                         next_kind = st.stack[st.sp - 2u];
                         if (cur_kind == PSK_EXCL_PROV && region_depth >= 1) next_rdepth = region_depth - 1;
@@ -4015,11 +3975,9 @@ static bool WalkParallelTrigSafe(void* trig, int region_depth, int depth, OuterR
                         ok_tok = true;
                     }
                 } else if ((tok == 0x2841 || tok == 0x2842) && (cur_kind == PSK_EXCL_PROV || cur_kind == PSK_SHARED_PROV)) {
-                    // owner / controller
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0x2CB6 && cur_kind == PSK_SHARED_CTRY) {
-                    // overlord
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0x2A01 && cur_kind == PSK_SHARED_CTRY) {
@@ -4039,8 +3997,6 @@ static bool WalkParallelTrigSafe(void* trig, int region_depth, int depth, OuterR
                     next_kind = PSK_SHARED_UNK;
                     ok_tok = true;
                 } else if (tok == 0xF && td[0x216u] != 0u) {
-                    // event_target:<name> (read-only lookup).
-                    // Push PSK_SHARED_IMMUT so ONLY strictly immutable triggers (zero mutable vars/flags/mods) are allowed!
                     next_kind = PSK_SHARED_IMMUT;
                     ok_tok = true;
                 }
@@ -4225,7 +4181,6 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
         return;
     }
     if (vt == g_vtbl_prov_list_6783e0) {
-        // every_trade_node_member_province (+0x1C98300) inner disjoint province set.
         if (cur_kind != PSK_EXCL_PROV) {
             if (info.tier < 2) info.tier = 2;
             AddRegionBlocker(info, PackBlockerKey(vt, 3u, false));
@@ -4258,13 +4213,13 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
             bool ok_tok = false;
             uint32_t blk_tok = 0xFFFFu;
 
-            if (td[0x213] != 0) { // Static country tag (read-only unless PREV back to exclusive prov)
+            if (td[0x213] != 0) {
                 next_kind = PSK_SHARED_CTRY;
                 ok_tok = true;
             } else {
                 const int32_t tok = *reinterpret_cast<const int32_t*>(td);
                 blk_tok = static_cast<uint32_t>(tok);
-                if (tok == 0x2D99) { // PREV
+                if (tok == 0x2D99) {
                     if (st.sp >= 2u) {
                         next_kind = st.stack[st.sp - 2u];
                         if (cur_kind == PSK_EXCL_PROV && region_depth >= 1) next_rdepth = region_depth - 1;
@@ -4275,11 +4230,9 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
                         ok_tok = true;
                     }
                 } else if ((tok == 0x2841 || tok == 0x2842) && (cur_kind == PSK_EXCL_PROV || cur_kind == PSK_SHARED_PROV)) {
-                    // owner / controller (shared read-only country; writes rejected unless PREV back)
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0x2CB6 && cur_kind == PSK_SHARED_CTRY) {
-                    // overlord
                     next_kind = PSK_SHARED_CTRY;
                     ok_tok = true;
                 } else if (tok == 0x2A01 && cur_kind == PSK_SHARED_CTRY) {
@@ -4299,8 +4252,6 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
                     next_kind = PSK_SHARED_UNK;
                     ok_tok = true;
                 } else if (tok == 0xF && td[0x216u] != 0u) {
-                    // event_target:<name> scope switch effect (read-only PSK_SHARED_IMMUT;
-                    // writes inside are rejected by cur_kind != PSK_EXCL_PROV unless PREV returns to excl prov).
                     next_kind = PSK_SHARED_IMMUT;
                     ok_tok = true;
                 }
@@ -4324,8 +4275,6 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
     }
 
     if (vt == g_vtbl_trig_switch && g_orig_trig_switch != nullptr) {
-        // + I2: Pre-compile CTriggerSwitchEffect on Main thread before parallel dispatch
-        // and walk every mutually-exclusive branch effect recursively with isolated seen_prov_mod_mut.
         TrigSwitchCompiled* comp = PreCompileTriggerSwitchForParallel(eff);
         const bool tsw_scope_ok = comp && IsWorkerSafeTswKind(comp->kind) &&
             !(cur_kind == PSK_SHARED_IMMUT && (comp->kind == TSW_PROV_FLAG || comp->kind == TSW_PROV_MOD));
@@ -4346,9 +4295,6 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
         return;
     }
 
-    // + I2: Write-only deferred country mutations inside shared country scopes (owner = { ... }).
-    // Soundness enforced in AnalyzeOuterRegionLoop: rejected back to serial if ANY written country var_id
-    // is read by an un-deferred trigger/op, or if country flag/mod domains are both written and read.
     if (cur_kind == PSK_SHARED_CTRY && st.allow_ctry_mut && g_cfg.fast_variables && !g_cfg.verify_mode) {
         if (vt == g_vtbl_set || vt == g_vtbl_chg || vt == g_vtbl_sub || vt == g_vtbl_mul || vt == g_vtbl_div) {
             const uint16_t lhs_id  = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ce + 0x38u));
@@ -4381,8 +4327,7 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
                 st.ctry_var_writes.Insert(lhs_id);
                 st.used_deferred_mut   = true;
                 if (dep_pmod) st.seen_export_var = true;
-                if (ExportVarReadsCtryMod(eff)) st.seen_ctry_mod_read = true;
-                // Verified from ExportEval1/2 (+0x6A9230/+0x6A9810): export_to_variable with ce+0x4B0==nullptr never reads country flags.
+                if (ExportVarReadsCtryMod(eff, true)) st.seen_ctry_mod_read = true;
                 return;
             }
             if (info.tier < 2) info.tier = 2;
@@ -4408,7 +4353,6 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
         }
     }
 
-    // All state-mutating effects below STRICTLY require exclusive ownership of the current province!
     if (cur_kind != PSK_EXCL_PROV) {
         if (info.tier < 2) info.tier = 2;
         AddRegionBlocker(info, PackBlockerKey(vt, static_cast<uint32_t>(cur_kind), false));
@@ -4439,7 +4383,6 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
             st.ctry_var_reads.Insert(lhs_id);
             return;
         }
-        // Allow FROM(0x0002)/ROOT(0x0008) cross-scope var reads validated at dispatch time!
         if (sb == 0x0002u || sb == 0x0008u) {
             const uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ce + 0x38u));
             st.ctry_var_reads.Insert(lhs_id);
@@ -4448,7 +4391,6 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
         }
         if (sb == 0u && !t_in_parallel_worker) {
             const int32_t tok = *reinterpret_cast<const int32_t*>(ce + 0x30u);
-            // Allow event_target: (tok == 0x165) cross-scope var reads validated at dispatch time!
             if (tok == 0x165 && g_fn_eff_resolve_et != nullptr) {
                 bool recorded = false;
                 for (uint8_t k = 0; k < info.et_var_read_cnt; ++k) {
@@ -4493,7 +4435,7 @@ static void WalkParallelEffAst(void* eff, int region_depth, int depth, OuterRegi
             const uint16_t w_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ce + 0x58u));
             st.inner_prov_var_writes.Insert(w_id);
         }
-        if (ExportVarReadsCtryMod(eff)) st.seen_ctry_mod_read = true;
+        if (ExportVarReadsCtryMod(eff, false)) st.seen_ctry_mod_read = true;
         const bool dep_pmod = ExportVarDependsOnProvMod(eff);
         if (IsParallelSafeExportVar(eff, region_depth, st.sp, &info) && (!st.seen_prov_mod_mut || !dep_pmod)) {
             if (dep_pmod) st.seen_export_var = true;
@@ -4550,7 +4492,6 @@ void AnalyzeOuterRegionLoop(void* eff_void, OuterRegionInfo& out) {
     for (auto* p = beg; p < end; ++p) {
         WalkParallelEffAst(*p, 0, 0, out, st);
     }
-    // + I2 + J3c hard soundness guard: per-var_id and per-flag_id disjointness!
     if (st.ctry_var_writes.Intersects(st.ctry_var_reads)) {
         if (out.tier < 2) out.tier = 2;
         AddRegionBlocker(out, PackBlockerKey(g_vtbl_set, 0xC1u, false));
@@ -4578,7 +4519,7 @@ void AnalyzeOuterRegionLoop(void* eff_void, OuterRegionInfo& out) {
         out.tier = 2;
     } else if (out.tier == 0 && (st.used_deferred_mut || st.seen_prov_mod_mut ||
                                  !st.ctry_var_writes.Empty() || !st.ctry_flag_writes.Empty() || st.seen_ctry_mod_mut)) {
-        out.tier = 1; // R2_REG_DEFER: parallelizable with deterministic Main-thread commit!
+        out.tier = 1;
     }
 }
 
@@ -4623,16 +4564,12 @@ bool TryExecuteParallelDisjointRegions(void* eff_void, CompiledBlock* prep_blk, 
         AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return false;
     }
-    // ParOuterRegionTask shallow-copies template_scope into tl_wscope, never calls CScope_Dtor
-    // on tl_wscope, and WalkParallelEffAst strictly rejects any effect mutating event_target: maps.
 
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (!gs) return false;
     uintptr_t prov_arr = *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces);
     if (!prov_arr) return false;
 
-    // Every outer pid's dynamic region and/or trade-node member set must partition strictly non-overlapping
-    // provinces across distinct outer tasks (and not intersect any static_prov_reads!).
     g_par_pool.lpt_buf.clear();
     g_par_pool.lpt_buf.reserve(cnt);
     std::memset(g_par_pool.seen_owner, 0, sizeof(g_par_pool.seen_owner));
@@ -4691,14 +4628,11 @@ bool TryExecuteParallelDisjointRegions(void* eff_void, CompiledBlock* prep_blk, 
         g_par_pool.lpt_buf.push_back({reg_provs, opid, i});
     }
 
-    // Verify NONE of static_prov_reads appear in the mutated province set,
-    // and pre-import their FlatTables on Main thread so worker reads are 100% race-free!
     for (uint8_t s = 0; s < oreg.static_prov_read_cnt; ++s) {
         const int32_t spid = oreg.static_prov_reads[s];
         if (spid <= 0 || static_cast<uint32_t>(spid) >= kMaxProvinces) return false;
         if (g_par_pool.seen_owner[spid] != 0u) return false;
     }
-    // Validate FROM/ROOT & event_target: cross-scope var reads at dispatch time!
     int32_t extra_read_pids[10]{};
     uint8_t extra_read_cnt = 0u;
     if (oreg.reads_root_from) {

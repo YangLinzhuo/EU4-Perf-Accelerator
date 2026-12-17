@@ -20,17 +20,17 @@ enum TswKind : uint8_t {
     TSW_CTRY_D18_6  = 18,
     TSW_CTRY_D18_5  = 19,
     TSW_CTRY_1C7C   = 20,
-    TSW_CTRY_D18_4  = 21, // num_of_light_ship (+0x1CFEBC0)
-    TSW_CTRY_D18_3  = 22, // num_of_heavy_ship (+0x1CFEA40)
-    TSW_SUPERREGION = 23, // superregion (+0x1CFB110)
-    TSW_REGION      = 24, // region (+0x1CFB410)
-    TSW_CONTINENT   = 25, // continent (+0x1CFB310)
-    TSW_CULT_GROUP  = 26, // culture_group (+0x1CFEF00)
-    TSW_GOV_RANK    = 27, // government_rank (+0x1CFE600)
-    TSW_RELIG_GROUP = 28, // religion_group (+0x1D18EC0)
-    TSW_HAS_REFORM  = 29, // has_reform (+0x1D05760)
-    TSW_SUBJ_TYPE   = 30, // is_subject_of_type (+0x1D069A0)
-    TSW_GOVERNMENT  = 31, // government (+0x1CFE7C0)
+    TSW_CTRY_D18_4  = 21,
+    TSW_CTRY_D18_3  = 22,
+    TSW_SUPERREGION = 23,
+    TSW_REGION      = 24,
+    TSW_CONTINENT   = 25,
+    TSW_CULT_GROUP  = 26,
+    TSW_GOV_RANK    = 27,
+    TSW_RELIG_GROUP = 28,
+    TSW_HAS_REFORM  = 29,
+    TSW_SUBJ_TYPE   = 30,
+    TSW_GOVERNMENT  = 31,
 };
 
 __forceinline bool IsWorkerSafeTswKind(TswKind k) noexcept {
@@ -151,8 +151,6 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
     auto fn_ini = reinterpret_cast<FnInit>(tv[0x68 / 8]);
     auto* tb = reinterpret_cast<uint8_t*>(trig);
 
-    // Save mutable scope-flag & tag fields ONLY for trigger classes that use +0x60 / +0x48
-    // so a partial-failure fallback NEVER taints trig and we never touch unrelated fields.
     const bool has_flags60 = (kind == TSW_PROV_ID || kind == TSW_TAG || kind == TSW_AREA ||
                               kind == TSW_TERRAIN || kind == TSW_PROV_42C || kind == TSW_CTRY_IDEA ||
                               kind == TSW_CTRY_E1C || kind == TSW_RULER_ADM || kind == TSW_RULER_DIP ||
@@ -403,8 +401,6 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
     return comp;
 }
 
-// Pre-compile CTriggerSwitchEffect on Main thread into g_tsw_cache so parallel workers
-// never touch trigger AST mutation (SetVal/Init) and hit the O(1) compiled switch directly.
 TrigSwitchCompiled* PreCompileTriggerSwitchForParallel(void* eff_void) {
     if (!eff_void || t_in_parallel_worker || !g_cfg.bytecode_effects || g_cfg.verify_mode) return nullptr;
     const uintptr_t k = reinterpret_cast<uintptr_t>(eff_void);
@@ -1092,7 +1088,6 @@ void CompileAndWithRootGuards(void* field_ptr, CompiledAndWithRootGuards& out) {
                 out.root_guards[ng]    = GetOrCompileTrigger(arr[i], true, false);
                 ++ng;
             } else {
-                // Overflow root guard not evaluated by EvalRootGuardsOnly: keep in target_children for 100% soundness.
                 target_children.push_back(arr[i]);
             }
         } else {
@@ -1387,8 +1382,6 @@ bool EvalDiploCondFast(void* action, bool& out_used_fast) {
 }
 
 bool __fastcall DetourDiploActionCond(void* action, void* out_tooltip) {
-    // Note: 0x4EBDB0 constructs brand-new isolated stack root_sc/from_sc with no outer scope chain,
-    // so outer thread-local g_LocalVarMap entries can NEVER match &root_sc or &from_sc!
     if (out_tooltip || !action || t_force_native_trig || !g_cfg.fast_event_triggers ||
         !g_cfg.bytecode_triggers || g_cfg.verify_mode || AnyFlatBypass()) {
         HOT_INC(g_diplo_cond_fbk);
