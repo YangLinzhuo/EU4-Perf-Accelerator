@@ -626,8 +626,10 @@ __forceinline void NotifyCountryModBloomGlobalInvalidate() noexcept {
 
 void __fastcall DetourCtryAddModList1F0(void* ctry, void* active_mod, uint8_t flag) {
     NotifyCountryModListChanged(ctry);
+    eu4_simcache::InvalidateCountryPruneSlot(ctry);
     g_orig_ctry_add_mod_list(ctry, active_mod, flag);
     NotifyCountryModListChanged(ctry);
+    eu4_simcache::InvalidateCountryPruneSlot(ctry);
 }
 
 __forceinline void CtryModBloomHash3(const void* mod_def, uint32_t& b0, uint32_t& b1, uint32_t& b2) noexcept {

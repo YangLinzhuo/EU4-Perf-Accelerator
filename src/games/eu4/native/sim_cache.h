@@ -184,15 +184,18 @@ void RecordUpdEstatesQpc(int64_t dt_qpc, bool sampled);
 
 void InvalidateSimCachesGlobal();
 void InvalidateCountryModCache(const void* country);
-void NotifyCountryCalcModRan(const void* country);
+void InvalidateCountryPruneSlot(const void* ctry) noexcept;
+void InvalidateProvLocalEpochs(int32_t pid) noexcept;
+void NotifyTradeRouteClearFlushHooks(bool country_write_mem_ok, bool change_tags_ok) noexcept;
+bool IsTradeRouteClearDeferAllowedForTest() noexcept;
+bool RunProvPruneSeqLockStressTest() noexcept;
+bool RunCtryPruneInvalidateTest() noexcept;
+bool RunSuppressProvCalcModEpochTest() noexcept;
 void FlushDeferredTradeRouteClearForCountry(void* ctry) noexcept;
 void FlushDeferredTradeRouteClearAll() noexcept;
 void FlushDeferredTradeRouteClearAllIfPaused(uintptr_t gs) noexcept;
-bool IsTraditionModifierNameSafeForTest(const char* name) noexcept;
 void* BuildCountProvBuildingsLtcgStubForTest();
 void* BuildMt19937NextLtcgStubForTest(bool force_avx2);
-void SetTraditionDirtyForTest(int16_t cid, uint8_t val) noexcept;
-uint8_t GetTraditionDirtyForTest(int16_t cid) noexcept;
 bool TryLookupAreaFast(const void* map_db, const void* std_str_key, void*& out_val);
 bool TryLookupContinentFast(const void* map_db, const void* std_str_key, void*& out_val);
 

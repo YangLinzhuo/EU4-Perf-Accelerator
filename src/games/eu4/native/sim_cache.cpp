@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace eu4_simcache {
@@ -237,7 +238,6 @@ std::atomic<int64_t>  g_mon_cm_qpc{0};
 std::atomic<int64_t>  g_mon_prog_qpc{0};
 thread_local int      tl_in_mon_cser = 0;
 std::atomic<int32_t>  g_in_daily_tbb1{0};
-thread_local void*    t_wm_mon_ctry_cur = nullptr;
 std::atomic<uint64_t> g_pcm_slot_cyc[36]{};
 std::atomic<uint64_t> g_updest_calls{0};
 std::atomic<int64_t>  g_updest_qpc{0};
@@ -589,6 +589,56 @@ struct alignas(64) ProvPruneSlot {
     uint8_t pad_[19]{};
 };
 static_assert(sizeof(ProvPruneSlot) == 64, "ProvPruneSlot must fit in 1 dedicated cache line");
+
+struct ProvPruneSnap {
+    uintptr_t beg        = 0;
+    uintptr_t end        = 0;
+    uint64_t  cached_ses = 0;
+    uint32_t  cached_local  = 0;
+    uint32_t  cached_global = 0;
+    int32_t   min_expiry = INT32_MIN;
+    uint8_t   valid      = 0;
+};
+
+__forceinline bool TryReadProvPruneSlot(const ProvPruneSlot& sl, ProvPruneSnap& out) noexcept {
+    const uint32_t s1 = sl.seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) != 0u || s1 == 0u) return false;
+    out.valid         = sl.valid;
+    out.cached_local  = sl.cached_local;
+    out.cached_global = sl.cached_global;
+    out.cached_ses    = sl.cached_ses;
+    out.beg           = sl.beg;
+    out.end           = sl.end;
+    out.min_expiry    = sl.min_expiry;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return sl.seq.load(std::memory_order_relaxed) == s1;
+}
+
+__forceinline void WriteProvPruneSlot(ProvPruneSlot& sl, uintptr_t beg, uintptr_t end,
+                                      int32_t min_exp, uint32_t lep, uint32_t rgen,
+                                      uint64_t ses, uint8_t valid, bool must_commit) noexcept {
+    uint32_t exp = sl.seq.load(std::memory_order_relaxed) & ~1u;
+    for (;;) {
+        if (sl.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            sl.beg           = beg;
+            sl.end           = end;
+            sl.min_expiry    = min_exp;
+            sl.cached_local  = lep;
+            sl.cached_global = rgen;
+            sl.cached_ses    = ses;
+            sl.valid         = valid;
+            sl.seq.store(exp + 2u, std::memory_order_release);
+            return;
+        }
+        if (!must_commit) return;
+        _mm_pause();
+        exp &= ~1u;
+    }
+}
+
+__forceinline void InvalidateProvPruneSlot(ProvPruneSlot& sl) noexcept {
+    WriteProvPruneSlot(sl, 0u, 0u, INT32_MIN, 0u, 0u, 0ULL, 0u, true);
+}
 
 alignas(64) std::atomic<uint32_t> g_prov_read_gen{2};
 FnProvAddTempMod      g_orig_prov_add_temp = nullptr;
@@ -1513,6 +1563,8 @@ void RunProvCalcMod36Fast(uint8_t* pm, bool sample_slots) {
 
 void __fastcall Hook_ProvCalcMod(void* prov) {
     if (tl_suppress_prov_cm > 0) {
+        const int32_t pid = prov ? ResolveProvIdFast(prov) : -1;
+        BumpProvLocalEpochsByPid(pid, 2u);
         return;
     }
     bool sample_qpc = false;
@@ -2484,13 +2536,10 @@ uint64_t __fastcall Hook_AiForeignMinTimed(uint64_t a1, uint64_t a2, uint64_t a3
 
 uint64_t __fastcall Hook_CtryMonthlySerialTimed(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     g_trade_power_epoch.fetch_add(1u, std::memory_order_release);
-    void* prev_mon_ctry = t_wm_mon_ctry_cur;
-    t_wm_mon_ctry_cur = reinterpret_cast<void*>(a1);
     if (!g_cfg.log_bench) {
         BeginMilAccessMutation();
         uint64_t r = g_orig_monthly_serial(a1, a2, a3, a4);
         EndMilAccessMutation();
-        t_wm_mon_ctry_cur = prev_mon_ctry;
         return r;
     }
     const bool is_dead = (a1 != 0) && (*reinterpret_cast<const int32_t*>(a1 + 0x1344) == 0);
@@ -2501,7 +2550,6 @@ uint64_t __fastcall Hook_CtryMonthlySerialTimed(uint64_t a1, uint64_t a2, uint64
     uint64_t r = g_orig_monthly_serial(a1, a2, a3, a4);
     EndMilAccessMutation();
     --tl_in_mon_cser;
-    t_wm_mon_ctry_cur = prev_mon_ctry;
     QueryPerformanceCounter(&q1);
     const int64_t dt = q1.QuadPart - q0.QuadPart;
     g_mon_cser_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -2669,11 +2717,12 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
         lep  = sl.local_epoch.load(std::memory_order_acquire);
         rgen = g_prov_read_gen.load(std::memory_order_acquire);
         ses  = g_session_epoch.load(std::memory_order_acquire);
-        if (sl.valid && (lep & 1u) == 0 && (rgen & 1u) == 0 &&
-            sl.cached_local == lep && sl.cached_global == rgen && sl.cached_ses == ses &&
-            sl.beg == beg && sl.end == end) {
+        ProvPruneSnap snap{};
+        if ((lep & 1u) == 0u && (rgen & 1u) == 0u && TryReadProvPruneSlot(sl, snap) &&
+            snap.valid && snap.cached_local == lep && snap.cached_global == rgen &&
+            snap.cached_ses == ses && snap.beg == beg && snap.end == end) {
             const auto dec = algo::IntervalBoundPruner::evaluate_le(
-                cur_date, algo::BoundInterval::Exact(0), sl.min_expiry);
+                cur_date, algo::BoundInterval::Exact(0), snap.min_expiry);
             if (dec == algo::PruneDecision::AcceptExact) {
                 SC_HOT_INC(g_prune_hits);
                 if (g_cfg.verify_mode) {
@@ -2683,9 +2732,9 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
                     if (vb != beg || ve != end) {
                         LogSimVerifyMismatch(g_prov_tp_mismatches, 1u,
                             "ProvPruneMods(O1) pid=%d date=%d min_exp=%d cnt=%lld->%lld",
-                            pid, cur_date, sl.min_expiry, static_cast<long long>(cnt),
+                            pid, cur_date, snap.min_expiry, static_cast<long long>(cnt),
                             static_cast<long long>((ve - vb) >> 3));
-                        sl.valid = 0;
+                        InvalidateProvPruneSlot(sl);
                     }
                 }
                 return;
@@ -2714,18 +2763,12 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
 
     if (!any_expired) {
         SC_HOT_INC(g_prune_hits);
-        if (use_o1 && (lep & 1u) == 0 && (rgen & 1u) == 0) {
+        if (use_o1 && (lep & 1u) == 0u && (rgen & 1u) == 0u) {
             auto& sl = g_prov_prune_slots[pid];
             if (sl.local_epoch.load(std::memory_order_acquire) == lep &&
                 g_prov_read_gen.load(std::memory_order_acquire) == rgen &&
                 g_session_epoch.load(std::memory_order_acquire) == ses) {
-                sl.beg = beg;
-                sl.end = end;
-                sl.min_expiry = min_exp;
-                sl.cached_local = lep;
-                sl.cached_global = rgen;
-                sl.cached_ses = ses;
-                sl.valid = 1;
+                WriteProvPruneSlot(sl, beg, end, min_exp, lep, rgen, ses, 1u, false);
             }
         }
         if (g_cfg.verify_mode) {
@@ -2742,14 +2785,17 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
         return;
     }
 
-    g_orig_prune_mods(prov);
     if (use_o1) {
         auto& sl = g_prov_prune_slots[pid];
-        sl.valid = 0;
-        if ((lep & 1u) == 0 && (rgen & 1u) == 0 &&
-            sl.local_epoch.load(std::memory_order_acquire) == lep &&
-            g_prov_read_gen.load(std::memory_order_acquire) == rgen &&
-            g_session_epoch.load(std::memory_order_acquire) == ses) {
+        InvalidateProvPruneSlot(sl);
+        sl.local_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        g_orig_prune_mods(prov);
+        sl.local_epoch.fetch_add(1u, std::memory_order_release);
+
+        const uint32_t post_lep  = sl.local_epoch.load(std::memory_order_acquire);
+        const uint32_t post_rgen = g_prov_read_gen.load(std::memory_order_acquire);
+        const uint64_t post_ses  = g_session_epoch.load(std::memory_order_acquire);
+        if ((post_lep & 1u) == 0u && (post_rgen & 1u) == 0u) {
             const uintptr_t nb = *reinterpret_cast<const uintptr_t*>(pb + 0x2F0);
             const uintptr_t ne = *reinterpret_cast<const uintptr_t*>(pb + 0x2F8);
             const intptr_t  nc = static_cast<intptr_t>(ne - nb) >> 3;
@@ -2763,21 +2809,22 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
                     if (exp >= kYear2StartRaw && exp < post_min) post_min = exp;
                 }
             }
-            if (post_ok) {
-                sl.beg = nb;
-                sl.end = ne;
-                sl.min_expiry = post_min;
-                sl.cached_local = lep;
-                sl.cached_global = rgen;
-                sl.cached_ses = ses;
-                sl.valid = 1;
+            if (post_ok &&
+                sl.local_epoch.load(std::memory_order_acquire) == post_lep &&
+                g_prov_read_gen.load(std::memory_order_acquire) == post_rgen &&
+                g_session_epoch.load(std::memory_order_acquire) == post_ses) {
+                WriteProvPruneSlot(sl, nb, ne, post_min, post_lep, post_rgen, post_ses, 1u, false);
             }
         }
+    } else {
+        g_orig_prune_mods(prov);
     }
 }
 
 alignas(64) std::atomic<bool>     g_trdclr_deferred{false};
 alignas(64) std::atomic<uint8_t>  g_trdclr_prev_paused{1u};
+alignas(64) std::atomic<bool>     g_trdclr_write_mem_hooked{false};
+alignas(64) std::atomic<bool>     g_trdclr_change_tags_hooked{false};
 alignas(64) std::atomic<uint64_t> g_wn_trdclr_o1_skips{0};
 alignas(64) std::atomic<uint64_t> g_wn_trdclr_flushes{0};
 
@@ -2816,7 +2863,9 @@ void __fastcall Hook_UpdateTradeRouteClear(void* ctry) {
         return;
     }
     const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
-    if (gs != 0u && *reinterpret_cast<const uint64_t*>(gs + 0x74C8u) == 0ULL && !g_cfg.verify_mode) {
+    const bool defer_ok = g_trdclr_write_mem_hooked.load(std::memory_order_acquire) &&
+                          g_trdclr_change_tags_hooked.load(std::memory_order_acquire);
+    if (defer_ok && gs != 0u && *reinterpret_cast<const uint64_t*>(gs + 0x74C8u) == 0ULL && !g_cfg.verify_mode) {
         g_trdclr_deferred.store(true, std::memory_order_relaxed);
         SC_HOT_INC(g_wn_trdclr_o1_skips);
         if (g_cfg.log_bench) SC_HOT_INC(g_trdclr_hits);
@@ -3640,7 +3689,6 @@ void NotifySessionReset() {
     g_trdclr_deferred.store(false, std::memory_order_release);
     g_trdclr_prev_paused.store(1u, std::memory_order_release);
     NotifyDiploBuildingsDayOrSessionChange();
-    NotifyTraditionDiploSessionReset();
     size_t n = g_session_reset_cnt.load(std::memory_order_acquire);
     if (n > kMaxSessionResetCbs) n = kMaxSessionResetCbs;
     for (size_t i = 0; i < n; ++i) {
@@ -4204,8 +4252,167 @@ SimCacheStats GetSimCacheStats() {
     return s;
 }
 
-void NotifyCountryCalcModRan(const void* country) {
-    NotifyTraditionDiploCalcModRan(country);
+void InvalidateCountryPruneSlot(const void* ctry) noexcept {
+    if (!ctry) return;
+    const int16_t cid = static_cast<int16_t>(
+        (*reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(ctry) + 0x20u)) >> 32);
+    InvalidateCtryPruneSlotByCid(cid);
+}
+
+void InvalidateProvLocalEpochs(int32_t pid) noexcept {
+    BumpProvLocalEpochsByPid(pid, 2u);
+}
+
+void NotifyTradeRouteClearFlushHooks(bool country_write_mem_ok, bool change_tags_ok) noexcept {
+    g_trdclr_write_mem_hooked.store(country_write_mem_ok, std::memory_order_release);
+    g_trdclr_change_tags_hooked.store(change_tags_ok, std::memory_order_release);
+}
+
+bool IsTradeRouteClearDeferAllowedForTest() noexcept {
+    return g_trdclr_write_mem_hooked.load(std::memory_order_acquire) &&
+           g_trdclr_change_tags_hooked.load(std::memory_order_acquire);
+}
+
+bool RunProvPruneSeqLockStressTest() noexcept {
+    ProvPruneSlot sl{};
+    ProvPruneSnap snap{};
+    if (TryReadProvPruneSlot(sl, snap)) return false;
+
+    sl.seq.store(1u, std::memory_order_release);
+    if (TryReadProvPruneSlot(sl, snap)) return false;
+    sl.seq.store(0u, std::memory_order_release);
+
+    WriteProvPruneSlot(sl, 0x1000u, 0x1040u, 55000000, 4u, 6u, 9ULL, 1u, true);
+    if (!TryReadProvPruneSlot(sl, snap) || !snap.valid ||
+        snap.beg != 0x1000u || snap.end != 0x1040u || snap.min_expiry != 55000000 ||
+        snap.cached_local != 4u || snap.cached_global != 6u || snap.cached_ses != 9ULL) {
+        return false;
+    }
+
+    InvalidateProvPruneSlot(sl);
+    if (!TryReadProvPruneSlot(sl, snap) || snap.valid != 0u) {
+        return false;
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> torn{false};
+    std::atomic<uint64_t> good_reads{0};
+
+    std::thread w1([&]() {
+        for (uint32_t i = 1u; i <= 50000u; ++i) {
+            const uintptr_t b = static_cast<uintptr_t>(i) * 0x100u;
+            const uintptr_t e = b + 0x80u;
+            WriteProvPruneSlot(sl, b, e, static_cast<int32_t>(i * 10u), i * 2u, i * 2u + 2u,
+                               static_cast<uint64_t>(i), 1u, false);
+            if ((i & 31u) == 0u) InvalidateProvPruneSlot(sl);
+        }
+        stop.store(true, std::memory_order_release);
+    });
+    std::thread w2([&]() {
+        uint32_t i = 100000u;
+        while (!stop.load(std::memory_order_acquire)) {
+            ++i;
+            const uintptr_t b = static_cast<uintptr_t>(i) * 0x100u;
+            const uintptr_t e = b + 0x80u;
+            WriteProvPruneSlot(sl, b, e, static_cast<int32_t>(i * 10u), i * 2u, i * 2u + 2u,
+                               static_cast<uint64_t>(i), 1u, false);
+        }
+    });
+    std::thread r1([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            ProvPruneSnap s{};
+            if (TryReadProvPruneSlot(sl, s)) {
+                if (s.valid != 0u) {
+                    const uint64_t k = s.cached_ses;
+                    if (s.beg != static_cast<uintptr_t>(k) * 0x100u ||
+                        s.end != s.beg + 0x80u ||
+                        s.min_expiry != static_cast<int32_t>(static_cast<uint32_t>(k) * 10u) ||
+                        s.cached_local != static_cast<uint32_t>(k) * 2u ||
+                        s.cached_global != static_cast<uint32_t>(k) * 2u + 2u) {
+                        torn.store(true, std::memory_order_release);
+                        return;
+                    }
+                    good_reads.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+    });
+    w1.join();
+    w2.join();
+    r1.join();
+    return !torn.load(std::memory_order_acquire) && good_reads.load(std::memory_order_relaxed) > 0u;
+}
+
+bool RunCtryPruneInvalidateTest() noexcept {
+    constexpr int16_t kTestCid = 77;
+    CtryPruneSlot& sl = g_ctry_prune_slots[kTestCid];
+    uint32_t exp = sl.seq.load(std::memory_order_relaxed) & ~1u;
+    if (!sl.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acq_rel)) return false;
+    sl.cached_ses = 12345ULL;
+    sl.min_expiry = 99999999;
+    sl.seq.store(exp + 2u, std::memory_order_release);
+
+    uint8_t fake_ctry[0x30]{};
+    const uint64_t tag = (static_cast<uint64_t>(static_cast<uint16_t>(kTestCid)) << 32) | (1ULL << 56);
+    std::memcpy(fake_ctry + 0x20u, &tag, sizeof(tag));
+    InvalidateCountryPruneSlot(fake_ctry);
+
+    const uint32_t s1 = sl.seq.load(std::memory_order_acquire);
+    return ((s1 & 1u) == 0u) && (s1 > exp + 2u) && (sl.cached_ses == 0ULL);
+}
+
+bool RunSuppressProvCalcModEpochTest() noexcept {
+    ProvDevSlot   dev_arr[4]{};
+    ProvFortSlot  fort_arr[4]{};
+    ProvPruneSlot prune_arr[4]{};
+    ProvTradePowerSlot tp_arr[4]{};
+
+    ProvDevSlot*   prev_dev   = g_prov_dev_slots;
+    ProvFortSlot*  prev_fort  = g_prov_fort_slots;
+    ProvPruneSlot* prev_prune = g_prov_prune_slots;
+    ProvTradePowerSlot* prev_tp = g_prov_tp_slots;
+    uintptr_t prev_base = g_eu4_base;
+    const uintptr_t prev_rva_gs = eu4::RVA_g_GameState;
+
+    std::vector<uint8_t> fake_provs(4u * eu4::OFF_Province_Stride, 0u);
+    std::vector<uint8_t> fake_gs(eu4::OFF_GameState_Provinces + 0x100u, 0u);
+    uintptr_t gs_ptr = reinterpret_cast<uintptr_t>(fake_gs.data());
+    *reinterpret_cast<uintptr_t*>(fake_gs.data() + eu4::OFF_GameState_Provinces) = reinterpret_cast<uintptr_t>(fake_provs.data());
+
+    g_prov_dev_slots   = dev_arr;
+    g_prov_fort_slots  = fort_arr;
+    g_prov_prune_slots = prune_arr;
+    g_prov_tp_slots    = tp_arr;
+    g_eu4_base         = reinterpret_cast<uintptr_t>(&gs_ptr);
+    eu4::RVA_g_GameState = 0u;
+
+    const uint32_t d0 = dev_arr[2].local_epoch.load(std::memory_order_acquire);
+    const uint32_t f0 = fort_arr[2].local_epoch.load(std::memory_order_acquire);
+    const uint32_t p0 = prune_arr[2].local_epoch.load(std::memory_order_acquire);
+    const uint32_t t0 = tp_arr[2].local_epoch.load(std::memory_order_acquire);
+
+    PushSuppressProvCalcMod();
+    Hook_ProvCalcMod(fake_provs.data() + 2u * eu4::OFF_Province_Stride);
+    PopSuppressProvCalcMod();
+
+    const uint32_t d1 = dev_arr[2].local_epoch.load(std::memory_order_acquire);
+    const uint32_t f1 = fort_arr[2].local_epoch.load(std::memory_order_acquire);
+    const uint32_t p1 = prune_arr[2].local_epoch.load(std::memory_order_acquire);
+    const uint32_t t1 = tp_arr[2].local_epoch.load(std::memory_order_acquire);
+
+    InvalidateProvLocalEpochs(2);
+    const uint32_t d2 = dev_arr[2].local_epoch.load(std::memory_order_acquire);
+    const uint32_t p2 = prune_arr[2].local_epoch.load(std::memory_order_acquire);
+
+    eu4::RVA_g_GameState = prev_rva_gs;
+    g_eu4_base         = prev_base;
+    g_prov_dev_slots   = prev_dev;
+    g_prov_fort_slots  = prev_fort;
+    g_prov_prune_slots = prev_prune;
+    g_prov_tp_slots    = prev_tp;
+
+    return (d1 == d0 + 2u) && (f1 == f0 + 2u) && (p1 == p0 + 2u) && (t1 == t0 + 2u) &&
+           ((d1 & 1u) == 0u) && (d2 == d1 + 2u) && (p2 == p1 + 2u);
 }
 
 void FlushDeferredTradeRouteClearForCountry(void* ctry) noexcept {
@@ -4234,10 +4441,6 @@ void FlushDeferredTradeRouteClearAllIfPaused(uintptr_t gs) noexcept {
     }
 }
 
-bool IsTraditionModifierNameSafeForTest(const char* name) noexcept {
-    return IsTraditionModifierNameSafe(name);
-}
-
 void* BuildCountProvBuildingsLtcgStubForTest() {
     void* stub = EmitCountProvBuildingsStub();
     perf_hook::SealNearPool();
@@ -4249,19 +4452,6 @@ void* BuildMt19937NextLtcgStubForTest(bool force_avx2) {
     void* stub = EmitMt19937NextStub();
     perf_hook::SealNearPool();
     return stub;
-}
-
-void SetTraditionDirtyForTest(int16_t cid, uint8_t val) noexcept {
-    if (cid >= 0 && static_cast<uint32_t>(cid) < kWmMaxCids) {
-        g_wm_trad_cm_dirty[cid].store(val, std::memory_order_release);
-    }
-}
-
-uint8_t GetTraditionDirtyForTest(int16_t cid) noexcept {
-    if (cid >= 0 && static_cast<uint32_t>(cid) < kWmMaxCids) {
-        return g_wm_trad_cm_dirty[cid].load(std::memory_order_acquire);
-    }
-    return 0u;
 }
 
 bool IsInMonCtrySer() { return tl_in_mon_cser > 0; }

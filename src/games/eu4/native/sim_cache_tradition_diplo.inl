@@ -1,21 +1,11 @@
-using FnSetTradition       = void(__fastcall*)(void* ctry, const int32_t* val);
-using FnCtryCalcModWm      = void(__fastcall*)(void* ctry, const char* reason, uint8_t flag);
-using FnCtryCachedDataUpd  = uint8_t(__fastcall*)(void* cached_data, const char* reason);
-using FnGetStaticModsWm    = void*(__fastcall*)();
 using FnRelHasAlliance     = uint8_t(__fastcall*)(const void* rel);
 using FnDiploMonAgreements = void(__fastcall*)(void* diplo_vec_owner);
 using FnGovHasAttr7B1A80   = uint8_t(__fastcall*)(const void* gov, const void* attr_ptr);
 
-FnSetTradition       g_orig_wm_set_army_trad = nullptr;
-FnSetTradition       g_orig_wm_set_navy_trad = nullptr;
-FnCtryCalcModWm      fn_wm_ctry_calc_mod     = nullptr;
-FnCtryCachedDataUpd  fn_wm_cached_data_upd   = nullptr;
-FnGetStaticModsWm    fn_wm_get_static_mods   = nullptr;
 FnRelHasAlliance     g_orig_wm_rel_alliance  = nullptr;
 FnDiploMonAgreements g_orig_wm_diplo_mon     = nullptr;
 FnGovHasAttr7B1A80   g_orig_wm_gov_attr      = nullptr;
 
-bool g_wm_m1_installed       = false;
 bool g_wm_alliance_installed = false;
 bool g_wm_diplo_mon_installed = false;
 bool g_wm_gov_attr_installed = false;
@@ -27,298 +17,6 @@ alignas(64) std::atomic<uint64_t> g_wm_alliance_fast{0};
 alignas(64) std::atomic<uint64_t> g_wm_diplo_mon_fast{0};
 alignas(64) std::atomic<uint64_t> g_wm_gov_attr_fast{0};
 alignas(64) std::atomic<uint64_t> g_wm_mismatches{0};
-
-constexpr uint32_t kWmMaxCids = 8192u;
-alignas(64) std::atomic<uint8_t> g_wm_trad_cm_dirty[kWmMaxCids]{};
-
-alignas(64) std::atomic<uint64_t> g_wm_safety_ses{0};
-alignas(8)  std::atomic<uintptr_t> g_wm_safety_smods{0};
-alignas(4)  std::atomic<uint8_t>  g_wm_army_safe{0};
-alignas(4)  std::atomic<uint8_t>  g_wm_navy_safe{0};
-alignas(4)  std::atomic<uint32_t> g_wm_safety_logged{0};
-
-bool IsTraditionModifierNameSafe(const char* name) noexcept {
-    if (!name || !name[0]) return false;
-    const size_t len = std::strlen(name);
-
-    if (len > 17u && std::strcmp(name + len - 17u, "_loyalty_modifier") == 0) return true;
-    if (len > 17u && std::strncmp(name, "allowed_", 8u) == 0 &&
-        std::strcmp(name + len - 9u, "_fraction") == 0) return true;
-    if (len > 10u && std::strcmp(name + len - 10u, "_influence") == 0) {
-        if (std::strstr(name, "estate") == nullptr && std::strstr(name, "papal") == nullptr) return true;
-    }
-    if (len > 8u && std::strncmp(name, "monthly_", 8u) == 0) {
-        if (std::strstr(name, "favor") == nullptr && std::strstr(name, "trust") == nullptr &&
-            std::strstr(name, "diplomat") == nullptr && std::strstr(name, "opinion") == nullptr &&
-            std::strstr(name, "splendor") == nullptr && std::strstr(name, "reform") == nullptr) {
-            return true;
-        }
-    }
-
-    static constexpr const char* kSafeExact[] = {
-        "recover_army_morale_speed",
-        "land_morale",
-        "manpower_recovery_speed",
-        "siege_ability",
-        "recover_navy_morale_speed",
-        "naval_morale",
-        "trade_steering",
-        "privateer_efficiency",
-        "blockade_efficiency",
-        "sailors_recovery_speed",
-        "discipline",
-        "land_attrition",
-        "naval_attrition",
-        "reinforce_speed",
-        "reinforce_cost_modifier",
-        "land_maintenance_modifier",
-        "naval_maintenance_modifier",
-        "movement_speed",
-        "ship_durability",
-        "capture_ship_chance",
-        "sunk_ship_morale_hit_recieved",
-        "global_naval_engagement_modifier",
-        "disengagement_chance",
-        "heavy_ship_power",
-        "light_ship_power",
-        "galley_power",
-        "infantry_power",
-        "cavalry_power",
-        "artillery_power",
-        "fire_damage",
-        "shock_damage",
-        "fire_damage_received",
-        "shock_damage_received",
-        "morale_damage",
-        "morale_damage_received",
-        "naval_morale_damage",
-        "naval_morale_damage_received",
-        "defensiveness",
-        "garrison_size",
-        "leader_cost",
-        "general_cost",
-        "admiral_cost",
-        "free_leader_pool",
-        "prestige_from_land",
-        "prestige_from_naval",
-        "army_tradition_decay",
-        "navy_tradition_decay",
-        "yearly_army_professionalism",
-        "drill_gain_modifier",
-        "drill_decay_modifier",
-        "global_regiment_recruit_speed",
-        "global_ship_recruit_speed",
-        "global_regiment_cost",
-        "global_ship_cost",
-        "mercenary_discipline",
-        "merc_maintenance_modifier",
-        "regiment_manpower_usage",
-        "sailor_maintenance_modifer",
-        "artillery_levels_available_vs_fort",
-        "assault_fort_ability",
-        "backrow_artillery_damage",
-        "cavalry_flanking",
-        "cav_to_inf_ratio",
-        "own_coast_naval_combat_bonus",
-        "naval_tradition_from_battle",
-        "army_tradition_from_battle",
-        "army_tradition_from_dip",
-        "army_tradition",
-        "navy_tradition",
-        "naval_morale_constant",
-        "land_morale_constant",
-        "leader_land_fire",
-        "leader_land_shock",
-        "leader_land_manuever",
-        "leader_siege",
-        "leader_naval_fire",
-        "leader_naval_shock",
-        "leader_naval_manuever",
-        "global_ship_repair",
-        "hostile_attrition",
-        "max_hostile_attrition",
-        "shock_damage_received",
-        "reserves_organisation",
-        "military_tactics",
-    };
-    for (const char* s : kSafeExact) {
-        if (std::strcmp(name, s) == 0) return true;
-    }
-    return false;
-}
-
-bool AuditStaticCModifierSafe(const void* cmod_void, const uint8_t* def_beg, size_t def_cnt,
-                              char* out_bad_name, size_t out_bad_sz) noexcept {
-    if (!cmod_void || !def_beg || def_cnt == 0u) return false;
-    const auto* m = reinterpret_cast<const uint8_t*>(cmod_void);
-    const uintptr_t extra_beg = *reinterpret_cast<const uintptr_t*>(m + 0xA8u);
-    const uintptr_t extra_end = *reinterpret_cast<const uintptr_t*>(m + 0xB0u);
-    if (extra_beg != extra_end) {
-        if (out_bad_name && out_bad_sz) strncpy_s(out_bad_name, out_bad_sz, "<extra_mod_vec>", _TRUNCATE);
-        return false;
-    }
-    const auto* data_ptr = *reinterpret_cast<const int32_t* const*>(m + 0x58u);
-    const int32_t sz = *reinterpret_cast<const int32_t*>(m + 0x64u);
-    if (sz <= 0) return true;
-    if (!data_ptr) return false;
-
-    for (int32_t i = 0; i < sz; ++i) {
-        const int32_t id  = data_ptr[static_cast<size_t>(i) * 2u];
-        const int32_t val = data_ptr[static_cast<size_t>(i) * 2u + 1u];
-        if (id == 0x286 || val == 0) continue;
-        if (id < 0 || static_cast<size_t>(id) >= def_cnt) {
-            if (out_bad_name && out_bad_sz) sprintf_s(out_bad_name, out_bad_sz, "id=%d(oob)", id);
-            return false;
-        }
-        const auto* ms = reinterpret_cast<const eu4::MsvcString*>(def_beg + static_cast<size_t>(id) * 0x60u);
-        const char* nm = ms->c_str();
-        if (!IsTraditionModifierNameSafe(nm)) {
-            if (out_bad_name && out_bad_sz) strncpy_s(out_bad_name, out_bad_sz, nm ? nm : "<null>", _TRUNCATE);
-            return false;
-        }
-    }
-    return true;
-}
-
-bool EnsureTraditionSafety(bool is_army) noexcept {
-    if (!fn_wm_get_static_mods || !eu4::RVA_g_ModDefTable ||
-        !eu4::OFF_StaticMods_ArmyTrad || !eu4::OFF_StaticMods_NavyTrad) {
-        return false;
-    }
-    const uint64_t cur_ses = GetSessionEpoch();
-    void* smods = fn_wm_get_static_mods();
-    const uintptr_t sm_u = reinterpret_cast<uintptr_t>(smods);
-    if (!sm_u) return false;
-
-    if (g_wm_safety_ses.load(std::memory_order_acquire) == cur_ses &&
-        g_wm_safety_smods.load(std::memory_order_acquire) == sm_u) {
-        return is_army ? (g_wm_army_safe.load(std::memory_order_relaxed) != 0u)
-                       : (g_wm_navy_safe.load(std::memory_order_relaxed) != 0u);
-    }
-
-    const uintptr_t tbl_addr = g_eu4_base + eu4::RVA_g_ModDefTable;
-    const uint8_t* def_beg = *reinterpret_cast<const uint8_t* const*>(tbl_addr);
-    const uint8_t* def_end = *reinterpret_cast<const uint8_t* const*>(tbl_addr + 8u);
-    const size_t def_cnt = (def_beg && def_end > def_beg) ? (static_cast<size_t>(def_end - def_beg) / 0x60u) : 0u;
-    if (def_cnt < 64u) return false;
-
-    const auto* sm_b = reinterpret_cast<const uint8_t*>(smods);
-    const void* army_mod = *reinterpret_cast<const void* const*>(sm_b + eu4::OFF_StaticMods_ArmyTrad);
-    const void* navy_mod = *reinterpret_cast<const void* const*>(sm_b + eu4::OFF_StaticMods_NavyTrad);
-
-    char bad_army[64]{};
-    char bad_navy[64]{};
-    const bool a_ok = AuditStaticCModifierSafe(army_mod, def_beg, def_cnt, bad_army, sizeof(bad_army));
-    const bool n_ok = AuditStaticCModifierSafe(navy_mod, def_beg, def_cnt, bad_navy, sizeof(bad_navy));
-
-    g_wm_army_safe.store(a_ok ? 1u : 0u, std::memory_order_relaxed);
-    g_wm_navy_safe.store(n_ok ? 1u : 0u, std::memory_order_relaxed);
-    g_wm_safety_smods.store(sm_u, std::memory_order_relaxed);
-    g_wm_safety_ses.store(cur_ses, std::memory_order_release);
-
-    if (g_cfg.log_path[0] && g_wm_safety_logged.fetch_add(1u, std::memory_order_relaxed) < 4u) {
-        char buf[240];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [TradDiplo] Runtime Mod-Safety Gate: army_trad=%s(%s) navy_trad=%s(%s) defs=%zu",
-                  a_ok ? "SAFE" : "DISABLED", a_ok ? "ok" : bad_army,
-                  n_ok ? "SAFE" : "DISABLED", n_ok ? "ok" : bad_navy, def_cnt);
-        eng::log::AppendLinePath(g_cfg.log_path, buf);
-    }
-    return is_army ? a_ok : n_ok;
-}
-
-template <bool IsArmy>
-void __fastcall Hook_SetTraditionImpl(void* ctry, const int32_t* val) {
-    FnSetTradition orig = IsArmy ? g_orig_wm_set_army_trad : g_orig_wm_set_navy_trad;
-    if (!ctry || !val || g_cfg.verify_mode || !EnsureTraditionSafety(IsArmy)) {
-        orig(ctry, val);
-        return;
-    }
-    auto* cb = reinterpret_cast<uint8_t*>(ctry);
-    const uint8_t   prev_dirty  = cb[eu4::OFF_Ctry_RKDirty];
-    const uintptr_t prev_reason = *reinterpret_cast<const uintptr_t*>(cb + eu4::OFF_Ctry_RKReason);
-
-    orig(ctry, val);
-
-    if (prev_dirty == 0u && cb[eu4::OFF_Ctry_RKDirty] == 1u) {
-        // Guard: if CCountryCachedData is dirty ([cached_data + 0x18] != 0), do NOT suppress!
-        const auto* cd = *reinterpret_cast<const uint8_t* const*>(cb + eu4::OFF_Ctry_CachedData);
-        if (cd && cd[0x18u] != 0u) return;
-
-        if (t_wm_mon_ctry_cur == ctry) {
-            cb[eu4::OFF_Ctry_RKDirty] = 0u;
-            *reinterpret_cast<uintptr_t*>(cb + eu4::OFF_Ctry_RKReason) = prev_reason;
-            SC_HOT_INC(g_wm_trad_rk_elided_mon);
-            return;
-        }
-        const int16_t cid = static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(cb + 0x20u)) >> 32);
-        if (cid >= 0 && static_cast<uint32_t>(cid) < kWmMaxCids) {
-            cb[eu4::OFF_Ctry_RKDirty] = 0u;
-            *reinterpret_cast<uintptr_t*>(cb + eu4::OFF_Ctry_RKReason) = prev_reason;
-            g_wm_trad_cm_dirty[cid].store(1u, std::memory_order_release);
-            SC_HOT_INC(g_wm_trad_rk_elided_daily);
-        }
-    }
-}
-
-void __fastcall M1_FlushTradCalcModIfDirty(void* ctry) {
-    if (!ctry) return;
-    const auto* cb = reinterpret_cast<const uint8_t*>(ctry);
-    const int16_t cid = static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(cb + 0x20u)) >> 32);
-    if (cid < 0 || static_cast<uint32_t>(cid) >= kWmMaxCids) return;
-    if (g_wm_trad_cm_dirty[cid].load(std::memory_order_acquire) == 0u) return;
-    if (g_wm_trad_cm_dirty[cid].exchange(0u, std::memory_order_acq_rel) == 0u) return;
-
-    const char* reason = eu4::RVA_CtryDailyUpd_ReasonStr
-        ? reinterpret_cast<const char*>(g_eu4_base + eu4::RVA_CtryDailyUpd_ReasonStr)
-        : "country.cpp:9210";
-    if (fn_wm_ctry_calc_mod) {
-        fn_wm_ctry_calc_mod(ctry, reason, 0u);
-    }
-    if (fn_wm_cached_data_upd && eu4::OFF_Ctry_CachedData) {
-        void* cd = *reinterpret_cast<void* const*>(cb + eu4::OFF_Ctry_CachedData);
-        if (cd && reinterpret_cast<const uint8_t*>(cd)[0x18u] != 0u) {
-            fn_wm_cached_data_upd(cd, reason);
-        }
-    }
-    g_wm_trad_cm_flushed.fetch_add(1u, std::memory_order_relaxed);
-}
-
-void* EmitM1DailyFlushStub(uintptr_t eu4_base) {
-    auto* buf = reinterpret_cast<uint8_t*>(perf_hook::AllocNearStub(96));
-    if (!buf) return nullptr;
-    size_t n = 0;
-    auto b   = [&](uint8_t v)  { buf[n++] = v; };
-    auto u32 = [&](uint32_t v) { std::memcpy(buf + n, &v, 4); n += 4; };
-    auto u64 = [&](uint64_t v) { std::memcpy(buf + n, &v, 8); n += 8; };
-
-    b(0x49); b(0x8B); b(0x46); b(0x20);
-    b(0x48); b(0xC1); b(0xE8); b(0x20);
-    b(0x48); b(0x0F); b(0xBF); b(0xC0);
-    b(0x3D); u32(kWmMaxCids);
-    const size_t jae_pos = n;
-    b(0x73); b(0x00);
-    b(0x48); b(0xB9); u64(reinterpret_cast<uint64_t>(g_wm_trad_cm_dirty));
-    b(0x80); b(0x3C); b(0x01); b(0x00);
-    const size_t je_pos = n;
-    b(0x74); b(0x00);
-    b(0x49); b(0x8B); b(0xCE);
-    b(0x48); b(0x83); b(0xEC); b(0x20);
-    b(0x48); b(0xB8); u64(reinterpret_cast<uint64_t>(&M1_FlushTradCalcModIfDirty));
-    b(0xFF); b(0xD0);
-    b(0x48); b(0x83); b(0xC4); b(0x20);
-    const size_t skip_pos = n;
-    buf[jae_pos + 1] = static_cast<uint8_t>(skip_pos - (jae_pos + 2));
-    buf[je_pos  + 1] = static_cast<uint8_t>(skip_pos - (je_pos  + 2));
-
-    std::memcpy(buf + n, reinterpret_cast<const void*>(eu4_base + eu4::RVA_CtryDailyUpd_FlushSite), 8u);
-    n += 8u;
-    const uintptr_t res_va = eu4_base + eu4::RVA_CtryDailyUpd_FlushRes;
-    const intptr_t rel = static_cast<intptr_t>(res_va) - static_cast<intptr_t>(reinterpret_cast<uintptr_t>(buf + n + 5));
-    b(0xE9); u32(static_cast<uint32_t>(static_cast<int32_t>(rel)));
-
-    FlushInstructionCache(GetCurrentProcess(), buf, n);
-    return buf;
-}
 
 // LTCG ABI: caller eu4.exe+0x3D5C58 keeps R10 live across 0xA6ADE0; stub clobbers only {RAX,RDX,R8,R9}.
 void* EmitRelHasAllianceStub() {
@@ -449,56 +147,8 @@ done_gov:
     return res;
 }
 
-void NotifyTraditionDiploCalcModRan(const void* ctry) noexcept {
-    if (!ctry) return;
-    const int16_t cid = static_cast<int16_t>(
-        (*reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(ctry) + 0x20u)) >> 32);
-    if (cid >= 0 && static_cast<uint32_t>(cid) < kWmMaxCids) {
-        if (g_wm_trad_cm_dirty[cid].load(std::memory_order_relaxed) != 0u) {
-            g_wm_trad_cm_dirty[cid].store(0u, std::memory_order_release);
-        }
-    }
-}
-
-void NotifyTraditionDiploSessionReset() noexcept {
-    for (uint32_t i = 0; i < kWmMaxCids; ++i) {
-        g_wm_trad_cm_dirty[i].store(0u, std::memory_order_relaxed);
-    }
-    g_wm_safety_ses.store(0u, std::memory_order_release);
-    g_wm_safety_smods.store(0u, std::memory_order_release);
-}
-
 void InitTraditionDiploHooks(uintptr_t eu4_base) {
     if (!eu4_base) return;
-
-    if (eu4::kHookSetArmyTradition.rva && eu4::kHookSetArmyTradition.near_len >= 5u &&
-        eu4::kHookSetNavyTradition.rva && eu4::kHookSetNavyTradition.near_len >= 5u &&
-        eu4::RVA_CtryDailyUpd_FlushSite && eu4::RVA_CtryDailyUpd_FlushRes &&
-        eu4::kHookCountryCalcMod.rva && eu4::RVA_Fn_GetStaticMods &&
-        eu4::OFF_Ctry_RKDirty && eu4::OFF_Ctry_RKReason && eu4::OFF_Ctry_CachedData &&
-        eu4::OFF_StaticMods_ArmyTrad && eu4::OFF_StaticMods_NavyTrad) {
-        fn_wm_ctry_calc_mod   = reinterpret_cast<FnCtryCalcModWm>(eu4_base + eu4::kHookCountryCalcMod.rva);
-        fn_wm_cached_data_upd = eu4::RVA_Fn_CtryCachedDataUpd
-            ? reinterpret_cast<FnCtryCachedDataUpd>(eu4_base + eu4::RVA_Fn_CtryCachedDataUpd)
-            : nullptr;
-        fn_wm_get_static_mods = reinterpret_cast<FnGetStaticModsWm>(eu4_base + eu4::RVA_Fn_GetStaticMods);
-
-        const uint8_t* fsite = reinterpret_cast<const uint8_t*>(eu4_base + eu4::RVA_CtryDailyUpd_FlushSite);
-        if (fsite[0] == 0x41u && fsite[1] == 0x80u && fsite[2] == 0xBEu && fsite[7] == 0x00u) {
-            void* stub = EmitM1DailyFlushStub(eu4_base);
-            if (stub) {
-                perf_hook::PatchTransaction txn(false);
-                const bool h_flush = perf_hook::InstallRawNear5Jump(
-                    "M1_DailyTradFlush", eu4_base + eu4::RVA_CtryDailyUpd_FlushSite, fsite, 8u, stub);
-                const bool h_army = h_flush && InstallHookSpec(
-                    eu4::kHookSetArmyTradition, &Hook_SetTraditionImpl<true>, &g_orig_wm_set_army_trad);
-                const bool h_navy = h_army && InstallHookSpec(
-                    eu4::kHookSetNavyTradition, &Hook_SetTraditionImpl<false>, &g_orig_wm_set_navy_trad);
-                g_wm_m1_installed = (h_flush && h_army && h_navy);
-                if (g_wm_m1_installed) txn.Commit();
-            }
-        }
-    }
 
     if (eu4::kHookRelHasAlliance.rva && eu4::kHookRelHasAlliance.near_len >= 5u) {
         void* stub = EmitRelHasAllianceStub();
@@ -522,8 +172,7 @@ void InitTraditionDiploHooks(uintptr_t eu4_base) {
 
     if (g_cfg.log_path[0]) {
         char buf[260];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [TradDiplo] TradHerd=%s HasAlliance=%s DiploMon=%s GovAttr7B=%s",
-                  g_wm_m1_installed ? "OK" : "OFF",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [TradDiplo] TradHerd=OFF HasAlliance=%s DiploMon=%s GovAttr7B=%s",
                   g_wm_alliance_installed ? "OK" : "OFF",
                   g_wm_diplo_mon_installed ? "OK" : "OFF",
                   g_wm_gov_attr_installed ? "OK" : "OFF");
@@ -532,7 +181,6 @@ void InitTraditionDiploHooks(uintptr_t eu4_base) {
 }
 
 void ShutdownTraditionDiploHooks(bool) {
-    g_wm_m1_installed        = false;
     g_wm_alliance_installed  = false;
     g_wm_diplo_mon_installed = false;
     g_wm_gov_attr_installed  = false;

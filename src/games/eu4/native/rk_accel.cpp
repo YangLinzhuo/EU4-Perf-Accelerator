@@ -1892,60 +1892,92 @@ struct StubEmit {
     }
 };
 
-void EmitPushDirtyRing(StubEmit& e, DirtyProvRing* ring, std::atomic<bool>* dirty_flag) {
+__forceinline void PushDirtyProvRing(DirtyProvRing* ring, std::atomic<bool>* dirty_flag, uintptr_t prov) noexcept {
     if (ring) {
-        e.b(0x49); e.b(0xBA); e.u64(reinterpret_cast<uint64_t>(ring));
-        e.b(0xB8); e.u32(1u);
-        e.b(0xF0); e.b(0x41); e.b(0x0F); e.b(0xC1); e.b(0x42); e.b(0x04);
-        e.b(0x3D); e.u32(DirtyProvRing::kCap);
-        e.b(0x73); e.b(0x07);
-        e.b(0x49); e.b(0x89); e.b(0x4C); e.b(0xC2); e.b(0x08);
-        e.b(0xEB); e.b(0x07);
-        e.b(0x41); e.b(0xC7); e.b(0x02); e.u32(1u);
+        const uint32_t idx = ring->count.fetch_add(1u, std::memory_order_acq_rel);
+        if (idx < DirtyProvRing::kCap) {
+            ring->provs[idx] = prov;
+        } else {
+            ring->full_rebuild.store(1u, std::memory_order_release);
+        }
     }
     if (dirty_flag) {
-        e.b(0x49); e.b(0xBA); e.u64(reinterpret_cast<uint64_t>(dirty_flag));
-        e.b(0x41); e.b(0xC6); e.b(0x02); e.b(0x01);
+        dirty_flag->store(true, std::memory_order_release);
     }
 }
 
-void* EmitDirtyRingTailStub(uintptr_t target_addr, const unsigned char* orig_bytes, size_t near_len,
-                            DirtyProvRing* ring1, std::atomic<bool>* dirty1,
-                            DirtyProvRing* ring2 = nullptr, std::atomic<bool>* dirty2 = nullptr,
-                            std::atomic<uint64_t>* seq_bump = nullptr) {
-    static_assert(sizeof(std::atomic<bool>) == 1, "dirty_flag must be 1 byte");
-    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(256));
-    if (!buf) return nullptr;
-    StubEmit e{buf, 0};
+using FnDirtyMut4 = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t);
+using FnDirtyMut5 = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-    e.b(0x50);
-    e.b(0x41); e.b(0x52);
-    EmitPushDirtyRing(e, ring1, dirty1);
-    if (ring2 || dirty2) {
-        EmitPushDirtyRing(e, ring2, dirty2);
-    }
-    if (seq_bump) {
-        e.b(0x49); e.b(0xBA); e.u64(reinterpret_cast<uint64_t>(seq_bump));
-        e.b(0xF0); e.b(0x49); e.b(0xFF); e.b(0x02);
-    }
-    e.b(0x41); e.b(0x5A);
-    e.b(0x58);
-    for (size_t i = 0; i < near_len; ++i) e.b(orig_bytes[i]);
-    e.jmp_rel32(target_addr + near_len);
+enum DirtyMutSlot : int {
+    kMutSetOwner = 0,
+    kMutSetOwner2,
+    kMutSetOwner3,
+    kMutSetReligion,
+    kMutAddCore,
+    kMutRemCore,
+    kMutXferClaim,
+    kMutAddClaim,
+    kMutRemClaim,
+    kMutCount
+};
 
-    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
-    return buf;
+struct DirtyMutBinding {
+    void*                  orig     = nullptr;
+    DirtyProvRing*         ring1    = nullptr;
+    std::atomic<bool>*     dirty1   = nullptr;
+    DirtyProvRing*         ring2    = nullptr;
+    std::atomic<bool>*     dirty2   = nullptr;
+    std::atomic<uint64_t>* seq_bump = nullptr;
+};
+
+DirtyMutBinding g_dirty_mut_bind[kMutCount]{};
+
+__forceinline void NotifyDirtyMut(const DirtyMutBinding& b, uintptr_t prov) noexcept {
+    PushDirtyProvRing(b.ring1, b.dirty1, prov);
+    if (b.ring2 || b.dirty2) {
+        PushDirtyProvRing(b.ring2, b.dirty2, prov);
+    }
+    if (b.seq_bump) {
+        b.seq_bump->fetch_add(1u, std::memory_order_acq_rel);
+    }
 }
 
+template <int Slot>
+uint64_t __fastcall DetourDirtyMut4(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    const auto& b = g_dirty_mut_bind[Slot];
+    NotifyDirtyMut(b, static_cast<uintptr_t>(a1));
+    const uint64_t ret = reinterpret_cast<FnDirtyMut4>(b.orig)(a1, a2, a3, a4);
+    NotifyDirtyMut(b, static_cast<uintptr_t>(a1));
+    return ret;
+}
+
+template <int Slot>
+uint64_t __fastcall DetourDirtyMut5(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    const auto& b = g_dirty_mut_bind[Slot];
+    NotifyDirtyMut(b, static_cast<uintptr_t>(a1));
+    const uint64_t ret = reinterpret_cast<FnDirtyMut5>(b.orig)(a1, a2, a3, a4, a5);
+    NotifyDirtyMut(b, static_cast<uintptr_t>(a1));
+    return ret;
+}
+
+template <int Slot, bool Is5Arg>
 bool InstallDirtyMutatorHook(uintptr_t eu4_base, const eu4::HookSpec& spec,
                              DirtyProvRing* ring1, std::atomic<bool>* dirty1,
                              DirtyProvRing* ring2 = nullptr, std::atomic<bool>* dirty2 = nullptr,
                              std::atomic<uint64_t>* seq_bump = nullptr) {
     if (spec.rva == 0 || spec.near_len < 5u) return false;
-    void* stub = EmitDirtyRingTailStub(eu4_base + spec.rva, spec.prologue, spec.near_len,
-                                       ring1, dirty1, ring2, dirty2, seq_bump);
-    if (!stub) return false;
-    return perf_hook::InstallRawNear5Jump(spec.name, eu4_base + spec.rva, spec.prologue, spec.near_len, stub);
+    auto& b = g_dirty_mut_bind[Slot];
+    b.orig     = nullptr;
+    b.ring1    = ring1;
+    b.dirty1   = dirty1;
+    b.ring2    = ring2;
+    b.dirty2   = dirty2;
+    b.seq_bump = seq_bump;
+    void* detour = Is5Arg ? reinterpret_cast<void*>(&DetourDirtyMut5<Slot>)
+                          : reinterpret_cast<void*>(&DetourDirtyMut4<Slot>);
+    return perf_hook::InstallHookNear5(spec.name, eu4_base + spec.rva, spec.prologue,
+                                       spec.len, spec.near_len, detour, &b.orig);
 }
 
 void* EmitRkFastMidStub(uintptr_t eu4_base) {
@@ -2795,6 +2827,9 @@ const uintptr_t*            g_n5_compact_beg       = nullptr;
 const uintptr_t*            g_n5_compact_end       = nullptr;
 uint64_t                    g_n5_compact_relig_gen = ~0ULL;
 uint64_t                    g_n5_compact_session   = 0;
+uint64_t                    g_n5_compact_own_ep    = ~0ULL;
+uint32_t                    g_n5_compact_mil_ep    = ~0u;
+uint32_t                    g_n5_compact_glob_ep   = ~0u;
 
 void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, const uintptr_t* active_end) {
     if (!self_c || !active_beg || active_end <= active_beg) return;
@@ -2810,13 +2845,17 @@ void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, co
 
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     int32_t cur_date = gs ? *reinterpret_cast<const int32_t*>(gs + eu4::OFF_GameState_Date) : 0;
-    const uint64_t rgen = g_relig_gen.load(std::memory_order_acquire) ^ (g_relig_rebuilds * 0x9E3779B97F4A7C15ULL);
-    const uint64_t ses  = eu4_simcache::GetSessionEpoch();
-    const bool rdirty   = g_relig_dirty.load(std::memory_order_acquire);
+    const uint64_t rgen    = g_relig_gen.load(std::memory_order_acquire) ^ (g_relig_rebuilds * 0x9E3779B97F4A7C15ULL);
+    const uint64_t ses     = eu4_simcache::GetSessionEpoch();
+    const uint64_t own_ep  = eu4_simcache::GetProvOwnerEpoch();
+    const uint32_t mil_ep  = eu4_simcache::GetMilEpoch();
+    const uint32_t glob_ep = eu4_simcache::GetGlobalEpoch();
+    const bool rdirty      = g_relig_dirty.load(std::memory_order_acquire);
 
     if (rdirty || cur_date != g_n5_compact_date || active_beg != g_n5_compact_beg ||
         active_end != g_n5_compact_end || rgen != g_n5_compact_relig_gen ||
-        ses != g_n5_compact_session) {
+        ses != g_n5_compact_session || own_ep != g_n5_compact_own_ep ||
+        mil_ep != g_n5_compact_mil_ep || glob_ep != g_n5_compact_glob_ep) {
         const int32_t excl0 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl0);
         const int32_t excl1 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl1);
         const int32_t excl2 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl2);
@@ -2849,6 +2888,9 @@ void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, co
         g_n5_compact_end       = active_end;
         g_n5_compact_relig_gen = rgen;
         g_n5_compact_session   = ses;
+        g_n5_compact_own_ep    = own_ep;
+        g_n5_compact_mil_ep    = mil_ep;
+        g_n5_compact_glob_ep   = glob_ep;
     }
 
     const uintptr_t rel_base = *reinterpret_cast<const uintptr_t*>(self_c + 0x1510);
@@ -3362,15 +3404,15 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                              eu4::kHookProvRemClaim.prologue, eu4::kHookProvRemClaim.len);
         if (dpre) {
             perf_hook::PatchTransaction txn(false);
-            dirty_hooks_ok = InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner,   &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner2,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner3,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion,&g_relig_ring, &g_relig_dirty) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddCore,    &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemCore,    &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvXferClaim,  &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq);
+            dirty_hooks_ok = InstallDirtyMutatorHook<kMutSetOwner,    false>(eu4_base, eu4::kHookProvSetOwner,   &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
+                             InstallDirtyMutatorHook<kMutSetOwner2,   false>(eu4_base, eu4::kHookProvSetOwner2,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
+                             InstallDirtyMutatorHook<kMutSetOwner3,   false>(eu4_base, eu4::kHookProvSetOwner3,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
+                             InstallDirtyMutatorHook<kMutSetReligion, false>(eu4_base, eu4::kHookProvSetReligion,&g_relig_ring, &g_relig_dirty) &&
+                             InstallDirtyMutatorHook<kMutAddCore,     true >(eu4_base, eu4::kHookProvAddCore,    &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook<kMutRemCore,     false>(eu4_base, eu4::kHookProvRemCore,    &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook<kMutXferClaim,   false>(eu4_base, eu4::kHookProvXferClaim,  &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook<kMutAddClaim,    true >(eu4_base, eu4::kHookProvAddClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook<kMutRemClaim,    false>(eu4_base, eu4::kHookProvRemClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq);
             if (dirty_hooks_ok) {
                 txn.Commit();
                 eu4_simcache::RegisterProvOwnerCounter(&g_prov_owner_seq);
@@ -3727,6 +3769,9 @@ void InvalidateStaticMap() {
     g_n5_compact_date = static_cast<int32_t>(0x80000000u);
     g_n5_compact_relig_gen = ~0ULL;
     g_n5_compact_session = 0;
+    g_n5_compact_own_ep = ~0ULL;
+    g_n5_compact_mil_ep = ~0u;
+    g_n5_compact_glob_ep = ~0u;
     g_rk_slots_date = static_cast<int32_t>(0x80000000u);
     g_rk_slots_beg = nullptr;
     g_rk_slots_end = nullptr;

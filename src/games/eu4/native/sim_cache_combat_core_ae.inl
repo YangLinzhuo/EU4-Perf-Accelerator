@@ -7,11 +7,6 @@ using FnWnCalcUnitTypeStr     = int32_t*(__fastcall*)(int32_t* out_ptr, void* ct
 using FnWnGetLastCoreActivity = int32_t*(__fastcall*)(void* prov, int32_t* out, void* hist_node,
                                                       uint64_t country_tag, const int32_t* min_date_ptr,
                                                       int32_t* in_out_best);
-using FnWnCalcAE              = int32_t*(__fastcall*)(void* actor_ctry, int32_t* out_ae,
-                                                      const int32_t* base_ae_ptr, void* prov,
-                                                      uint8_t flag, void* tooltip,
-                                                      uint64_t target_tag, void* explicit_cache);
-using FnWnEtsLookup           = void**(__fastcall*)(void* ets_obj, uint8_t* out_exists);
 
 FnWnRebelShortCircuit   g_orig_wn_rebel_sc       = nullptr;
 FnWnCalcTotalUnrest     fn_wn_calc_total_unrest  = nullptr;
@@ -20,14 +15,11 @@ FnWnHreEmperorAccess    g_orig_wn_hre_access     = nullptr;
 FnWnHasMilAccessOv      g_orig_wn_has_mil_acc_ov = nullptr;
 FnWnCalcUnitTypeStr     g_orig_wn_calc_unit_str  = nullptr;
 FnWnGetLastCoreActivity g_orig_wn_get_last_core  = nullptr;
-FnWnCalcAE              g_orig_wn_calc_ae        = nullptr;
-FnWnEtsLookup           fn_wn_ets_lookup         = nullptr;
 
 std::atomic<bool> g_wn_rebel_sc_installed{false};
 std::atomic<bool> g_wn_hre_memo_installed{false};
 std::atomic<bool> g_wn_unit_str_installed{false};
 std::atomic<bool> g_wn_core_act_installed{false};
-std::atomic<bool> g_wn_calc_ae_installed{false};
 
 alignas(64) std::atomic<uint64_t> g_wn_rebel_sc_skips{0};
 alignas(64) std::atomic<uint64_t> g_wn_hre_memo_hits{0};
@@ -370,141 +362,6 @@ int32_t* __fastcall Hook_WnGetLastCoreActivity(void* prov, int32_t* out, void* h
     return ret;
 }
 
-struct CalcAeKey {
-    uintptr_t ae_cache   = 0;
-    uintptr_t cache_head = 0;
-    uint64_t  key7       = 0;
-    uint64_t  base_date  = 0;
-    uint64_t  gep_ses    = 0;
-    uint64_t  mil_cmg    = 0;
-    uint64_t  own_ep     = 0;
-    bool operator==(const CalcAeKey& o) const noexcept {
-        return ae_cache == o.ae_cache && cache_head == o.cache_head &&
-               key7 == o.key7 && base_date == o.base_date && gep_ses == o.gep_ses &&
-               mil_cmg == o.mil_cmg && own_ep == o.own_ep;
-    }
-};
-constexpr uint32_t kWnCalcAeSlots = 32768u;
-struct alignas(64) CalcAeSlot {
-    std::atomic<uint32_t> seq{0};
-    int32_t   val = 0;
-    CalcAeKey key{};
-};
-static_assert(sizeof(CalcAeSlot) == 64, "CalcAeSlot must fit in one 64B cache line");
-std::atomic<CalcAeSlot*> g_wn_calc_ae_ring{nullptr};
-
-__forceinline uint32_t HashCalcAeKey(const CalcAeKey& k) noexcept {
-    uint64_t h = k.key7 ^ (k.base_date * 0x9E3779B97F4A7C15ULL) ^ (k.cache_head >> 4);
-    h ^= (h >> 33);
-    h *= 0xFF51AFD7ED558CCDULL;
-    h ^= (h >> 33);
-    return static_cast<uint32_t>(h) & (kWnCalcAeSlots - 1u);
-}
-
-int32_t* __fastcall Hook_WnCalcAE(void* actor_ctry, int32_t* out_ae,
-                                  const int32_t* base_ae_ptr, void* prov,
-                                  uint8_t flag, void* tooltip,
-                                  uint64_t target_tag, void* explicit_cache) {
-    CalcAeSlot* ring = g_wn_calc_ae_installed.load(std::memory_order_acquire)
-        ? g_wn_calc_ae_ring.load(std::memory_order_acquire)
-        : nullptr;
-    if (tooltip != nullptr || !actor_ctry || !out_ae || !base_ae_ptr || !prov || !ring) {
-        return g_orig_wn_calc_ae(actor_ctry, out_ae, base_ae_ptr, prov, flag, tooltip, target_tag, explicit_cache);
-    }
-    const int32_t base_ae = *base_ae_ptr;
-    if (base_ae <= 0) {
-        *out_ae = 0;
-        return out_ae;
-    }
-    void* ae_cache = explicit_cache;
-    if (!ae_cache && fn_wn_ets_lookup && eu4::RVA_g_AeCacheEts) {
-        uint8_t exists = 0u;
-        void** slot = fn_wn_ets_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_AeCacheEts), &exists);
-        ae_cache = slot ? *slot : nullptr;
-    }
-    if (!ae_cache) {
-        return g_orig_wn_calc_ae(actor_ctry, out_ae, base_ae_ptr, prov, flag, tooltip, target_tag, explicit_cache);
-    }
-
-    const auto* aec_b = reinterpret_cast<const uint8_t*>(ae_cache);
-    const uintptr_t cache_head = *reinterpret_cast<const uintptr_t*>(aec_b + 0x08u);
-    const uint64_t  map_sz     = *reinterpret_cast<const uint64_t*>(aec_b + 0x10u);
-    if (!cache_head) {
-        return g_orig_wn_calc_ae(actor_ctry, out_ae, base_ae_ptr, prov, flag, tooltip, target_tag, explicit_cache);
-    }
-    const uint16_t actor_cid  = *reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(actor_ctry) + 0x24u);
-    const uint16_t target_cid = static_cast<uint16_t>(target_tag >> 32);
-    const uint16_t prov_id    = *reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(prov) + 0x20u);
-    const uint64_t key7       = static_cast<uint64_t>(actor_cid) |
-                                (static_cast<uint64_t>(target_cid) << 16) |
-                                (static_cast<uint64_t>(prov_id) << 32) |
-                                (static_cast<uint64_t>(flag) << 48);
-
-    const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
-    const int32_t  cur_date = gs ? *reinterpret_cast<const int32_t*>(gs + eu4::OFF_GameState_Date) : -1;
-    const uint32_t gep      = g_global_epoch.load(std::memory_order_acquire);
-    const uint32_t ses      = static_cast<uint32_t>(g_session_epoch.load(std::memory_order_acquire));
-    const uint32_t mil_ep   = g_mil_epoch.load(std::memory_order_acquire);
-    const uint32_t cmg      = g_country_mod_global_bump.load(std::memory_order_acquire);
-    const uint64_t own_ep   = GetCombinedProvOwnerEpoch();
-
-    CalcAeKey key{};
-    key.ae_cache   = reinterpret_cast<uintptr_t>(ae_cache);
-    key.cache_head = cache_head;
-    key.key7       = key7;
-    key.base_date  = static_cast<uint64_t>(static_cast<uint32_t>(base_ae)) |
-                     (static_cast<uint64_t>(static_cast<uint32_t>(cur_date)) << 32);
-    key.gep_ses    = static_cast<uint64_t>(gep) | (static_cast<uint64_t>(ses) << 32);
-    key.mil_cmg    = (static_cast<uint64_t>(mil_ep) << 32) | static_cast<uint64_t>(cmg);
-    key.own_ep     = own_ep;
-
-    const uint32_t idx = HashCalcAeKey(key);
-    CalcAeSlot& sl = ring[idx];
-
-    // ABA guard: an empty vanilla unordered_map (map_sz == 0) can NEVER hold cached AE!
-    if (map_sz > 0ULL) {
-        const uint32_t s1 = sl.seq.load(std::memory_order_acquire);
-        if ((s1 & 1u) == 0u && s1 != 0u) {
-            const CalcAeKey rk = sl.key;
-            const int32_t rv = sl.val;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (sl.seq.load(std::memory_order_relaxed) == s1 && rk == key) {
-                if (g_cfg.verify_mode) {
-                    int32_t orig_v = 0;
-                    g_orig_wn_calc_ae(actor_ctry, &orig_v, base_ae_ptr, prov, flag, tooltip, target_tag, explicit_cache);
-                    if (orig_v != rv) {
-                        LogSimVerifyMismatch(g_wn_mismatches, 1u,
-                            "WN_CalcAE a=%u t=%u p=%u fast=%d orig=%d", actor_cid, target_cid, prov_id, rv, orig_v);
-                    }
-                    *out_ae = orig_v;
-                    return out_ae;
-                }
-                SC_HOT_INC(g_wn_calc_ae_hits);
-                *out_ae = rv;
-                return out_ae;
-            }
-        }
-    }
-
-    int32_t* ret = g_orig_wn_calc_ae(actor_ctry, out_ae, base_ae_ptr, prov, flag, tooltip, target_tag, explicit_cache);
-    const int32_t res_val = *out_ae;
-    if (*reinterpret_cast<const uintptr_t*>(aec_b + 0x08u) == cache_head &&
-        *reinterpret_cast<const uint64_t*>(aec_b + 0x10u) > 0ULL &&
-        g_global_epoch.load(std::memory_order_acquire) == gep &&
-        static_cast<uint32_t>(g_session_epoch.load(std::memory_order_acquire)) == ses &&
-        g_mil_epoch.load(std::memory_order_acquire) == mil_ep &&
-        g_country_mod_global_bump.load(std::memory_order_acquire) == cmg &&
-        GetCombinedProvOwnerEpoch() == own_ep) {
-        uint32_t exp = sl.seq.load(std::memory_order_relaxed) & ~1u;
-        if (sl.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acq_rel)) {
-            sl.key = key;
-            sl.val = res_val;
-            sl.seq.store(exp + 2u, std::memory_order_release);
-        }
-    }
-    return ret;
-}
-
 void InitCombatCoreAeHooks(uintptr_t eu4_base) {
     if (eu4::kHookRebelShortCircuit.rva && eu4::kHookRebelShortCircuit.near_len >= 5u &&
         eu4::RVA_Fn_CalcTotalUnrest && eu4::RVA_Fn_RebelAddA85650) {
@@ -542,25 +399,13 @@ void InitCombatCoreAeHooks(uintptr_t eu4_base) {
             std::memory_order_release);
     }
 
-    if (eu4::kHookCalcAggressiveExp.rva && eu4::kHookCalcAggressiveExp.near_len >= 5u &&
-        eu4::kHookEtsTableLookup.rva && eu4::RVA_g_AeCacheEts) {
-        fn_wn_ets_lookup = reinterpret_cast<FnWnEtsLookup>(eu4_base + eu4::kHookEtsTableLookup.rva);
-        if (!g_wn_calc_ae_ring.load(std::memory_order_acquire)) {
-            g_wn_calc_ae_ring.store(new CalcAeSlot[kWnCalcAeSlots](), std::memory_order_release);
-        }
-        g_wn_calc_ae_installed.store(
-            InstallHookSpec(eu4::kHookCalcAggressiveExp, &Hook_WnCalcAE, &g_orig_wn_calc_ae),
-            std::memory_order_release);
-    }
-
     if (g_cfg.log_path[0]) {
         char buf[360];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [CombatCoreAE] RebelSC=%s HreMemo=%s UnitStr=%s CoreAct=%s CalcAE=%s",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [CombatCoreAE] RebelSC=%s HreMemo=%s UnitStr=%s CoreAct=%s CalcAE=OFF",
                   g_wn_rebel_sc_installed.load(std::memory_order_relaxed) ? "OK" : "OFF",
                   g_wn_hre_memo_installed.load(std::memory_order_relaxed) ? "OK" : "OFF",
                   g_wn_unit_str_installed.load(std::memory_order_relaxed) ? "OK" : "OFF",
-                  g_wn_core_act_installed.load(std::memory_order_relaxed) ? "OK" : "OFF",
-                  g_wn_calc_ae_installed.load(std::memory_order_relaxed)  ? "OK" : "OFF");
+                  g_wn_core_act_installed.load(std::memory_order_relaxed) ? "OK" : "OFF");
         eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 }
@@ -570,13 +415,10 @@ void ShutdownCombatCoreAeHooks(bool process_terminating) {
     g_wn_hre_memo_installed.store(false, std::memory_order_release);
     g_wn_unit_str_installed.store(false, std::memory_order_release);
     g_wn_core_act_installed.store(false, std::memory_order_release);
-    g_wn_calc_ae_installed.store(false, std::memory_order_release);
     if (!process_terminating) {
         UnitTypeStrSlot* u = g_wn_unit_str_ring.exchange(nullptr, std::memory_order_acq_rel);
         LastCoreActSlot* c = g_wn_core_act_ring.exchange(nullptr, std::memory_order_acq_rel);
-        CalcAeSlot*      a = g_wn_calc_ae_ring.exchange(nullptr, std::memory_order_acq_rel);
         delete[] u;
         delete[] c;
-        delete[] a;
     }
 }

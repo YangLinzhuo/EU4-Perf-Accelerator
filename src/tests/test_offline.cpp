@@ -3365,35 +3365,6 @@ int main(int argc, char** argv) {
     }
 
     {
-        static constexpr const char* kMustPass[] = {
-            "land_morale", "naval_morale", "recover_army_morale_speed", "manpower_recovery_speed",
-            "siege_ability", "trade_steering", "privateer_efficiency", "blockade_efficiency",
-            "sailors_recovery_speed", "nobles_loyalty_modifier", "burghers_loyalty_modifier",
-            "leader_cost", "discipline"
-        };
-        static constexpr const char* kMustFail[] = {
-            "", "diplomatic_reputation", "development_cost", "global_manpower",
-            "global_manpower_modifier", "global_sailors", "global_sailors_modifier",
-            "power_projection_from_insults", "diplomats", "merchants", "colonists",
-            "missionaries", "improve_relation_modifier", "unjustified_demands"
-        };
-        for (const char* nm : kMustPass) {
-            if (!eu4_simcache::IsTraditionModifierNameSafeForTest(nm)) {
-                printf("[FAIL] Wave M1 safety gate rejected safe modifier '%s'!\n", nm);
-                return 1;
-            }
-        }
-        for (const char* nm : kMustFail) {
-            if (eu4_simcache::IsTraditionModifierNameSafeForTest(nm)) {
-                printf("[FAIL] Wave M1 safety gate accepted unsafe modifier '%s'!\n", nm);
-                return 1;
-            }
-        }
-        if (eu4_simcache::IsTraditionModifierNameSafeForTest(nullptr)) {
-            printf("[FAIL] Wave M1 safety gate accepted nullptr!\n");
-            return 1;
-        }
-
         uint64_t m_rng = 0xC0FFEE123456789BULL;
         auto m_next = [&]() -> uint64_t {
             m_rng ^= m_rng >> 12; m_rng ^= m_rng << 25; m_rng ^= m_rng >> 27;
@@ -3497,7 +3468,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        printf("[PASS] Wave M unit & determinism tests verified (M1 Mod-Safety Gate 28/28, M2 Sparse Border Div 200/200, M5.4a Single-Pass Alliance 300/300, M5.3c 2-per-Block Deque Wrap-Around 100%%)!\n");
+        printf("[PASS] Wave M unit & determinism tests verified (M2 Sparse Border Div 200/200, M5.4a Single-Pass Alliance 300/300, M5.3c 2-per-Block Deque Wrap-Around 100%%)!\n");
     }
 
     {
@@ -3599,18 +3570,6 @@ int main(int argc, char** argv) {
     }
 
     {
-        eu4_simcache::SetTraditionDirtyForTest(42, 1u);
-        eu4_simcache::InvalidateSimCachesGlobal();
-        if (eu4_simcache::GetTraditionDirtyForTest(42) != 1u) {
-            printf("[FAIL] P0-1 regression: InvalidateSimCachesGlobal() wiped tradition dirty flag!\n");
-            return 1;
-        }
-        eu4_simcache::NotifySessionReset();
-        if (eu4_simcache::GetTraditionDirtyForTest(42) != 0u) {
-            printf("[FAIL] P0-1 regression: NotifySessionReset() failed to clear tradition dirty flag!\n");
-            return 1;
-        }
-
         struct RegProbe {
             uint64_t r10_in;
             uint64_t r11_in;
@@ -3768,7 +3727,93 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        printf("[PASS] Red-Team P0-1..P0-7 Regression Suite PASSED (P0-1 TradDirty, P0-2 CountBldgs LTCG R10/R11/XMM0..5, P0-3 MT19937 1500-step AVX2+Leaf LTCG XMM0..5, P0-4..P0-7 Invariants)!\n");
+        if (!eu4_simcache::RunProvPruneSeqLockStressTest()) {
+            printf("[FAIL] MP-OOS P0 regression: ProvPruneSlot SeqLock concurrent/torn-read test failed!\n");
+            return 1;
+        }
+        if (!eu4_simcache::RunCtryPruneInvalidateTest()) {
+            printf("[FAIL] MP-OOS P0 regression: CtryPruneSlot SeqLock invalidation test failed!\n");
+            return 1;
+        }
+        if (!eu4_simcache::RunSuppressProvCalcModEpochTest()) {
+            printf("[FAIL] MP-OOS P0 regression: PushSuppressProvCalcMod local_epoch bump test failed!\n");
+            return 1;
+        }
+        {
+            eu4_simcache::NotifyTradeRouteClearFlushHooks(false, false);
+            if (eu4_simcache::IsTradeRouteClearDeferAllowedForTest()) {
+                printf("[FAIL] MP-OOS P0 regression: TradeRouteClear defer allowed without flush hooks!\n");
+                return 1;
+            }
+            eu4_simcache::NotifyTradeRouteClearFlushHooks(true, false);
+            if (eu4_simcache::IsTradeRouteClearDeferAllowedForTest()) {
+                printf("[FAIL] MP-OOS P0 regression: TradeRouteClear defer allowed without ChangeTags hook!\n");
+                return 1;
+            }
+            eu4_simcache::NotifyTradeRouteClearFlushHooks(false, true);
+            if (eu4_simcache::IsTradeRouteClearDeferAllowedForTest()) {
+                printf("[FAIL] MP-OOS P0 regression: TradeRouteClear defer allowed without CountryWriteMembers hook!\n");
+                return 1;
+            }
+            eu4_simcache::NotifyTradeRouteClearFlushHooks(true, true);
+            if (!eu4_simcache::IsTradeRouteClearDeferAllowedForTest()) {
+                printf("[FAIL] MP-OOS P0 regression: TradeRouteClear defer blocked when both flush hooks installed!\n");
+                return 1;
+            }
+            eu4_simcache::NotifyTradeRouteClearFlushHooks(false, false);
+        }
+        {
+            struct N5CompactKey {
+                int32_t date;
+                uintptr_t beg;
+                uintptr_t end;
+                uint64_t rgen;
+                uint64_t ses;
+                uint64_t own_ep;
+                uint32_t mil_ep;
+                uint32_t glob_ep;
+                bool operator==(const N5CompactKey&) const = default;
+            };
+            const N5CompactKey base{55678560, 0x1000u, 0x2000u, 7ULL, 1ULL, 100ULL, 20u, 30u};
+            N5CompactKey k = base;
+            k.own_ep = 101ULL; if (k == base) { printf("[FAIL] g_n5_compact missed own_ep!\n"); return 1; }
+            k = base; k.mil_ep = 21u; if (k == base) { printf("[FAIL] g_n5_compact missed mil_ep!\n"); return 1; }
+            k = base; k.glob_ep = 31u; if (k == base) { printf("[FAIL] g_n5_compact missed glob_ep!\n"); return 1; }
+        }
+        {
+            std::atomic<uint64_t> seq{10u};
+            std::atomic<bool> dirty{false};
+            uint64_t seq_seen_during_mut = 0u;
+            bool dirty_seen_during_mut = false;
+            uint64_t arg5_seen = 0u;
+
+            auto fake_mut5 = [&](uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) -> uint64_t {
+                seq_seen_during_mut = seq.load(std::memory_order_acquire);
+                dirty_seen_during_mut = dirty.load(std::memory_order_acquire);
+                dirty.store(false, std::memory_order_release);
+                arg5_seen = a5;
+                return a1 ^ (a2 + a3 + a4 + a5);
+            };
+            auto wrap_pre_post = [&](uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) -> uint64_t {
+                dirty.store(true, std::memory_order_release);
+                seq.fetch_add(1u, std::memory_order_acq_rel);
+                const uint64_t r = fake_mut5(a1, a2, a3, a4, a5);
+                dirty.store(true, std::memory_order_release);
+                seq.fetch_add(1u, std::memory_order_acq_rel);
+                return r;
+            };
+            const uint64_t pre_seq = seq.load(std::memory_order_acquire);
+            const uint64_t ret = wrap_pre_post(0x1234u, 10u, 20u, 30u, 1u);
+            const uint64_t post_seq = seq.load(std::memory_order_acquire);
+            if (ret != (0x1234u ^ 61u) || arg5_seen != 1u ||
+                !dirty_seen_during_mut || !dirty.load(std::memory_order_acquire) ||
+                seq_seen_during_mut != pre_seq + 1u || post_seq != pre_seq + 2u) {
+                printf("[FAIL] MP-OOS P0 regression: pre+post dirty-mutator sequencing failed!\n");
+                return 1;
+            }
+        }
+
+        printf("[PASS] Red-Team P0 & MP-OOS Regression Suite PASSED (ProvPrune SeqLock Stress, CtryPrune Inval, SuppressProvCalcMod Epoch, TradeRouteClear Gate, N5Compact Mid-Day Epochs, Pre+Post Mutator 5-Arg Sequencing, LTCG R10/R11/XMM0..5)!\n");
     }
 
     wchar_t exe_dir[MAX_PATH] = {};

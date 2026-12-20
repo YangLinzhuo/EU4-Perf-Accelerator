@@ -76,6 +76,7 @@ uint64_t __fastcall DetourFallbackDailyUpdate(uint64_t gs, uint64_t a2, uint64_t
 }
 
 uint64_t __fastcall DetourFallbackChangeTags(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    eu4_simcache::FlushDeferredTradeRouteClearAll();
     uint64_t r = g_orig_fallback_change_tags(a1, a2, a3, a4);
     eu4_rk::MarkWorldReligDirty();
     eu4_simcache::NotifyProvOwnerMutated();

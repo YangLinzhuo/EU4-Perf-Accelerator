@@ -529,6 +529,21 @@ struct alignas(64) CtryPruneSlot {
 constexpr uint32_t kWave1MaxCountries = 4096u;
 CtryPruneSlot g_ctry_prune_slots[kWave1MaxCountries]{};
 
+void InvalidateCtryPruneSlotByCid(int16_t cid) noexcept {
+    if (cid < 0 || static_cast<uint32_t>(cid) >= kWave1MaxCountries) return;
+    CtryPruneSlot& sl = g_ctry_prune_slots[cid];
+    uint32_t exp = sl.seq.load(std::memory_order_relaxed) & ~1u;
+    for (;;) {
+        if (sl.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            sl.cached_ses = 0ULL;
+            sl.seq.store(exp + 2u, std::memory_order_release);
+            return;
+        }
+        _mm_pause();
+        exp &= ~1u;
+    }
+}
+
 __forceinline void DestroyMsvcStdFunction(void* fn_obj) {
     auto** impl_slot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(fn_obj) + 0x38u);
     void* impl = *impl_slot;
@@ -635,11 +650,7 @@ void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
             DestroyMsvcStdFunction(std_fn_pred);
             return;
         }
-        if ((expected_sq & 1u) == 0u &&
-            sl.seq.compare_exchange_strong(expected_sq, expected_sq + 1u, std::memory_order_acq_rel)) {
-            sl.cached_ses = 0ULL;
-            sl.seq.store(expected_sq + 2u, std::memory_order_release);
-        }
+        InvalidateCtryPruneSlotByCid(static_cast<int16_t>(cid));
     }
 
     NotifyCtryModRemovedCallbacks(ctry_void);

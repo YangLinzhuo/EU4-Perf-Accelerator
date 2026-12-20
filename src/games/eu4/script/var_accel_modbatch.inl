@@ -222,7 +222,6 @@ uint64_t __fastcall DetourCalcModXRay(uint64_t country, uint64_t src_file, uint6
         QueueDirtyCtryModBit(country, 1u, src_file, static_cast<uint8_t>(flag_r8 & 0xFF), t_cur_ctry_mod_bits);
         return 0;
     }
-    eu4_simcache::NotifyCountryCalcModRan(reinterpret_cast<const void*>(country));
     if (!eu4_xray::IsDeepXRayEnabled()) {
         if (eu4_simcache::IsInMonCtrySer()) {
             LARGE_INTEGER q0{}, q1{};
@@ -310,6 +309,7 @@ void QueueDirtyProvMod(int32_t pid, void* prov, bool needs_revolt, bool invalida
         ++g_prov_mod_flushed;
         return;
     }
+    eu4_simcache::InvalidateProvLocalEpochs(pid);
     DirtyProvQueue* q = GetDirtyProvQueue();
     uint32_t w = static_cast<uint32_t>(pid) >> 6;
     uint64_t b = 1ULL << (static_cast<uint32_t>(pid) & 63u);

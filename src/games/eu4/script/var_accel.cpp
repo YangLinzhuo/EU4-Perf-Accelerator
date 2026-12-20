@@ -2054,7 +2054,6 @@ void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtb
                     }
                 }
                 if (!already_calc) {
-                    eu4_simcache::NotifyCountryCalcModRan(reinterpret_cast<const void*>(csnap[i].country));
                     g_orig_country_calc_mod(csnap[i].country, csnap[i].src_file, csnap[i].flag_r8, 0);
                     eu4_simcache::InvalidateCountryModCache(reinterpret_cast<const void*>(csnap[i].country));
                 }
@@ -5179,8 +5178,10 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         ok &= InstallNear5Typed(eu4::kHookNativeMut3, &DetourMut3, &g_orig_mut3);
         ok &= InstallNear5Typed(eu4::kHookNativeMut4, &DetourMut4, &g_orig_mut4);
     }
+    bool change_tags_hooked = false;
     if (cfg.fast_variables || cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val || cfg.fast_trade_route_clear) {
-        ok &= InstallNear5Typed(eu4::kHookChangeTags, &DetourChangeTags, &g_orig_change_tags);
+        change_tags_hooked = InstallNear5Typed(eu4::kHookChangeTags, &DetourChangeTags, &g_orig_change_tags);
+        ok &= change_tags_hooked;
     }
     if (need_flag_hooks) {
         bool fh = true;
@@ -5292,9 +5293,12 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         ok &= InstallVTableTyped(eu4::kVHookReadMember, &DetourReadMember, &g_orig_read_member);
         ok &= InstallVTableTyped(eu4::kVHookProvWriteMem, &DetourProvWriteMembers, &g_orig_prov_write_members);
     }
+    bool ctry_write_mem_hooked = false;
     if (cfg.fast_variables || cfg.fast_trade_route_clear) {
-        ok &= InstallVTableTyped(eu4::kVHookCountryWriteMem, &DetourCountryWriteMembers, &g_orig_country_write_members);
+        ctry_write_mem_hooked = InstallVTableTyped(eu4::kVHookCountryWriteMem, &DetourCountryWriteMembers, &g_orig_country_write_members);
+        ok &= ctry_write_mem_hooked;
     }
+    eu4_simcache::NotifyTradeRouteClearFlushHooks(ctry_write_mem_hooked, change_tags_hooked);
 
     if (cfg.fast_localvar) {
         ok &= InstallVTableTyped(eu4::kVHookVarArithTrig, &DetourVarArithTrig, &g_orig_var_arith_trig);
