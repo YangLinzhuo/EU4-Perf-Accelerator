@@ -1,4 +1,4 @@
-# EU4 Performance Accelerator `v3.3.1` (`1.37.5 x64`)
+# EU4 Performance Accelerator `v3.3.3` (`1.37.5 x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -31,7 +31,7 @@ All measurements were recorded at Speed 5 on identical hardware via `QueryPerfor
 <details>
 <summary>Measurement methodology</summary>
 
-- Full 10-year unaccelerated baselines (`3,660–3,819` days each) and `v3.3.0` accelerated profiles across all 5 mods on identical hardware (`EU4 1.37.5.0`, zero gameplay/mod edits, zero crashes, `189/189` body-contract auto-sleep guards verified).
+- Full 10-year unaccelerated baselines (`3,660–3,819` days each) and `v3.3.0` accelerated profiles across all 5 mods on identical hardware (`EU4 1.37.5.0`, zero gameplay/mod edits, zero crashes, `241/241` body-contract auto-sleep guards verified).
 - Every day's simulation time is measured via `QueryPerformanceCounter` at `CGameState::DailyUpdate`, with additional foreground wall-clock smoothness from Speed-5 adaptive render & HUD decoupling (30 FPS idle / 60 FPS interactive camera).
 
 </details>
@@ -54,7 +54,7 @@ All measurements were recorded at Speed 5 on identical hardware via `QueryPerfor
 
 ---
 
-## Complete Optimization Catalog (`v3.3.0`)
+## Complete Optimization Catalog (`v3.3.3`)
 
 Every optimization targets a verified Clausewitz bottleneck under strict **100% bit-exact** equivalence.
 
@@ -161,7 +161,7 @@ At startup (`< 2 ms`, before installing any hooks), `profile = auto` inspects th
 - **Europa Universalis IV Steam `1.37.5.0 Inca` or GOG `1.37.5.2 (86512)` (Windows x64 / Steam Proton)**. On unrecognized minor builds, Dynamic `SigEngine` attempts zero-hardcode resolution with per-subsystem graceful degradation and aborts cleanly without modifying memory if core validation fails.
 
 ### Steps
-1. Download `EU4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) (or from [`release/`](release/)).
+1. Download `EU4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases).
 2. Extract into your EU4 installation directory (`<EU4_DIR>`, where `eu4.exe` lives):
    - **Standard / English EU4 (no existing `version.dll` in `<EU4_DIR>`)**: Extract both `version.dll` and the `plugins/` folder directly into `<EU4_DIR>`. The bundled `version.dll` is a minimal open-source proxy loader that forwards all 17 Windows `System32\version.dll` APIs transparently and loads `<EU4_DIR>\plugins\*.dll` only inside `eu4.exe`.
    - **Already using a `version.dll` plugin loader** (e.g., Chinese double-byte localization patch): **Keep your existing `version.dll` without overwriting it**, and copy only `plugins\eu4_perf_accel.dll` and `plugins\eu4_perf_accel.ini` into `<EU4_DIR>\plugins\`.

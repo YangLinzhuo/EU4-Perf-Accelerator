@@ -1,4 +1,4 @@
-# EU4 性能加速插件 `v3.3.1`（`1.37.5 x64`）
+# EU4 性能加速插件 `v3.3.3`（`1.37.5 x64`）
 
 [English](README.md) | **简体中文**
 
@@ -31,7 +31,7 @@
 <details>
 <summary>测试口径说明</summary>
 
-- 全部 5 个版本的 10 年纯原版基线（各 `3,660–3,819` 天）与 `v3.3.0` 加速对照均在同机 5 速无干预观战下验证（`EU4 1.37.5.0`，零游戏/Mod 文件修改，`189/189` 体哈希契约全绿，零崩溃）；
+- 全部 5 个版本的 10 年纯原版基线（各 `3,660–3,819` 天）与 `v3.3.0` 加速对照均在同机 5 速无干预观战下验证（`EU4 1.37.5.0`，零游戏/Mod 文件修改，`241/241` 体哈希契约全绿，零崩溃）；
 - 每日模拟耗时由 `CGameState::DailyUpdate` 入口 `QueryPerformanceCounter` 精确记录，并辅以 5 速前台自适应渲染与 HUD 解耦（空闲 30 FPS / 拖拽镜头 60 FPS）。
 
 </details>
@@ -54,7 +54,7 @@
 
 ---
 
-## 全部核心优化清单（`v3.3.0`）
+## 全部核心优化清单（`v3.3.3`）
 
 每项优化均针对实测剖析确认的 Clausewitz 引擎瓶颈，严格保证 **100% 比特精确**。
 
@@ -161,7 +161,7 @@
 - **Europa Universalis IV Steam `1.37.5.0 Inca` 或 GOG `1.37.5.2 (86512)`（Windows x64 / Steam Proton）**。加载于未知小版本时，内置动态特征引擎会尝试零硬编码动态解析并按能力位优雅降级；若核心校验未通过则安全退出、不修改任何内存。
 
 ### 部署步骤
-1. 从最新 [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) 下载 `EU4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
+1. 从最新 [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) 下载 `EU4-Perf-Accelerator-win64.zip`。
 2. 按游戏环境二选一解压至 `<EU4 游戏根目录>`（含 `eu4.exe` 的目录）：
    - **未装过插件引导器（根目录无 `version.dll`）**：将 `version.dll` 与 `plugins\` 文件夹一起解压到 `<EU4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器，无损转发系统 `System32\version.dll` 的 17 个导出接口，且仅在宿主为 `eu4.exe` 时加载 `plugins\*.dll`。
    - **已装双字节汉化补丁或第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\`。
