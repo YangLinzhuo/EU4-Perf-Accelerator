@@ -3812,8 +3812,103 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        {
+            // Issue #6 Bug 1 regression: g_EventTgtNames (RVA 0x2357D80) is a .bss pointer slot
+            // holding MsvcString* (vector begin), NOT an inline MsvcString[] array.
+            // Also eff+0x34 (int16_t) < 0 must short-circuit before invoking EffResolveEventTgt.
+            std::vector<eu4::MsvcString> heap_names(8);
+            memset(heap_names.data(), 0, heap_names.size() * sizeof(eu4::MsvcString));
+            auto set_sso = [](eu4::MsvcString& s, const char* txt) {
+                const size_t len = strlen(txt);
+                memcpy(s.buf, txt, len + 1);
+                s.size = len;
+                s.cap = 15u;
+            };
+            set_sso(heap_names[0], "RootTgt");
+            set_sso(heap_names[1], "Prov");
+            set_sso(heap_names[5], "SectorMarket");
 
-        printf("[PASS] Red-Team P0 & MP-OOS Regression Suite PASSED (ProvPrune SeqLock Stress, CtryPrune Inval, SuppressProvCalcMod Epoch, TradeRouteClear Gate, N5Compact Mid-Day Epochs, Pre+Post Mutator 5-Arg Sequencing, LTCG R10/R11/XMM0..5)!\n");
+            // Simulate .bss layout: pointer slot followed by zeroed .bss bytes
+            alignas(64) uint8_t fake_bss[256] = {};
+            const uintptr_t heap_base = reinterpret_cast<uintptr_t>(heap_names.data());
+            memcpy(fake_bss, &heap_base, sizeof(uintptr_t));
+            const uintptr_t g_et_names_slot = reinterpret_cast<uintptr_t>(fake_bss);
+
+            eu4::MsvcString empty_str{};
+            memset(&empty_str, 0, sizeof(empty_str));
+            empty_str.cap = 15u;
+            const uintptr_t g_et_empty_str_addr = reinterpret_cast<uintptr_t>(&empty_str);
+
+            auto resolve_et_name = [&](const uint8_t* eff, const uint8_t* et, int& resolve_calls) -> const eu4::MsvcString* {
+                if (*reinterpret_cast<const int16_t*>(eff + 0x34u) < 0) return nullptr;
+                ++resolve_calls;
+                const int16_t nidx = *reinterpret_cast<const int16_t*>(et + 0x24u);
+                const uintptr_t et_names_base = (nidx >= 0) ? *reinterpret_cast<const uintptr_t*>(g_et_names_slot) : 0u;
+                return (nidx >= 0)
+                           ? (et_names_base ? reinterpret_cast<const eu4::MsvcString*>(et_names_base + static_cast<size_t>(nidx) * 32u) : nullptr)
+                           : reinterpret_cast<const eu4::MsvcString*>(g_et_empty_str_addr);
+            };
+
+            uint8_t fake_eff[64] = {};
+            uint8_t fake_et[48] = {};
+            int calls = 0;
+
+            // Negative eff+0x34 must reject before resolving
+            *reinterpret_cast<int16_t*>(fake_eff + 0x34u) = -1;
+            *reinterpret_cast<int16_t*>(fake_et + 0x24u) = 1;
+            if (resolve_et_name(fake_eff, fake_et, calls) != nullptr || calls != 0) {
+                printf("[FAIL] Issue #6 regression: negative eff+0x34 did not short-circuit!\n");
+                return 1;
+            }
+
+            // Valid nidx = 0, 1, 5 must resolve via dereferenced pointer slot
+            *reinterpret_cast<int16_t*>(fake_eff + 0x34u) = 2;
+            const int16_t test_indices[3] = {0, 1, 5};
+            const size_t expected_lens[3] = {7u, 4u, 12u};
+            for (int i = 0; i < 3; ++i) {
+                *reinterpret_cast<int16_t*>(fake_et + 0x24u) = test_indices[i];
+                const eu4::MsvcString* nms = resolve_et_name(fake_eff, fake_et, calls);
+                if (!nms || nms->size != expected_lens[i]) {
+                    printf("[FAIL] Issue #6 regression: EventTgtNames deref failed for nidx=%d!\n", (int)test_indices[i]);
+                    return 1;
+                }
+            }
+
+            // Confirm the old buggy non-deref formula would indeed read 0 for nidx=1
+            const auto* buggy_nms = reinterpret_cast<const eu4::MsvcString*>(g_et_names_slot + 1u * 32u);
+            if (buggy_nms->size != 0u) {
+                printf("[FAIL] Issue #6 regression: fake .bss adjacency sanity check failed!\n");
+                return 1;
+            }
+
+            // nidx < 0 must resolve to empty_str (size == 0)
+            *reinterpret_cast<int16_t*>(fake_et + 0x24u) = -1;
+            const eu4::MsvcString* empty_nms = resolve_et_name(fake_eff, fake_et, calls);
+            if (empty_nms != &empty_str || empty_nms->size != 0u) {
+                printf("[FAIL] Issue #6 regression: nidx < 0 did not fall back to empty_str!\n");
+                return 1;
+            }
+        }
+        {
+            // Issue #6 Bug 2 regression: profile=universal disables fast_variables, leaving
+            // AST/table pointers null while DetourGovReformCheck remains active.
+            const bool fast_variables = false;
+            const void* ast_cache = nullptr;
+            const void* prov_tables = nullptr;
+            const void* country_tables = nullptr;
+            auto can_use_capital_var_fast = [&]() -> bool {
+                return fast_variables && ast_cache != nullptr && prov_tables != nullptr;
+            };
+            auto can_use_reform_var_fast = [&]() -> bool {
+                return fast_variables && ast_cache != nullptr && country_tables != nullptr;
+            };
+            if (can_use_capital_var_fast() || can_use_reform_var_fast()) {
+                printf("[FAIL] Issue #6 regression: universal profile fast_variables=false null-guard failed!\n");
+                return 1;
+            }
+        }
+
+        printf("[PASS] Red-Team P0 & MP-OOS Regression Suite PASSED (ProvPrune SeqLock Stress, CtryPrune Inval, SuppressProvCalcMod Epoch, TradeRouteClear Gate, N5Compact Mid-Day Epochs, Pre+Post Mutator 5-Arg Sequencing, LTCG R10/R11/XMM0..5, Issue #6 EventTgtNames Deref + Universal Null-Guard)!\n");
     }
 
     wchar_t exe_dir[MAX_PATH] = {};

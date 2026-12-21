@@ -1464,6 +1464,7 @@ __forceinline uint16_t InternByContent(const eu4::MsvcString* ms) {
 }
 
 __forceinline uint16_t InternAstString(const eu4::MsvcString* ast_str) {
+    if (!ast_str || !g_ast_cache || !g_intern_table) return 0;
     uintptr_t k = reinterpret_cast<uintptr_t>(ast_str);
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 18)) & kAstCacheMask;
     for (uint32_t probe = 0; probe < 16; ++probe) {
@@ -1559,7 +1560,7 @@ void RegisterCountryPtr(uintptr_t cv, uint32_t cid) {
 
 __forceinline FlatTable* LookupTableForCVariables(void* cv_void) {
     uintptr_t cv = reinterpret_cast<uintptr_t>(cv_void);
-    if (!cv) return nullptr;
+    if (!cv || !g_prov_tables || !g_country_tables || !g_country_ptr_map) return nullptr;
 
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (gs) {
@@ -1631,7 +1632,7 @@ __forceinline FlatTable* LookupTableForCVariables(void* cv_void) {
 }
 
 __forceinline FlatTable* ResolveProvTable(int32_t pid, void*& out_cv) {
-    if (pid < 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return nullptr;
+    if (!g_prov_tables || pid < 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return nullptr;
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (!gs) return nullptr;
     uintptr_t prov_arr = *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces);
@@ -1641,7 +1642,7 @@ __forceinline FlatTable* ResolveProvTable(int32_t pid, void*& out_cv) {
 }
 
 __forceinline FlatTable* ResolveCountryTable(int16_t cid, void*& out_cv) {
-    if (cid < 0 || static_cast<uint32_t>(cid) >= kMaxCountries) return nullptr;
+    if (!g_country_tables || !g_country_ptr_map || cid < 0 || static_cast<uint32_t>(cid) >= kMaxCountries) return nullptr;
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
     if (!cm) return nullptr;
     int32_t cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
@@ -1919,18 +1920,22 @@ void InvalidateTable(FlatTable* tbl) {
 }
 
 void FlushAllDirtyTables() {
-    for (uint32_t i = 0; i < kMaxProvinces; ++i) {
-        FlatTable* t = &g_prov_tables[i];
-        if (t->has_dirty.load(std::memory_order_acquire)) {
-            void* cv = reinterpret_cast<void*>(t->bound_cv.load(std::memory_order_relaxed));
-            if (cv) FlushTableToNative(t, cv);
+    if (g_prov_tables) {
+        for (uint32_t i = 0; i < kMaxProvinces; ++i) {
+            FlatTable* t = &g_prov_tables[i];
+            if (t->has_dirty.load(std::memory_order_acquire)) {
+                void* cv = reinterpret_cast<void*>(t->bound_cv.load(std::memory_order_relaxed));
+                if (cv) FlushTableToNative(t, cv);
+            }
         }
     }
-    for (uint32_t i = 0; i < kMaxCountries; ++i) {
-        FlatTable* t = &g_country_tables[i];
-        if (t->has_dirty.load(std::memory_order_acquire)) {
-            void* cv = reinterpret_cast<void*>(t->bound_cv.load(std::memory_order_relaxed));
-            if (cv) FlushTableToNative(t, cv);
+    if (g_country_tables) {
+        for (uint32_t i = 0; i < kMaxCountries; ++i) {
+            FlatTable* t = &g_country_tables[i];
+            if (t->has_dirty.load(std::memory_order_acquire)) {
+                void* cv = reinterpret_cast<void*>(t->bound_cv.load(std::memory_order_relaxed));
+                if (cv) FlushTableToNative(t, cv);
+            }
         }
     }
 }
@@ -3662,6 +3667,8 @@ bool TryExecuteParallelPureProvLoop(void* eff_void, CompiledBlock* blk, const in
     if (req.et_var_read_cnt > 0u) {
         if (!g_fn_eff_resolve_et || !g_et_names_ptr || !g_et_empty_str_ptr) return false;
         for (uint8_t e = 0; e < req.et_var_read_cnt; ++e) {
+            const auto* et_eff = reinterpret_cast<const uint8_t*>(req.et_var_reads[e]);
+            if (!et_eff || *reinterpret_cast<const int16_t*>(et_eff + 0x34u) < 0) continue;
             const uint8_t* et = g_fn_eff_resolve_et(req.et_var_reads[e], const_cast<uint8_t*>(template_child_scope));
             if (!et) continue;
             const bool has_val = (et[0x1Bu] != 0u) ||
@@ -3669,8 +3676,9 @@ bool TryExecuteParallelPureProvLoop(void* eff_void, CompiledBlock* blk, const in
                                  (*reinterpret_cast<const uint32_t*>(et + 0x1Cu) != 0u) ||
                                  (*reinterpret_cast<const uint32_t*>(et + 0x20u) != 0u);
             const int16_t nidx = *reinterpret_cast<const int16_t*>(et + 0x24u);
+            const uintptr_t et_names_base = (nidx >= 0) ? *reinterpret_cast<const uintptr_t*>(g_et_names_ptr) : 0u;
             const auto* nms = (nidx >= 0)
-                                  ? reinterpret_cast<const eu4::MsvcString*>(g_et_names_ptr + static_cast<size_t>(nidx) * 32u)
+                                  ? (et_names_base ? reinterpret_cast<const eu4::MsvcString*>(et_names_base + static_cast<size_t>(nidx) * 32u) : nullptr)
                                   : reinterpret_cast<const eu4::MsvcString*>(g_et_empty_str_ptr);
             if (has_val && nms && nms->size != 0u) {
                 const int32_t et_pid = *reinterpret_cast<const int32_t*>(et + 0x10u);
@@ -4651,6 +4659,8 @@ bool TryExecuteParallelDisjointRegions(void* eff_void, CompiledBlock* prep_blk, 
     if (oreg.et_var_read_cnt > 0u) {
         if (!g_fn_eff_resolve_et || !g_et_names_ptr || !g_et_empty_str_ptr) return false;
         for (uint8_t e = 0; e < oreg.et_var_read_cnt; ++e) {
+            const auto* et_eff = reinterpret_cast<const uint8_t*>(oreg.et_var_reads[e]);
+            if (!et_eff || *reinterpret_cast<const int16_t*>(et_eff + 0x34u) < 0) continue;
             const uint8_t* et = g_fn_eff_resolve_et(oreg.et_var_reads[e], const_cast<uint8_t*>(template_child_scope));
             if (!et) continue;
             const bool has_val = (et[0x1Bu] != 0u) ||
@@ -4658,8 +4668,9 @@ bool TryExecuteParallelDisjointRegions(void* eff_void, CompiledBlock* prep_blk, 
                                  (*reinterpret_cast<const uint32_t*>(et + 0x1Cu) != 0u) ||
                                  (*reinterpret_cast<const uint32_t*>(et + 0x20u) != 0u);
             const int16_t nidx = *reinterpret_cast<const int16_t*>(et + 0x24u);
+            const uintptr_t et_names_base = (nidx >= 0) ? *reinterpret_cast<const uintptr_t*>(g_et_names_ptr) : 0u;
             const auto* nms = (nidx >= 0)
-                                  ? reinterpret_cast<const eu4::MsvcString*>(g_et_names_ptr + static_cast<size_t>(nidx) * 32u)
+                                  ? (et_names_base ? reinterpret_cast<const eu4::MsvcString*>(et_names_base + static_cast<size_t>(nidx) * 32u) : nullptr)
                                   : reinterpret_cast<const eu4::MsvcString*>(g_et_empty_str_ptr);
             if (has_val && nms && nms->size != 0u) {
                 const int32_t et_pid = *reinterpret_cast<const int32_t*>(et + 0x10u);

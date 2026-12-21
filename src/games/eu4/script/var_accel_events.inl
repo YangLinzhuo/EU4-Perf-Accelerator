@@ -2143,6 +2143,7 @@ static bool IsPureCapitalSubTrig(void* trig, int depth, ReformExactDeps& out) no
         return *reinterpret_cast<const uint64_t*>(tr + 0x78) != 0ULL;
     }
     if (vt == g_vtbl_chk || vt == g_vtbl_iseq) {
+        if (!g_cfg.fast_variables || !g_ast_cache || !g_prov_tables) return false;
         const uint16_t lhs = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tr + 0x68));
         if (!ReformAddCapVarId(out, lhs)) return false;
         if (*reinterpret_cast<const uint64_t*>(tr + 0x98) != 0ULL) {
@@ -2265,6 +2266,7 @@ static bool IsPureLocalReformTrig(void* trig, int depth, ReformExactDeps& out) n
         return true;
     }
     if (vt == g_vtbl_chk || vt == g_vtbl_iseq) {
+        if (!g_cfg.fast_variables || !g_ast_cache || !g_country_tables) return false;
         if ((*reinterpret_cast<const uint32_t*>(tr + 0x60) & 0x4000u) != 0u) return false;
         const uint16_t lhs = InternAstString(reinterpret_cast<const eu4::MsvcString*>(tr + 0x68));
         ReformAddVarId(out, lhs);

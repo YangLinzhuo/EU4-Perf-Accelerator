@@ -273,7 +273,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 const int32_t pid = *reinterpret_cast<const int32_t*>(psc + 0x28u);
                 if (pid > 0) { out_pid = pid; HOT_INC(g_wm_xscope_inline_hits); return true; }
                 if (pid < 0) return false;
-                out_tag = *reinterpret_cast<const uint64_t*>(psc + 0x2Cu);
+                out_tag = *reinterpret_cast<const uint64_t*>(psc + (psc[0x4Bu] != 0u ? 0x44u : 0x2Cu));
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
@@ -283,7 +283,7 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                 const int32_t pid = *reinterpret_cast<const int32_t*>(fsc + 0x28u);
                 if (pid > 0) { out_pid = pid; HOT_INC(g_wm_xscope_inline_hits); return true; }
                 if (pid < 0) return false;
-                out_tag = *reinterpret_cast<const uint64_t*>(fsc + 0x2Cu);
+                out_tag = *reinterpret_cast<const uint64_t*>(fsc + (fsc[0x4Bu] != 0u ? 0x44u : 0x2Cu));
                 HOT_INC(g_wm_xscope_inline_hits);
                 return true;
             }
@@ -354,6 +354,10 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
         const int32_t tok = *reinterpret_cast<const int32_t*>(eff + 0x30u);
         if (tok == 0x165) {
             if (!g_fn_eff_resolve_et || !g_et_names_ptr || !g_et_empty_str_ptr) return false;
+            if (*reinterpret_cast<const int16_t*>(eff + 0x34u) < 0) {
+                HOT_INC(g_wm_xscope_inline_hits);
+                return true;
+            }
             const uint8_t* et = g_fn_eff_resolve_et(eff_void, scope);
             if (!et) {
                 HOT_INC(g_wm_xscope_inline_hits);
@@ -364,8 +368,9 @@ bool ResolveEffectSrcFast(void* eff_void, void* scope, uint32_t flags, int32_t& 
                                  (*reinterpret_cast<const uint32_t*>(et + 0x1Cu) != 0u) ||
                                  (*reinterpret_cast<const uint32_t*>(et + 0x20u) != 0u);
             const int16_t nidx = *reinterpret_cast<const int16_t*>(et + 0x24u);
+            const uintptr_t et_names_base = (nidx >= 0) ? *reinterpret_cast<const uintptr_t*>(g_et_names_ptr) : 0u;
             const auto* nms = (nidx >= 0)
-                                  ? reinterpret_cast<const eu4::MsvcString*>(g_et_names_ptr + static_cast<size_t>(nidx) * 32u)
+                                  ? (et_names_base ? reinterpret_cast<const eu4::MsvcString*>(et_names_base + static_cast<size_t>(nidx) * 32u) : nullptr)
                                   : reinterpret_cast<const eu4::MsvcString*>(g_et_empty_str_ptr);
             if (has_val && nms && nms->size != 0u) {
                 const int32_t et_pid = *reinterpret_cast<const int32_t*>(et + 0x10u);
