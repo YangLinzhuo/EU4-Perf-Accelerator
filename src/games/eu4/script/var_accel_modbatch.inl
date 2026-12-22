@@ -2118,6 +2118,148 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
     return ret;
 }
 
+struct HarmonyDailyTimingState {
+    bool active = false;
+    bool want_timing = false;
+    eu4_xray::SimPhase ph = eu4_xray::PHASE_NORMAL;
+    LARGE_INTEGER q0{};
+    uint64_t tsc0 = 0;
+};
+thread_local HarmonyDailyTimingState tl_harmony_day{};
+
+void OnHarmonyDailyUpdateBegin(uint64_t gs) {
+    eu4_simcache::PollWorldInstanceChange(static_cast<uintptr_t>(gs));
+    eu4_simcache::InvalidateSimCachesGlobal();
+    eu4_calcmod::NotifyCalcModDayTick();
+    NotifyCountryModBloomGlobalInvalidate();
+    static std::atomic<bool> s_harmony_startup_done{false};
+    if (!s_harmony_startup_done.load(std::memory_order_acquire) &&
+        !s_harmony_startup_done.exchange(true, std::memory_order_acq_rel)) {
+        eng::log::StartBackgroundDrainThread();
+        eng::os::SteerSimThreadToPerfCores();
+    }
+    if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_pre", 0);
+    eu4::DecodedDate dt_pred{0, 0, 0};
+    eu4_xray::SimPhase ph = eu4_xray::PHASE_NORMAL;
+    if (SafeReadDateNext(gs, dt_pred)) {
+        if (dt_pred.month == 1 && dt_pred.day == 2) ph = eu4_xray::PHASE_JAN2;
+        else if (dt_pred.month == 2 && dt_pred.day == 1) ph = eu4_xray::PHASE_FEB1;
+        else if (dt_pred.day == 1) ph = eu4_xray::PHASE_MONTH1;
+        else if (dt_pred.day == 2) ph = eu4_xray::PHASE_MONTH2;
+        else ph = eu4_xray::PHASE_NORMAL;
+    }
+    const bool want_timing = g_cfg.log_bench || g_cfg.deep_xray || g_cfg.auto_exit_days > 0;
+    tl_harmony_day.active = true;
+    tl_harmony_day.want_timing = want_timing;
+    tl_harmony_day.ph = ph;
+    tl_harmony_day.q0 = {};
+    tl_harmony_day.tsc0 = 0;
+    if (want_timing) {
+        QueryPerformanceCounter(&tl_harmony_day.q0);
+        if (g_cfg.deep_xray) {
+            tl_harmony_day.tsc0 = __rdtsc();
+            eu4_xray::OnDailyUpdateBegin(ph, tl_harmony_day.q0.QuadPart, tl_harmony_day.tsc0);
+        }
+    }
+    t_in_jan2_day = (ph == eu4_xray::PHASE_JAN2);
+}
+
+void OnHarmonyDailyUpdateEnd(uint64_t gs) {
+    t_in_jan2_day = false;
+    if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_post", 0);
+    if (!tl_harmony_day.active) return;
+    const bool want_timing = tl_harmony_day.want_timing;
+    const eu4_xray::SimPhase ph = tl_harmony_day.ph;
+    const LARGE_INTEGER q0 = tl_harmony_day.q0;
+    const uint64_t tsc0 = tl_harmony_day.tsc0;
+    tl_harmony_day.active = false;
+    if (!want_timing) return;
+
+    uint64_t tsc1 = 0;
+    if (g_cfg.deep_xray) {
+        tsc1 = __rdtsc();
+    }
+    LARGE_INTEGER q1{};
+    QueryPerformanceCounter(&q1);
+    if (g_cfg.deep_xray) {
+        eu4_xray::OnDailyUpdateEnd(ph, q1.QuadPart - q0.QuadPart, tsc1 - tsc0);
+    }
+
+    double ms = static_cast<double>(q1.QuadPart - q0.QuadPart) * g_qpc_to_ms;
+    eu4::DecodedDate dt{0, 0, 0};
+    SafeReadDate(gs, dt);
+
+    g_bench.days++;
+    g_bench.total_ms += ms;
+    if (dt.month == 1 && dt.day == 1) { g_bench.jan1_ms += ms; g_bench.jan1_n++; }
+    else if (dt.month == 1 && dt.day == 2) { g_bench.jan2_ms += ms; g_bench.jan2_n++; }
+    else if (dt.month == 2 && dt.day == 1) { g_bench.feb1_ms += ms; g_bench.feb1_n++; }
+    else if (dt.day == 1) { g_bench.month1_ms += ms; g_bench.month1_n++; }
+    else { g_bench.other_ms += ms; g_bench.other_n++; }
+
+    bool force = (dt.day == 1) || (dt.month == 1 && dt.day <= 5) || (dt.month == 2 && dt.day <= 3);
+    if (g_cfg.log_bench && (force || ms >= g_cfg.log_min_day_ms)) {
+        if (!g_csv_hdr) {
+            g_csv_hdr = true;
+            LogLine(g_cfg.csv_path, "Date,DayTotalMs,InternedVars,JitCalls,BytecodeOps,FusedTrigs,SimdFlags,FastLocalVars,FastReadVars");
+        }
+        char line[320];
+        sprintf_s(line, "%04d-%02d-%02d,%.2f,%u,%llu,%llu,%llu,%llu,%llu,%llu",
+                  dt.year, dt.month, dt.day, ms,
+                  g_next_var_id.load(std::memory_order_relaxed) - 1,
+                  static_cast<unsigned long long>(g_jit_exec_calls.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_bytecode_ops_executed.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_trigs_fused_executed.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_simd_flag_checks.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_fast_localvar_exec.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_fast_readmember_cnt));
+        LogLine(g_cfg.csv_path, line);
+    }
+
+    if (dt.day == 1 || (g_bench.days % 30) == 0) {
+        if (g_cfg.log_bench) {
+            WriteAccelSummary();
+            mt_custom::FlushMtCustomStats();
+        }
+        if (g_cfg.deep_xray) {
+            eu4_xray::WriteDeepXRayReport();
+        }
+    }
+    if (g_cfg.auto_exit_days > 0 && g_bench.days >= g_cfg.auto_exit_days) {
+        if (g_cfg.log_bench) {
+            WriteAccelSummary();
+            mt_custom::FlushMtCustomStats();
+        }
+        if (g_cfg.deep_xray) {
+            eu4_xray::WriteDeepXRayReport();
+        }
+        char ebuf[180];
+        sprintf_s(ebuf, EU4_PERF_LOG_PREFIX " [AutoExit] Reached auto_exit_days=%u (total=%.2fs); flushing logs & exiting.",
+                  g_cfg.auto_exit_days, g_bench.total_ms / 1000.0);
+        LogLine(g_cfg.log_path, ebuf);
+        eng::log::FlushAll();
+        ExitProcess(0);
+    }
+}
+
+void OnHarmonyWorldReset() {
+    t_in_jan2_day = false;
+    tl_harmony_day.active = false;
+    InvalidateAllCountryTables();
+    InvalidateAllProvinceTables();
+    if (g_country_ptr_map) {
+        for (size_t i = 0; i < kCountryMapSize; ++i) {
+            g_country_ptr_map[i].cv_ptr.store(0u, std::memory_order_relaxed);
+            g_country_ptr_map[i].country_id.store(0u, std::memory_order_relaxed);
+        }
+    }
+    InvalidateProvFlagIndex();
+    InvalidateCountryFlagIndex();
+    NotifyCountryModBloomGlobalInvalidate();
+    g_global_flag_epoch.fetch_add(1u, std::memory_order_release);
+    g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
+}
+
 template <typename FnPtr>
 bool InstallVTableTyped(const eu4::VTableHookSpec& spec, void* detour, FnPtr* out_orig) {
     bool ok = perf_hook::InstallVTableHook(spec.name,

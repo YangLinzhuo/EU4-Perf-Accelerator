@@ -36,6 +36,14 @@ namespace {
 enum class RunMode { Disabled, Verify, Accel };
 RunMode g_run_mode = RunMode::Disabled;
 bool g_initialized = false;
+bool g_harmony_coexist = false;
+HMODULE g_self_module = nullptr;
+
+bool IsHarmonyCoexistEnvSet() {
+    char buf[16] = {};
+    DWORD n = GetEnvironmentVariableA("EU4_HARMONY_COEXIST", buf, static_cast<DWORD>(sizeof(buf)));
+    return n > 0 && buf[0] == '1';
+}
 
 struct ActiveSubsystems {
     bool sim_cache    = false;
@@ -146,15 +154,28 @@ void FormatPeSummary(eng::compat::PeIdentity& pe_id, eu4::Storefront sf) {
                 eng::compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed) ? 1 : 0);
 }
 
-void InitPlugin(HMODULE hMod) {
+void InitPlugin(HMODULE hMod, bool harmony_coexist = false, const char* override_ini_path = nullptr) {
     if (g_initialized) return;
     g_initialized = true;
+    g_harmony_coexist = harmony_coexist;
 
     char dir[MAX_PATH] = {};
     GetDllDirectory(hMod, dir, sizeof(dir));
 
     char ini[MAX_PATH] = {};
-    _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%seu4_perf_accel.ini", dir);
+    if (override_ini_path && override_ini_path[0] != '\0') {
+        strncpy_s(ini, sizeof(ini), override_ini_path, _TRUNCATE);
+    } else if (harmony_coexist) {
+        char harmony_ini[MAX_PATH] = {};
+        _snprintf_s(harmony_ini, sizeof(harmony_ini), _TRUNCATE, "%seu4_perf_accel_harmony.ini", dir);
+        if (GetFileAttributesA(harmony_ini) != INVALID_FILE_ATTRIBUTES) {
+            strncpy_s(ini, sizeof(ini), harmony_ini, _TRUNCATE);
+        } else {
+            _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%seu4_perf_accel.ini", dir);
+        }
+    } else {
+        _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%seu4_perf_accel.ini", dir);
+    }
 
     int enabled = GetPrivateProfileIntA("general", "enabled", 1, ini);
     if (!enabled) return;
@@ -169,8 +190,8 @@ void InitPlugin(HMODULE hMod) {
     eng::os::InitOsTune();
     auto pe_id = eng::compat::InitCompatShield(eu4_base, reinterpret_cast<uintptr_t>(hMod), "eu4_perf_accel.dll");
 
-    const bool use_dyn_default = (GetPrivateProfileIntA("general", "use_dynamic_sigs", 1, ini) != 0);
-    const bool force_dyn       = (GetPrivateProfileIntA("general", "force_dynamic_sigs", 0, ini) != 0);
+    const bool use_dyn_default = !harmony_coexist && (GetPrivateProfileIntA("general", "use_dynamic_sigs", 1, ini) != 0);
+    const bool force_dyn       = !harmony_coexist && (GetPrivateProfileIntA("general", "force_dynamic_sigs", 0, ini) != 0);
 
     eu4::Storefront sf = eu4::Storefront::Unknown;
     if (pe_id.valid_pe && !use_dyn_default && !force_dyn) {
@@ -199,7 +220,8 @@ void InitPlugin(HMODULE hMod) {
                 }
             } else {
                 const eng::compat::PeAnchorSpec anchors[2] = {
-                    { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
+                    { harmony_coexist ? eu4::kHookGetVariable.rva : eu4::kHookDailyUpdate.rva,
+                      harmony_coexist ? eu4::kHookGetVariable.prologue : eu4::kHookDailyUpdate.prologue, 5, true },
                     { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
                 };
                 pe_id.anchors_ok = eng::compat::VerifyPeAnchors(eu4_base, anchors, 2);
@@ -295,6 +317,7 @@ void InitPlugin(HMODULE hMod) {
         const bool legacy_startup_xray = (GetPrivateProfileIntA("accel", "startup_xray", 0, ini) != 0);
         acfg.allow_mt_custom_hooks  = (!used_dyn_sigs || sig_rep.caps.mt_custom);
         acfg.allow_v4_daily_monthly = (!used_dyn_sigs || sig_rep.caps.v4_daily_monthly);
+        acfg.harmony_coexist        = harmony_coexist;
 
         if (use_custom || is_verify) {
             acfg.fast_variables       = (GetPrivateProfileIntA("universal", "fast_variables", 1, ini) != 0);
@@ -336,8 +359,16 @@ void InitPlugin(HMODULE hMod) {
         acfg.fast_rel_noop          = (GetPrivateProfileIntA("universal", "fast_rel_noop", 1, ini) != 0);
         acfg.fast_ai_prov_val       = (GetPrivateProfileIntA("universal", "fast_ai_prov_val", 1, ini) != 0);
         acfg.fast_parser            = (GetPrivateProfileIntA("universal", "fast_parser", 1, ini) != 0);
-        acfg.fast_trade_route_clear = (!used_dyn_sigs || sig_rep.caps.sim_cache) &&
+        acfg.fast_trade_route_clear = !harmony_coexist && (!used_dyn_sigs || sig_rep.caps.sim_cache) &&
                                       (GetPrivateProfileIntA("universal", "fast_trade_route_clear", 1, ini) != 0);
+        if (harmony_coexist) {
+            acfg.fast_parser            = false;
+            acfg.fast_refresh_knowledge = false;
+            acfg.fast_truce_check       = false;
+            acfg.fast_rel_noop          = false;
+            acfg.fast_ai_prov_val       = false;
+            acfg.fast_slab_alloc        = false;
+        }
         acfg.verify_rk              = (GetPrivateProfileIntA("universal", "verify_rk", 0, ini) != 0);
         acfg.auto_exit_days         = static_cast<uint32_t>(GetPrivateProfileIntA("accel", "auto_exit_days", 0, ini));
 
@@ -430,6 +461,12 @@ void InitPlugin(HMODULE hMod) {
                 _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, "[Profile] %s", chosen_label);
             }
             eng::log::AppendLinePath(acfg.log_path, pbuf);
+            if (harmony_coexist) {
+                _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE,
+                            EU4_PERF_LOG_PREFIX " [HarmonyCoexist] Active (ini=\"%s\"): daily/world-reset bridged by eu4-harmony; conflicting render/thread/parser/rk/zip/slab hooks disabled.",
+                            ini);
+                eng::log::AppendLinePath(acfg.log_path, pbuf);
+            }
         }
 
         g_active = {};
@@ -450,7 +487,9 @@ void InitPlugin(HMODULE hMod) {
                             dis_var ? "force-disabled by override" : "returned false");
                 eng::log::AppendLinePath(acfg.log_path, vbuf);
 
-                if (eu4::kHookDailyUpdate.rva != 0u && eu4::kHookDailyUpdate.near_len >= 5u &&
+                if (harmony_coexist) {
+                    daily_tick_ok = true;
+                } else if (eu4::kHookDailyUpdate.rva != 0u && eu4::kHookDailyUpdate.near_len >= 5u &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookDailyUpdate.rva,
                                              eu4::kHookDailyUpdate.prologue, eu4::kHookDailyUpdate.len)) {
                     daily_tick_ok = perf_hook::InstallHookNear5(
@@ -476,16 +515,16 @@ void InitPlugin(HMODULE hMod) {
                 }
             }
 
-            const bool dis_parser    = IsSubForceDisabled("parser", "parser_accel", "startup");
-            const bool dis_rk        = IsSubForceDisabled("rk", "rk_accel");
-            const bool dis_zip       = IsSubForceDisabled("zip", "zip_accel");
-            const bool dis_mp        = IsSubForceDisabled("mp", "mp_transfer");
-            const bool dis_frame_gov = IsSubForceDisabled("frame_gov", "frame_governor");
-            const bool dis_tpool     = IsSubForceDisabled("thread_pool", "parallel_pool");
+            const bool dis_parser    = harmony_coexist || IsSubForceDisabled("parser", "parser_accel", "startup");
+            const bool dis_rk        = harmony_coexist || IsSubForceDisabled("rk", "rk_accel");
+            const bool dis_zip       = harmony_coexist || IsSubForceDisabled("zip", "zip_accel");
+            const bool dis_mp        = harmony_coexist || IsSubForceDisabled("mp", "mp_transfer");
+            const bool dis_frame_gov = harmony_coexist || IsSubForceDisabled("frame_gov", "frame_governor");
+            const bool dis_tpool     = harmony_coexist || IsSubForceDisabled("thread_pool", "parallel_pool");
             const bool dis_simcache  = IsSubForceDisabled("sim_cache");
-            const bool dis_pathrange = IsSubForceDisabled("path_range");
+            const bool dis_pathrange = harmony_coexist || IsSubForceDisabled("path_range");
             const bool dis_calcmod   = IsSubForceDisabled("calcmod", "calcmod_accel");
-            const bool dis_render    = IsSubForceDisabled("render", "render_accel");
+            const bool dis_render    = harmony_coexist || IsSubForceDisabled("render", "render_accel");
             const bool dis_mt        = IsSubForceDisabled("mt_custom");
 
             if (!dis_parser && acfg.fast_parser) {
@@ -586,17 +625,18 @@ void InitPlugin(HMODULE hMod) {
             const bool sc_ok = !dis_simcache && daily_tick_ok && change_tags_ok &&
                                (!used_dyn_sigs || sig_rep.caps.sim_cache);
             const bool v4_dm_ok = (!used_dyn_sigs || sig_rep.caps.v4_daily_monthly);
+            scfg.harmony_coexist     = harmony_coexist;
             scfg.v4_daily_monthly    = v4_dm_ok;
             scfg.rel_strength_cache  = sc_ok && (GetPrivateProfileIntA("universal", "fast_rel_strength_cache", 1, ini) != 0);
             scfg.prov_dev_dbsp_cache = sc_ok && (GetPrivateProfileIntA("universal", "fast_prov_dev_cache", 1, ini) != 0);
-            scfg.mil_access_cache    = sc_ok && (GetPrivateProfileIntA("universal", "fast_mil_access_cache", 1, ini) != 0);
+            scfg.mil_access_cache    = !harmony_coexist && sc_ok && (GetPrivateProfileIntA("universal", "fast_mil_access_cache", 1, ini) != 0);
             scfg.fort_level_cache    = sc_ok && (GetPrivateProfileIntA("universal", "fast_fort_level_cache", 1, ini) != 0);
             scfg.winter_cache        = sc_ok && (GetPrivateProfileIntA("universal", "fast_winter_cache", 1, ini) != 0);
             scfg.prov_prune_cache    = sc_ok && (GetPrivateProfileIntA("universal", "fast_prov_prune_cache", 1, ini) != 0);
-            scfg.trade_route_clear   = sc_ok && var_ok && (GetPrivateProfileIntA("universal", "fast_trade_route_clear", 1, ini) != 0);
-            scfg.border_dist_fast    = sc_ok && (GetPrivateProfileIntA("universal", "fast_border_dist", 1, ini) != 0);
+            scfg.trade_route_clear   = !harmony_coexist && sc_ok && var_ok && (GetPrivateProfileIntA("universal", "fast_trade_route_clear", 1, ini) != 0);
+            scfg.border_dist_fast    = !harmony_coexist && sc_ok && (GetPrivateProfileIntA("universal", "fast_border_dist", 1, ini) != 0);
             scfg.rebel_fac_hoist     = sc_ok && (GetPrivateProfileIntA("universal", "fast_rebel_fac_hoist", 1, ini) != 0);
-            scfg.trade_power_cache   = sc_ok && v4_dm_ok &&
+            scfg.trade_power_cache   = !harmony_coexist && sc_ok && v4_dm_ok &&
                                        (GetPrivateProfileIntA("universal", "fast_trade_power_cache", 1, ini) != 0);
             scfg.enabled             = scfg.rel_strength_cache || scfg.prov_dev_dbsp_cache || scfg.mil_access_cache ||
                                        scfg.fort_level_cache || scfg.winter_cache || scfg.prov_prune_cache ||
@@ -766,14 +806,63 @@ void ShutdownPlugin(bool process_terminating) {
     eng::log::ShutdownAsyncLogger(process_terminating);
     g_active = {};
     g_initialized = false;
+    g_harmony_coexist = false;
+}
+
+}
+
+extern "C" {
+
+__declspec(dllexport) int eu4_perf_init_for_harmony(uintptr_t eu4_base, const char* ini_path_utf8) {
+    if (!g_self_module) return 0;
+    uintptr_t self_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (eu4_base != 0 && self_base != 0 && eu4_base != self_base) {
+        return 0;
+    }
+    InitPlugin(g_self_module, true, ini_path_utf8);
+    return (g_initialized && (g_active.var_accel || g_active.sim_cache || g_active.calcmod)) ? 1 : 0;
+}
+
+__declspec(dllexport) void eu4_perf_on_daily_begin(uint64_t world_ptr) {
+    if (!g_initialized || !g_harmony_coexist) return;
+    if (g_active.var_accel) {
+        eu4_accel::OnHarmonyDailyUpdateBegin(world_ptr);
+        return;
+    }
+    eu4_simcache::PollWorldInstanceChange(static_cast<uintptr_t>(world_ptr));
+    eu4_simcache::InvalidateSimCachesGlobal();
+    eu4_calcmod::NotifyCalcModDayTick();
+}
+
+__declspec(dllexport) void eu4_perf_on_daily_end(uint64_t world_ptr) {
+    if (!g_initialized || !g_harmony_coexist) return;
+    if (g_active.var_accel) {
+        eu4_accel::OnHarmonyDailyUpdateEnd(world_ptr);
+    }
+}
+
+__declspec(dllexport) void eu4_perf_on_world_reset() {
+    if (!g_initialized || !g_harmony_coexist) return;
+    if (g_active.var_accel) {
+        eu4_accel::OnHarmonyWorldReset();
+    }
+    eu4_simcache::InvalidateSimCachesGlobal();
+    eu4_simcache::NotifySessionReset();
+}
+
+__declspec(dllexport) void eu4_perf_shutdown(int process_terminating) {
+    ShutdownPlugin(process_terminating != 0);
 }
 
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
+        g_self_module = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
-        InitPlugin(hinstDLL);
+        if (!IsHarmonyCoexistEnvSet()) {
+            InitPlugin(hinstDLL, false, nullptr);
+        }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         ShutdownPlugin(lpvReserved != nullptr);
     }

@@ -17,6 +17,7 @@ struct SimCacheConfig {
     bool rebel_fac_hoist     = true;
     bool trade_power_cache   = true;
     bool v4_daily_monthly    = true;
+    bool harmony_coexist     = false;
     bool verify_mode         = false;
     bool log_bench           = false;
     char log_path[512]       = {};

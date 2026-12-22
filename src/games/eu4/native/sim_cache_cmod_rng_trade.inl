@@ -988,13 +988,13 @@ void InitWave1Hooks(uintptr_t eu4_base) {
         g_fn_w1_op_new_arr = reinterpret_cast<FnOpNewArr>(eu4_base + eu4::RVA_Fn_OpNewArr);
     }
 
-    if (eu4::kHookCModAdd.rva != 0) {
+    if (!g_cfg.harmony_coexist && eu4::kHookCModAdd.rva != 0) {
         g_w1_cmod_add_installed = InstallHookSpec(eu4::kHookCModAdd, &Hook_CModAdd, &g_orig_cmod_add);
     }
     if (eu4::kHookCModGetVal.rva != 0 && eu4::RVA_g_ModDefTable != 0) {
         g_w1_cmod_get_installed = InstallHookSpec(eu4::kHookCModGetVal, &Hook_CModGetVal, &g_orig_cmod_getval);
     }
-    if (eu4::kHookMt19937Next.rva != 0) {
+    if (!g_cfg.harmony_coexist && eu4::kHookMt19937Next.rva != 0) {
         void* stub = EmitMt19937NextStub();
         if (stub) {
             g_w1_mt19937_installed = InstallHookSpec(

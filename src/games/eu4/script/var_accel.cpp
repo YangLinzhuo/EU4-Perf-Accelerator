@@ -5025,6 +5025,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         &eu4::kHookProvReset, &eu4::kHookCountryCalcMod
     };
     for (const auto* s : core_inline) {
+        if (cfg.harmony_coexist && s == &eu4::kHookDailyUpdate) continue;
         if (!check_req_inline(*s)) return false;
     }
     if (cfg.estate_batch || cfg.deep_xray) {
@@ -5153,7 +5154,9 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
 
     bool ok = true;
 
-    ok &= InstallNear5Typed(eu4::kHookDailyUpdate, &DetourDailyUpdateBench, &g_orig_daily_update);
+    if (!cfg.harmony_coexist) {
+        ok &= InstallNear5Typed(eu4::kHookDailyUpdate, &DetourDailyUpdateBench, &g_orig_daily_update);
+    }
     ok &= InstallNear5Typed(eu4::kHookDailySub, &DetourDailySubXRay, &g_orig_daily_sub);
     ok &= InstallNear5Typed(eu4::kHookMonthlySub, &DetourMonthlySubXRay, &g_orig_monthly_sub);
     ok &= InstallNear5Typed(eu4::kHookProvReset, &DetourProvReset, &g_orig_prov_reset);

@@ -390,7 +390,7 @@ void InitWave2Hooks(uintptr_t eu4_base) {
     if (eu4::kHookGovHasReformAttr.rva != 0 && eu4::RVA_g_GovDlcTableStart != 0 && eu4::RVA_g_GovDlcTableEnd != 0) {
         g_w2_gov_installed = InstallHookSpec(eu4::kHookGovHasReformAttr, &Hook_GovHasReformAttr, &g_orig_gov_has_attr);
     }
-    if (eu4::kHookFindStaticModifier.rva != 0) {
+    if (!g_cfg.harmony_coexist && eu4::kHookFindStaticModifier.rva != 0) {
         g_w2_smod_installed = InstallHookSpec(eu4::kHookFindStaticModifier, &Hook_FindStaticModifier, &g_orig_find_stat_mod);
     }
     if (eu4::kHookSuperRegionTrig.rva != 0 && eu4::RVA_g_MapDatabase != 0 &&
