@@ -2127,7 +2127,7 @@ struct HarmonyDailyTimingState {
 };
 thread_local HarmonyDailyTimingState tl_harmony_day{};
 
-void OnHarmonyDailyUpdateBegin(uint64_t gs) {
+void OnHarmonyDailyUpdateBeginImpl(uint64_t gs) {
     eu4_simcache::PollWorldInstanceChange(static_cast<uintptr_t>(gs));
     eu4_simcache::InvalidateSimCachesGlobal();
     eu4_calcmod::NotifyCalcModDayTick();
@@ -2164,7 +2164,7 @@ void OnHarmonyDailyUpdateBegin(uint64_t gs) {
     t_in_jan2_day = (ph == eu4_xray::PHASE_JAN2);
 }
 
-void OnHarmonyDailyUpdateEnd(uint64_t gs) {
+void OnHarmonyDailyUpdateEndImpl(uint64_t gs) {
     t_in_jan2_day = false;
     if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_post", 0);
     if (!tl_harmony_day.active) return;
@@ -2242,7 +2242,7 @@ void OnHarmonyDailyUpdateEnd(uint64_t gs) {
     }
 }
 
-void OnHarmonyWorldReset() {
+void OnHarmonyWorldResetImpl() {
     t_in_jan2_day = false;
     tl_harmony_day.active = false;
     InvalidateAllCountryTables();

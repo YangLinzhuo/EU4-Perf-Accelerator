@@ -5413,6 +5413,18 @@ void ShutdownVarAccel(bool process_terminating) {
     FlushAccelSummary();
 }
 
+void OnHarmonyDailyUpdateBegin(uint64_t gs) {
+    OnHarmonyDailyUpdateBeginImpl(gs);
+}
+
+void OnHarmonyDailyUpdateEnd(uint64_t gs) {
+    OnHarmonyDailyUpdateEndImpl(gs);
+}
+
+void OnHarmonyWorldReset() {
+    OnHarmonyWorldResetImpl();
+}
+
 ProvFlagBitset* GetOrBuildProvFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, int32_t prov_cnt) {
     return GetOrBuildProvFlagBitsetImpl(flag_id, all_provs, prov_cnt);
 }
