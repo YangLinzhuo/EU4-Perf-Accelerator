@@ -14,7 +14,7 @@ set(PDX_PGO_MODE "OFF" CACHE STRING "Optional MSVC PGO mode: OFF|GEN|USE")
 add_library(perf_baseline_opts INTERFACE)
 target_compile_features(perf_baseline_opts INTERFACE cxx_std_20)
 target_compile_options(perf_baseline_opts INTERFACE
-    /nologo /O2 /W4 /wd4324 /utf-8 /EHsc /fp:precise
+    /nologo /O2 /Zi /W4 /wd4324 /utf-8 /EHsc /fp:precise
 )
 
 # ==============================================================================
@@ -49,6 +49,7 @@ add_library(eu4_perf_accel SHARED
     src/games/eu4/script/var_accel.cpp
     src/games/eu4/script/mt_custom.cpp
     src/games/eu4/diag/deep_xray.cpp
+    src/games/eu4/eu4_perf_accel.rc
 )
 target_include_directories(eu4_perf_accel PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/eu4"
@@ -63,7 +64,7 @@ target_link_libraries(eu4_perf_accel PRIVATE
     mimalloc_static zlibstatic libdeflate_static
     advapi32 psapi user32
 )
-target_link_options(eu4_perf_accel PRIVATE /NOIMPLIB /NOEXP)
+target_link_options(eu4_perf_accel PRIVATE /NOIMPLIB /NOEXP /CETCOMPAT /DEBUG /OPT:REF /OPT:ICF)
 if(MSVC)
     string(TOUPPER "${PDX_PGO_MODE}" _pdx_pgo_mode)
     if(_pdx_pgo_mode STREQUAL "GEN")
@@ -76,6 +77,8 @@ if(MSVC)
 endif()
 set_target_properties(eu4_perf_accel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )
 
 # ==============================================================================
@@ -103,6 +106,8 @@ target_link_libraries(test_offline PRIVATE
 )
 set_target_properties(test_offline PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )
 
 # ==============================================================================
@@ -119,6 +124,8 @@ target_link_libraries(test_engines_standalone PRIVATE
 )
 set_target_properties(test_engines_standalone PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )
 
 # ==============================================================================
@@ -135,6 +142,7 @@ add_custom_command(
 )
 add_library(version_proxy SHARED
     sdk/engine_core/src/loader/version_proxy.cpp
+    sdk/engine_core/src/loader/version_proxy.rc
     "${VERSION_THUNKS_OBJ}"
 )
 target_include_directories(version_proxy PRIVATE "${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader")
@@ -145,4 +153,6 @@ target_link_libraries(version_proxy PRIVATE kernel32)
 set_target_properties(version_proxy PROPERTIES
     OUTPUT_NAME "version"
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )

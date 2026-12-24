@@ -1148,8 +1148,10 @@ void FastProvSlot31_Buildings(ProvCalcCtx* ctx) {
             const int32_t gcnt = *reinterpret_cast<const int32_t*>(bldg + 0x75C);
             if (gcnt > 0) {
                 const auto* garr = *reinterpret_cast<const void* const* const*>(bldg + 0x750);
-                for (int32_t i = 0; i < gcnt; ++i) {
-                    if (garr[i] == trade_good) { src_mod = bldg + 0x1E0; break; }
+                if (garr) {
+                    for (int32_t i = 0; i < gcnt; ++i) {
+                        if (garr[i] == trade_good) { src_mod = bldg + 0x1E0; break; }
+                    }
                 }
             }
         }
@@ -1158,8 +1160,10 @@ void FastProvSlot31_Buildings(ProvCalcCtx* ctx) {
         const int32_t mcnt = *reinterpret_cast<const int32_t*>(bldg + 0x774);
         if (mcnt > 0) {
             const auto* marr = *reinterpret_cast<const void* const* const*>(bldg + 0x768);
-            for (int32_t i = 0; i < mcnt; ++i) {
-                if (marr[i] == trade_good) { has_mfg = true; break; }
+            if (marr) {
+                for (int32_t i = 0; i < mcnt; ++i) {
+                    if (marr[i] == trade_good) { has_mfg = true; break; }
+                }
             }
         }
 

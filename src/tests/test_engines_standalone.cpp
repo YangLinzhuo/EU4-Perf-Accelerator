@@ -48,6 +48,10 @@
 #include "deferred_checksum.h"
 #include "modifier_pool_reuse.h"
 #include "session_lifecycle.h"
+#include "body_contract.h"
+#include "present_adapter.h"
+#include "dxc_shader_cache.h"
+#include "abi_layout.h"
 #include "flag_container_index.h"
 #include "radix_sort16.h"
 #include "x64_trigger_asm.h"
@@ -3086,6 +3090,126 @@ void TestSdkHardeningRegressions() {
     std::printf("[PASS] SDK Hardening Regressions (CCH random+delta+packed, PGM dup+tail, PurityLattice cycle+topo, KSWI2 cols=0, PLL/IWCOJ bounds, Spool SyncDirect, Coalescer re-entrancy, JIT skip-loop/INT32_MIN, SigEngine wrap/UTF16) verified\n");
 }
 
+void TestNextGenJominiAndClangFoundation() {
+    // 1. Clang/LLVM BodyContract resilience (multi-byte NOPs + UD2 pass-through).
+    {
+        static constexpr uint8_t kFnClean[] = {
+            0x48, 0x8B, 0x81, 0x20, 0x01, 0x00, 0x00, // mov rax, [rcx+0x120]
+            0x0F, 0x0B,                               // ud2
+            0xC3                                      // ret
+        };
+        static constexpr uint8_t kFnWithClangNopPad[] = {
+            0x48, 0x8B, 0x81, 0x20, 0x01, 0x00, 0x00,
+            0x0F, 0x0B,
+            0xC3,
+            0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,       // 6-byte Clang NOP pad
+            0x0F, 0x1F, 0x40, 0x00                    // 4-byte Clang NOP pad
+        };
+        const auto d0 = sig_engine::ComputeNormalizedBodyContract(kFnClean, sizeof(kFnClean));
+        const auto d1 = sig_engine::ComputeNormalizedBodyContract(kFnWithClangNopPad, sizeof(kFnWithClangNopPad));
+        CHECK(d0.disp_hash != 0ULL && d0.disp_hash == d1.disp_hash && d0.body_hash == d1.body_hash,
+              "Clang multi-byte NOP tail padding produces identical BodyContract hash");
+    }
+
+    // 2. Dynamic CFG target registration (no-op on non-CFG process, zero static IAT).
+    {
+        CHECK(eng::mem::RegisterCfgValidCallTarget(reinterpret_cast<void*>(&TestNextGenJominiAndClangFoundation)),
+              "RegisterCfgValidCallTarget succeeds cleanly");
+    }
+
+    // 3. DXGI Flip-Model ALLOW_TEARING & Vulkan dynamic dispatch adapter.
+    {
+        eng::gfx::ResetPresentAdapterForTest();
+        eng::gfx::PresentPolicy pol{};
+        pol.allow_tearing   = true;
+        pol.force_vsync_off = true;
+        pol.is_flip_model   = true;
+        pol.is_windowed     = true;
+        const auto p_ok = eng::gfx::NormalizeDxgiPresentParams(1u, 0u, pol, true);
+        CHECK(p_ok.sync_interval == 0u && (p_ok.flags & 0x200u) == 0x200u,
+              "NormalizeDxgiPresentParams enables ALLOW_TEARING on flip-model windowed interval=0");
+        const auto p_test = eng::gfx::NormalizeDxgiPresentParams(1u, 0x1u, pol, true);
+        CHECK(p_test.sync_interval == 1u && (p_test.flags & 0x200u) == 0u,
+              "NormalizeDxgiPresentParams preserves DXGI_PRESENT_TEST untouched");
+        pol.force_vsync_off = false;
+        const auto p_vsync = eng::gfx::NormalizeDxgiPresentParams(1u, 0x200u, pol, true);
+        CHECK(p_vsync.sync_interval == 1u && (p_vsync.flags & 0x200u) == 0u,
+              "NormalizeDxgiPresentParams strips ALLOW_TEARING when sync_interval != 0");
+
+        static int s_vk_orig_calls = 0;
+        s_vk_orig_calls = 0;
+        auto mock_vk_present = +[](void*, const void*) noexcept -> int32_t {
+            ++s_vk_orig_calls;
+            return 0;
+        };
+        static auto s_mock_vk_present = mock_vk_present;
+        auto mock_gdpa = +[](void*, const char* name) noexcept -> void* {
+            if (name && std::strcmp(name, "vkQueuePresentKHR") == 0) {
+                return reinterpret_cast<void*>(s_mock_vk_present);
+            }
+            return nullptr;
+        };
+        static int s_vk_obs_calls = 0;
+        s_vk_obs_calls = 0;
+        auto vk_obs = +[](void*, const void*, void*) noexcept -> bool {
+            return (++s_vk_obs_calls) == 1; // pass 1st, skip 2nd
+        };
+        eng::gfx::FnVkGetDeviceProcAddr wrapped_gdpa = nullptr;
+        CHECK(eng::gfx::InstallVulkanPresentDispatchHook(mock_gdpa, vk_obs, nullptr, &wrapped_gdpa) && wrapped_gdpa != nullptr,
+              "InstallVulkanPresentDispatchHook installs wrapper");
+        auto wrapped_present = reinterpret_cast<eng::gfx::FnVkQueuePresentKHR>(wrapped_gdpa(nullptr, "vkQueuePresentKHR"));
+        CHECK(wrapped_present != nullptr, "Wrapped vkGetDeviceProcAddr returns intercepted vkQueuePresentKHR");
+        CHECK(wrapped_present(nullptr, nullptr) == 0 && s_vk_orig_calls == 1, "Vulkan present pass-through");
+        CHECK(wrapped_present(nullptr, nullptr) == 0 && s_vk_orig_calls == 1, "Vulkan present observer skip");
+        const auto st = eng::gfx::GetPresentAdapterStats();
+        CHECK(st.vk_present_calls == 2u && st.vk_present_skipped == 1u && st.vk_hook_installed,
+              "PresentAdapterStats tracks Vulkan calls/skips");
+        eng::gfx::ResetPresentAdapterForTest();
+    }
+
+    // 4. DX12 DXC shader cache key domain separation.
+    {
+        const char src[] = "float4 main() : SV_TARGET { return 1; }";
+        eng::gfx::DxcBufferView buf{ src, sizeof(src) - 1u, 0u };
+        const wchar_t* args_a[] = { L"-T", L"ps_6_0", L"-E", L"main" };
+        const wchar_t* args_b[] = { L"-T", L"ps_6_6", L"-E", L"main" };
+        const auto ka = eng::gfx::ComputeDxcCompileCacheKey(buf, args_a, 4u);
+        const auto kb = eng::gfx::ComputeDxcCompileCacheKey(buf, args_b, 4u);
+        CHECK(ka.h1 != 0ULL && !(ka == kb), "ComputeDxcCompileCacheKey distinguishes shader profile args");
+    }
+
+    // 5. ABI LayoutTraits (MSVC vs Itanium libstdc++ vs libc++).
+    {
+        alignas(8) uint8_t msvc_sso[32]{};
+        std::memcpy(msvc_sso, "eu4_ok", 6u);
+        *reinterpret_cast<size_t*>(msvc_sso + 0x10) = 6u;
+        *reinterpret_cast<size_t*>(msvc_sso + 0x18) = 15u;
+        CHECK(eng::abi::ReadStdStringView<eng::abi::AbiKind::MsvcX64>(msvc_sso) == "eu4_ok",
+              "AbiKind::MsvcX64 SSO read");
+
+        alignas(8) uint8_t libcxx_sso[24]{};
+        libcxx_sso[0] = static_cast<uint8_t>(6u << 1);
+        std::memcpy(libcxx_sso + 1, "jomini", 6u);
+        CHECK(eng::abi::ReadStdStringView<eng::abi::AbiKind::ItaniumLibCxx>(libcxx_sso) == "jomini",
+              "AbiKind::ItaniumLibCxx SSO read");
+        CHECK(eng::abi::AdjustVTableSlotAfterDtor<eng::abi::AbiKind::MsvcX64>(4u) == 4u &&
+              eng::abi::AdjustVTableSlotAfterDtor<eng::abi::AbiKind::ItaniumLibCxx>(4u) == 5u,
+              "AdjustVTableSlotAfterDtor accounts for dual Itanium dtor slots");
+    }
+
+    // 6. Jomini Paradox Launcher v2 content_load.json parser.
+    {
+        std::vector<std::string> mods;
+        const std::string cjson =
+            "{\"enabledMods\":[{\"path\":\"mod/ugc_12345.mod\",\"nested\":{\"path\":\"ignored\"}},\"mod/local_pack.mod\"]}";
+        ckit::mod::ParseContentLoadJson(cjson, mods);
+        CHECK(mods.size() == 2u && mods[0] == "mod/ugc_12345.mod" && mods[1] == "mod/local_pack.mod",
+              "ParseContentLoadJson extracts object-array and string-array mods while ignoring nested keys");
+    }
+
+    std::printf("[PASS] Next-Gen Jomini & Clang/LLVM Foundation (Clang NOP/UD2 BodyContract, CFG target reg, DX12/Vulkan PresentAdapter, DXC cache key, MSVC/Itanium AbiLayout, content_load.json) verified\n");
+}
+
 }
 
 int main() {
@@ -3110,6 +3234,7 @@ int main() {
     TestCombinatorialAlgoCore();
     TestLargePageIoRingAndBoolFold();
     TestSdkHardeningRegressions();
+    TestNextGenJominiAndClangFoundation();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);
