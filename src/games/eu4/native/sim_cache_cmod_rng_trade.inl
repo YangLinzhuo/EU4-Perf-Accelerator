@@ -1006,7 +1006,7 @@ void InitWave1Hooks(uintptr_t eu4_base) {
     if (eu4::kHookIsTradeNodeDownstream.rva != 0) {
         g_w1_trade_dag_installed = InstallHookSpec(eu4::kHookIsTradeNodeDownstream, &Hook_IsTradeNodeDownstream, &g_orig_trade_downstream);
     }
-    if (eu4::kHookCtryRemoveTimedMods.rva != 0 && eu4::RVA_Vtbl_CountryModExpPred != 0) {
+    if (!g_cfg.harmony_coexist && eu4::kHookCtryRemoveTimedMods.rva != 0 && eu4::RVA_Vtbl_CountryModExpPred != 0) {
         g_w1_ctry_prune_installed = InstallHookSpec(eu4::kHookCtryRemoveTimedMods, &Hook_CtryRemoveTimedMods, &g_orig_ctry_rm_mods);
     }
     if (eu4::kHookUpdateTrust.rva != 0 && eu4::RVA_Defines_BaseTrust != 0) {

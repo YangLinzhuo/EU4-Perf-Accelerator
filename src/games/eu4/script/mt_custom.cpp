@@ -212,6 +212,17 @@ struct PlanSlot {
 };
 PlanSlot* g_plan_cache = nullptr;
 
+void InvalidatePlanCacheForSessionReset() {
+    if (!g_plan_cache) return;
+    for (uint32_t i = 0; i < kPlanCacheSize; ++i) {
+        if (g_plan_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+            delete g_plan_cache[i].plan;
+            g_plan_cache[i].plan = nullptr;
+            g_plan_cache[i].key.store(0u, std::memory_order_release);
+        }
+    }
+}
+
 __forceinline bool IsHoistableCrossScope(uint32_t flags) {
     // Never hoist event_target (0x1000), since the loop body may rebind it via save_event_target_as.
     uint32_t sb = flags & ~0x4000u;
@@ -2194,6 +2205,7 @@ bool InitMtCustom(uintptr_t eu4_base, const MtCustomConfig& cfg) {
     g_fn_lookup_prov_group = reinterpret_cast<FnLookupProvGroup>(eu4_base + eu4::RVA_LookupProvGroup);
     g_fn_lookup_region     = reinterpret_cast<FnLookupRegion>(eu4_base + eu4::RVA_LookupRegion);
     g_plan_cache          = new PlanSlot[kPlanCacheSize]();
+    eu4_simcache::RegisterSessionResetCallback(&InvalidatePlanCacheForSessionReset);
 
     if (cfg.loop_prefilter) {
         auto try_vhook = [&](const eu4::VTableHookSpec& v, void* detour, void** orig) -> bool {

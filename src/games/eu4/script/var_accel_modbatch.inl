@@ -2242,9 +2242,91 @@ void OnHarmonyDailyUpdateEndImpl(uint64_t gs) {
     }
 }
 
+void InvalidateAstCachesForSessionReset() {
+    if (g_ast_cache) {
+        for (uint32_t i = 0; i < kAstCacheSize; ++i) {
+            if (g_ast_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+                g_ast_cache[i].var_id = 0u;
+                g_ast_cache[i].key.store(0u, std::memory_order_release);
+            }
+        }
+    }
+    if (g_block_cache) {
+        for (uint32_t i = 0; i < kBlockCacheSize; ++i) {
+            if (g_block_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+                g_block_cache[i].block = nullptr;
+                g_block_cache[i].if_limit_trig = nullptr;
+                g_block_cache[i].if_else_obj = nullptr;
+                g_block_cache[i].kind = 0u;
+                g_block_cache[i].has_else = 0u;
+                g_block_cache[i].key.store(0u, std::memory_order_release);
+            }
+        }
+    }
+    if (g_trig_cache) {
+        for (uint32_t i = 0; i < kTrigCacheSize; ++i) {
+            if (g_trig_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+                g_trig_cache[i].trig = nullptr;
+                g_trig_cache[i].key.store(0u, std::memory_order_release);
+            }
+        }
+    }
+    if (g_var_arith_cache) {
+        for (uint32_t i = 0; i < kVarArithCacheSz; ++i) {
+            if (g_var_arith_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+                g_var_arith_cache[i].va = nullptr;
+                g_var_arith_cache[i].key.store(0u, std::memory_order_release);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < kTswCacheSz; ++i) {
+        if (g_tsw_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+            delete g_tsw_cache[i].comp;
+            g_tsw_cache[i].comp = nullptr;
+            g_tsw_cache[i].state = 0u;
+            g_tsw_cache[i].trig_vtbl_rva = 0u;
+            g_tsw_cache[i].key.store(0u, std::memory_order_release);
+        }
+    }
+    for (uint32_t i = 0; i < kStaticCultCacheSz; ++i) {
+        if (g_static_cult_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+            g_static_cult_cache[i].cult_ptr = 0u;
+            g_static_cult_cache[i].key.store(0u, std::memory_order_release);
+        }
+    }
+    for (uint32_t i = 0; i < kStaticXScopeCacheSz; ++i) {
+        if (g_static_xscope_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+            g_static_xscope_cache[i].pid = 0;
+            g_static_xscope_cache[i].tag = 0ULL;
+            g_static_xscope_cache[i].key.store(0u, std::memory_order_release);
+        }
+    }
+    for (uint32_t i = 0; i < kEveryCtryCacheSz; ++i) {
+        if (g_every_ctry_cache[i].key.load(std::memory_order_relaxed) != 0u) {
+            delete g_every_ctry_cache[i].plan;
+            g_every_ctry_cache[i].plan = nullptr;
+            g_every_ctry_cache[i].key.store(0u, std::memory_order_release);
+        }
+    }
+}
+
 void OnHarmonyWorldResetImpl() {
     t_in_jan2_day = false;
     tl_harmony_day.active = false;
+    t_dirty_estate_cnt = 0u;
+    t_dirty_ctry_mod_cnt = 0u;
+    if (t_dirty_prov_mod_cnt > 0u && t_dirty_prov_q) {
+        for (uint32_t i = 0; i < t_dirty_prov_mod_cnt; ++i) {
+            uint32_t pid = t_dirty_prov_q->pids[i];
+            if (pid < kMaxProvinces) {
+                uint32_t w = pid >> 6;
+                uint64_t b = 1ULL << (pid & 63u);
+                t_dirty_prov_q->dirty_bits[w]  &= ~b;
+                t_dirty_prov_q->revolt_bits[w] &= ~b;
+            }
+        }
+    }
+    t_dirty_prov_mod_cnt = 0u;
     InvalidateAllCountryTables();
     InvalidateAllProvinceTables();
     if (g_country_ptr_map) {
