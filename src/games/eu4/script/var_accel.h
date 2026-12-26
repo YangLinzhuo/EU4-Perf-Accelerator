@@ -35,6 +35,7 @@ struct AccelConfig {
     bool fast_trade_route_clear = true;
     bool allow_mt_custom_hooks = true;
     bool allow_v4_daily_monthly = true;
+    bool harmony_coexist = false;
     bool verify_rk = false;
     bool deep_xray = false;
     uint32_t auto_exit_days = 0;
@@ -47,6 +48,9 @@ struct AccelConfig {
 };
 
 bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg);
+void OnHarmonyDailyUpdateBegin(uint64_t gs);
+void OnHarmonyDailyUpdateEnd(uint64_t gs);
+void OnHarmonyWorldReset();
 void FlushAccelSummary();
 double GetQpcToMs();
 void ShutdownVarAccel(bool process_terminating = false);

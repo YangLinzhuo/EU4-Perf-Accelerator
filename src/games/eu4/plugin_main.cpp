@@ -41,7 +41,15 @@ namespace {
 enum class RunMode { Disabled, Verify, Accel };
 RunMode g_run_mode = RunMode::Disabled;
 bool g_initialized = false;
+bool g_harmony_coexist = false;
+HMODULE g_self_module = nullptr;
 std::atomic<bool> g_in_dllmain_attach{false};
+
+bool IsHarmonyCoexistEnvSet() {
+    char buf[16] = {};
+    DWORD n = GetEnvironmentVariableA("EU4_HARMONY_COEXIST", buf, static_cast<DWORD>(sizeof(buf)));
+    return n > 0 && buf[0] == '1';
+}
 
 struct ActiveSubsystems {
     bool sim_cache    = false;
@@ -161,17 +169,35 @@ void FormatPeSummary(eng::compat::PeIdentity& pe_id, eu4::Storefront sf) {
                 eng::compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed) ? 1 : 0);
 }
 
-void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
+void InitPlugin(HMODULE hMod, bool outside_loader_lock, bool harmony_coexist = false, const char* override_ini_path = nullptr) {
     if (g_initialized) return;
     g_initialized = true;
+    g_harmony_coexist = harmony_coexist;
 
     char dir[MAX_PATH] = {};
     GetDllDirectory(hMod, dir, sizeof(dir));
     wchar_t wdir[4096] = {};
     GetDllDirectoryW(hMod, wdir, 4096);
 
+    char ini[MAX_PATH] = {};
     wchar_t wini[4096] = {};
-    _snwprintf_s(wini, 4096, _TRUNCATE, L"%seu4_perf_accel.ini", wdir);
+    if (override_ini_path && override_ini_path[0] != '\0') {
+        strncpy_s(ini, sizeof(ini), override_ini_path, _TRUNCATE);
+        MultiByteToWideChar(CP_UTF8, 0, override_ini_path, -1, wini, 4096);
+    } else if (harmony_coexist) {
+        wchar_t harmony_wini[4096] = {};
+        _snwprintf_s(harmony_wini, 4096, _TRUNCATE, L"%seu4_perf_accel_harmony.ini", wdir);
+        if (GetFileAttributesW(harmony_wini) != INVALID_FILE_ATTRIBUTES) {
+            wcsncpy_s(wini, 4096, harmony_wini, _TRUNCATE);
+            _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%seu4_perf_accel_harmony.ini", dir);
+        } else {
+            _snwprintf_s(wini, 4096, _TRUNCATE, L"%seu4_perf_accel.ini", wdir);
+            _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%seu4_perf_accel.ini", dir);
+        }
+    } else {
+        _snwprintf_s(wini, 4096, _TRUNCATE, L"%seu4_perf_accel.ini", wdir);
+        _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%seu4_perf_accel.ini", dir);
+    }
     eng::ini::IniDoc ini_doc;
     ini_doc.LoadFromFileW(wini);
 
@@ -192,7 +218,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
     auto pe_id = eng::compat::InitCompatShield(eu4_base, reinterpret_cast<uintptr_t>(hMod), "eu4_perf_accel.dll");
 
     bool crash_dump_armed = false;
-    if (outside_loader_lock && ini_doc.GetBool("general", "crash_dump", true)) {
+    if (!harmony_coexist && outside_loader_lock && ini_doc.GetBool("general", "crash_dump", true)) {
         wchar_t dump_dir[4096]{};
         char base_log_path[MAX_PATH]{};
         _snwprintf_s(dump_dir, 4096, _TRUNCATE, L"%sdumps", wdir);
@@ -218,7 +244,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         eng::diag::HealthReport hr{};
         hr.game                       = "eu4";
         hr.plugin_version             = EU4_PERF_VERSION_TAG;
-        hr.init_mode                  = outside_loader_lock ? "deferred_mt" : "dllmain_sync";
+        hr.init_mode                  = harmony_coexist ? "harmony_coexist" : (outside_loader_lock ? "deferred_mt" : "dllmain_sync");
         hr.host_pe_summary            = pe_id.summary;
         hr.pe_timestamp               = pe_id.timestamp;
         hr.pe_size_of_image           = pe_id.size_of_image;
@@ -243,8 +269,8 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         eng::diag::WriteHealthReportJson(health_path, hr);
     };
 
-    const bool use_dyn_default = ini_doc.GetBool("general", "use_dynamic_sigs", true);
-    const bool force_dyn       = ini_doc.GetBool("general", "force_dynamic_sigs", false);
+    const bool use_dyn_default = !harmony_coexist && ini_doc.GetBool("general", "use_dynamic_sigs", true);
+    const bool force_dyn       = !harmony_coexist && ini_doc.GetBool("general", "force_dynamic_sigs", false);
     const uint8_t body_contract_mode = static_cast<uint8_t>(ini_doc.GetIntClamped("general", "body_contract_mode", 1, 0, 2));
 
     eu4::Storefront sf = eu4::Storefront::Unknown;
@@ -274,7 +300,8 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
                 }
             } else {
                 const eng::compat::PeAnchorSpec anchors[2] = {
-                    { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
+                    { harmony_coexist ? eu4::kHookGetVariable.rva : eu4::kHookDailyUpdate.rva,
+                      harmony_coexist ? eu4::kHookGetVariable.prologue : eu4::kHookDailyUpdate.prologue, 5, true },
                     { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
                 };
                 pe_id.anchors_ok = eng::compat::VerifyPeAnchors(eu4_base, anchors, 2);
@@ -372,6 +399,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         const bool legacy_startup_xray = ini_doc.GetBool("accel", "startup_xray", false);
         acfg.allow_mt_custom_hooks  = (!used_dyn_sigs || sig_rep.caps.mt_custom);
         acfg.allow_v4_daily_monthly = (!used_dyn_sigs || sig_rep.caps.v4_daily_monthly);
+        acfg.harmony_coexist        = harmony_coexist;
 
         if (use_custom || is_verify) {
             acfg.fast_variables       = ini_doc.GetBool("universal", "fast_variables", true);
@@ -413,8 +441,16 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         acfg.fast_rel_noop          = ini_doc.GetBool("universal", "fast_rel_noop", true);
         acfg.fast_ai_prov_val       = ini_doc.GetBool("universal", "fast_ai_prov_val", true);
         acfg.fast_parser            = ini_doc.GetBool("universal", "fast_parser", true);
-        acfg.fast_trade_route_clear = (!used_dyn_sigs || sig_rep.caps.sim_cache) &&
+        acfg.fast_trade_route_clear = !harmony_coexist && (!used_dyn_sigs || sig_rep.caps.sim_cache) &&
                                       ini_doc.GetBool("universal", "fast_trade_route_clear", true);
+        if (harmony_coexist) {
+            acfg.fast_parser            = false;
+            acfg.fast_refresh_knowledge = false;
+            acfg.fast_truce_check       = false;
+            acfg.fast_rel_noop          = false;
+            acfg.fast_ai_prov_val       = false;
+            acfg.fast_slab_alloc        = false;
+        }
         acfg.verify_rk              = ini_doc.GetBool("universal", "verify_rk", false);
         acfg.auto_exit_days         = static_cast<uint32_t>(ini_doc.GetInt("accel", "auto_exit_days", 0));
 
@@ -507,6 +543,12 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
                 _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, "[Profile] %s", chosen_label);
             }
             eng::log::AppendLinePath(acfg.log_path, pbuf);
+            if (harmony_coexist) {
+                _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE,
+                            EU4_PERF_LOG_PREFIX " [HarmonyCoexist] Active (ini=\"%s\"): daily/world-reset bridged by eu4-harmony; conflicting render/thread/parser/rk/zip/slab hooks disabled.",
+                            ini);
+                eng::log::AppendLinePath(acfg.log_path, pbuf);
+            }
         }
 
         g_active = {};
@@ -528,7 +570,9 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
                             dis_var ? "force-disabled by override" : "returned false");
                 eng::log::AppendLinePath(acfg.log_path, vbuf);
 
-                if (eu4::kHookDailyUpdate.rva != 0u && eu4::kHookDailyUpdate.near_len >= 5u &&
+                if (harmony_coexist) {
+                    daily_tick_ok = true;
+                } else if (eu4::kHookDailyUpdate.rva != 0u && eu4::kHookDailyUpdate.near_len >= 5u &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookDailyUpdate.rva,
                                              eu4::kHookDailyUpdate.prologue, eu4::kHookDailyUpdate.len)) {
                     daily_tick_ok = perf_hook::InstallHookNear5(
@@ -554,16 +598,16 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
                 }
             }
 
-            const bool dis_parser    = IsSubForceDisabled("parser", "parser_accel", "startup");
-            const bool dis_rk        = IsSubForceDisabled("rk", "rk_accel");
-            const bool dis_zip       = IsSubForceDisabled("zip", "zip_accel");
-            const bool dis_mp        = IsSubForceDisabled("mp", "mp_transfer");
-            const bool dis_frame_gov = IsSubForceDisabled("frame_gov", "frame_governor");
-            const bool dis_tpool     = IsSubForceDisabled("thread_pool", "parallel_pool");
+            const bool dis_parser    = harmony_coexist || IsSubForceDisabled("parser", "parser_accel", "startup");
+            const bool dis_rk        = harmony_coexist || IsSubForceDisabled("rk", "rk_accel");
+            const bool dis_zip       = harmony_coexist || IsSubForceDisabled("zip", "zip_accel");
+            const bool dis_mp        = harmony_coexist || IsSubForceDisabled("mp", "mp_transfer");
+            const bool dis_frame_gov = harmony_coexist || IsSubForceDisabled("frame_gov", "frame_governor");
+            const bool dis_tpool     = harmony_coexist || IsSubForceDisabled("thread_pool", "parallel_pool");
             const bool dis_simcache  = IsSubForceDisabled("sim_cache");
-            const bool dis_pathrange = IsSubForceDisabled("path_range");
+            const bool dis_pathrange = harmony_coexist || IsSubForceDisabled("path_range");
             const bool dis_calcmod   = IsSubForceDisabled("calcmod", "calcmod_accel");
-            const bool dis_render    = IsSubForceDisabled("render", "render_accel");
+            const bool dis_render    = harmony_coexist || IsSubForceDisabled("render", "render_accel");
             const bool dis_mt        = IsSubForceDisabled("mt_custom");
 
             if (!dis_parser && acfg.fast_parser) {
@@ -657,17 +701,18 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
             const bool sc_ok = !dis_simcache && daily_tick_ok && change_tags_ok &&
                                (!used_dyn_sigs || sig_rep.caps.sim_cache);
             const bool v4_dm_ok = (!used_dyn_sigs || sig_rep.caps.v4_daily_monthly);
+            scfg.harmony_coexist     = harmony_coexist;
             scfg.v4_daily_monthly    = v4_dm_ok;
             scfg.rel_strength_cache  = sc_ok && ini_doc.GetBool("universal", "fast_rel_strength_cache", true);
             scfg.prov_dev_dbsp_cache = sc_ok && ini_doc.GetBool("universal", "fast_prov_dev_cache", true);
-            scfg.mil_access_cache    = sc_ok && ini_doc.GetBool("universal", "fast_mil_access_cache", true);
+            scfg.mil_access_cache    = !harmony_coexist && sc_ok && ini_doc.GetBool("universal", "fast_mil_access_cache", true);
             scfg.fort_level_cache    = sc_ok && ini_doc.GetBool("universal", "fast_fort_level_cache", true);
             scfg.winter_cache        = sc_ok && ini_doc.GetBool("universal", "fast_winter_cache", true);
             scfg.prov_prune_cache    = sc_ok && ini_doc.GetBool("universal", "fast_prov_prune_cache", true);
-            scfg.trade_route_clear   = sc_ok && var_ok && ini_doc.GetBool("universal", "fast_trade_route_clear", true);
-            scfg.border_dist_fast    = sc_ok && ini_doc.GetBool("universal", "fast_border_dist", true);
+            scfg.trade_route_clear   = !harmony_coexist && sc_ok && var_ok && ini_doc.GetBool("universal", "fast_trade_route_clear", true);
+            scfg.border_dist_fast    = !harmony_coexist && sc_ok && ini_doc.GetBool("universal", "fast_border_dist", true);
             scfg.rebel_fac_hoist     = sc_ok && ini_doc.GetBool("universal", "fast_rebel_fac_hoist", true);
-            scfg.trade_power_cache   = sc_ok && v4_dm_ok && ini_doc.GetBool("universal", "fast_trade_power_cache", true);
+            scfg.trade_power_cache   = !harmony_coexist && sc_ok && v4_dm_ok && ini_doc.GetBool("universal", "fast_trade_power_cache", true);
             scfg.enabled             = scfg.rel_strength_cache || scfg.prov_dev_dbsp_cache || scfg.mil_access_cache ||
                                        scfg.fort_level_cache || scfg.winter_cache || scfg.prov_prune_cache ||
                                        scfg.trade_route_clear || scfg.border_dist_fast || scfg.rebel_fac_hoist ||
@@ -878,18 +923,67 @@ void ShutdownPlugin(bool process_terminating) {
     eng::log::ShutdownAsyncLogger(process_terminating);
     g_active = {};
     g_initialized = false;
+    g_harmony_coexist = false;
+}
+
+}
+
+extern "C" {
+
+__declspec(dllexport) int eu4_perf_init_for_harmony(uintptr_t eu4_base, const char* ini_path_utf8) {
+    if (!g_self_module) return 0;
+    uintptr_t self_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (eu4_base != 0 && self_base != 0 && eu4_base != self_base) {
+        return 0;
+    }
+    InitPlugin(g_self_module, true, true, ini_path_utf8);
+    return (g_initialized && (g_active.var_accel || g_active.sim_cache || g_active.calcmod)) ? 1 : 0;
+}
+
+__declspec(dllexport) void eu4_perf_on_daily_begin(uint64_t world_ptr) {
+    if (!g_initialized || !g_harmony_coexist) return;
+    if (g_active.var_accel) {
+        eu4_accel::OnHarmonyDailyUpdateBegin(world_ptr);
+        return;
+    }
+    eu4_simcache::PollWorldInstanceChange(static_cast<uintptr_t>(world_ptr));
+    eu4_simcache::InvalidateSimCachesGlobal();
+    eu4_calcmod::NotifyCalcModDayTick();
+}
+
+__declspec(dllexport) void eu4_perf_on_daily_end(uint64_t world_ptr) {
+    if (!g_initialized || !g_harmony_coexist) return;
+    if (g_active.var_accel) {
+        eu4_accel::OnHarmonyDailyUpdateEnd(world_ptr);
+    }
+}
+
+__declspec(dllexport) void eu4_perf_on_world_reset() {
+    if (!g_initialized || !g_harmony_coexist) return;
+    if (g_active.var_accel) {
+        eu4_accel::OnHarmonyWorldReset();
+    }
+    eu4_simcache::InvalidateSimCachesGlobal();
+    eu4_simcache::NotifySessionReset();
+}
+
+__declspec(dllexport) void eu4_perf_shutdown(int process_terminating) {
+    ShutdownPlugin(process_terminating != 0);
 }
 
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
+        g_self_module = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
-        g_in_dllmain_attach.store(true, std::memory_order_release);
-        const bool scheduled = eng::startup::ScheduleDeferredStartup(&DeferredInitEntry, hinstDLL);
-        g_in_dllmain_attach.store(false, std::memory_order_release);
-        if (!scheduled) {
-            InitPlugin(hinstDLL, false);
+        if (!IsHarmonyCoexistEnvSet()) {
+            g_in_dllmain_attach.store(true, std::memory_order_release);
+            const bool scheduled = eng::startup::ScheduleDeferredStartup(&DeferredInitEntry, hinstDLL);
+            g_in_dllmain_attach.store(false, std::memory_order_release);
+            if (!scheduled) {
+                InitPlugin(hinstDLL, false);
+            }
         }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         ShutdownPlugin(lpvReserved != nullptr);

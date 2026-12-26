@@ -3887,7 +3887,7 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
     InstallHookSpec(eu4::kHookGSInitSavegame, &Hook_InitSavegame, &g_orig_init_save);
 
     bool mut_ok = false;
-    if (cfg.mil_access_cache || cfg.trade_power_cache) {
+    if (!cfg.harmony_coexist && (cfg.mil_access_cache || cfg.trade_power_cache)) {
         {
             perf_hook::PatchTransaction txn(false);
             mut_ok = InstallHookSpec(eu4::kHookDiploSetRelEntry,   &Hook_MilMutatorWrap<&g_orig_diplo_set>,    &g_orig_diplo_set) &&
@@ -3932,10 +3932,10 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
             g_prune_barriers_ok = (add_ok && read_ok);
         }
     }
-    if (cfg.trade_route_clear) {
+    if (!cfg.harmony_coexist && cfg.trade_route_clear) {
         g_trdclr_installed = InstallHookSpec(eu4::kProbeCtryTrdRouteClr, &Hook_UpdateTradeRouteClear, &g_orig_trd_clr);
     }
-    if (cfg.border_dist_fast) {
+    if (!cfg.harmony_coexist && cfg.border_dist_fast) {
         fn_border_presync  = reinterpret_cast<FnBorderPreSync>(eu4_base + eu4::RVA_Fn_BorderPreSync);
         fn_set_border_dist = reinterpret_cast<FnSetBorderDist>(eu4_base + eu4::RVA_Fn_SetBorderDist);
         fn_is_overseas     = reinterpret_cast<FnIsOverseas>(eu4_base + eu4::RVA_Fn_IsOverseas);

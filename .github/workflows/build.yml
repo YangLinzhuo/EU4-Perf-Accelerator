@@ -67,11 +67,12 @@ jobs:
         run: |
           $stage = "dist\EU4-Perf-Accelerator"
           New-Item -ItemType Directory -Force "$stage\plugins" | Out-Null
-          Copy-Item "src\build\version.dll"               "$stage\version.dll"
-          Copy-Item "src\build\eu4_perf_accel.dll"        "$stage\plugins\eu4_perf_accel.dll"
-          Copy-Item "config\eu4_perf_accel.ini"           "$stage\plugins\eu4_perf_accel.ini"
-          Copy-Item "config\安装方法.txt"                 "$stage\安装方法.txt"
-          Copy-Item "README.md","README_CN.md","LICENSE"  "$stage\"
+          Copy-Item "src\build\version.dll"                     "$stage\version.dll"
+          Copy-Item "src\build\eu4_perf_accel.dll"              "$stage\plugins\eu4_perf_accel.dll"
+          Copy-Item "config\eu4_perf_accel.ini"                 "$stage\plugins\eu4_perf_accel.ini"
+          Copy-Item "config\eu4_perf_accel_harmony.ini"         "$stage\plugins\eu4_perf_accel_harmony.ini"
+          Copy-Item "config\安装方法.txt"                       "$stage\安装方法.txt"
+          Copy-Item "README.md","README_CN.md","LICENSE"        "$stage\"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\EU4-Perf-Accelerator-win64.zip" -Force
 
           $pdbList = @()

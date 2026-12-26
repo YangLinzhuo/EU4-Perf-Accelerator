@@ -5025,6 +5025,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         &eu4::kHookProvReset, &eu4::kHookCountryCalcMod
     };
     for (const auto* s : core_inline) {
+        if (cfg.harmony_coexist && s == &eu4::kHookDailyUpdate) continue;
         if (!check_req_inline(*s)) return false;
     }
     if (cfg.estate_batch || cfg.deep_xray) {
@@ -5153,12 +5154,15 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
 
     bool ok = true;
 
-    ok &= InstallNear5Typed(eu4::kHookDailyUpdate, &DetourDailyUpdateBench, &g_orig_daily_update);
+    if (!cfg.harmony_coexist) {
+        ok &= InstallNear5Typed(eu4::kHookDailyUpdate, &DetourDailyUpdateBench, &g_orig_daily_update);
+    }
     ok &= InstallNear5Typed(eu4::kHookDailySub, &DetourDailySubXRay, &g_orig_daily_sub);
     ok &= InstallNear5Typed(eu4::kHookMonthlySub, &DetourMonthlySubXRay, &g_orig_monthly_sub);
     ok &= InstallNear5Typed(eu4::kHookProvReset, &DetourProvReset, &g_orig_prov_reset);
     ok &= InstallNear5Typed(eu4::kHookCountryCalcMod, &DetourCalcModXRay, &g_orig_country_calc_mod);
     eu4_simcache::RegisterSessionResetCallback([]() {
+        InvalidateAstCachesForSessionReset();
         InvalidateProvFlagIndex();
         InvalidateCountryFlagIndex();
         NotifyCountryModBloomGlobalInvalidate();
@@ -5408,6 +5412,18 @@ void FlushAccelSummary() {
 void ShutdownVarAccel(bool process_terminating) {
     (void)process_terminating;
     FlushAccelSummary();
+}
+
+void OnHarmonyDailyUpdateBegin(uint64_t gs) {
+    OnHarmonyDailyUpdateBeginImpl(gs);
+}
+
+void OnHarmonyDailyUpdateEnd(uint64_t gs) {
+    OnHarmonyDailyUpdateEndImpl(gs);
+}
+
+void OnHarmonyWorldReset() {
+    OnHarmonyWorldResetImpl();
 }
 
 ProvFlagBitset* GetOrBuildProvFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, int32_t prov_cnt) {
