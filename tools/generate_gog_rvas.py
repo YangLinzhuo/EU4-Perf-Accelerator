@@ -18,8 +18,11 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RVAS_H    = os.path.join(REPO_ROOT, "src", "games", "eu4", "abi", "eu4_rvas.h")
 OUT_INL   = os.path.join(REPO_ROOT, "src", "games", "eu4", "abi", "eu4_rvas_gog.inl")
 
-STEAM_EXE = sys.argv[1] if len(sys.argv) > 1 else r"E:\SteamLibrary\steamapps\common\Europa Universalis IV\eu4.exe"
-GOG_EXE   = sys.argv[2] if len(sys.argv) > 2 else r"C:\Users\Nsyw\.gemini\antigravity\brain\ef93bd12-e2b1-46b6-9456-0b2ef96f9230\scratch\gog_eu4\eu4.exe"
+if len(sys.argv) < 3:
+    print("Usage: generate_gog_rvas.py <steam_eu4.exe> <gog_eu4.exe>")
+    sys.exit(2)
+STEAM_EXE = sys.argv[1]
+GOG_EXE   = sys.argv[2]
 
 st_pe = pefile.PE(STEAM_EXE, fast_load=True)
 go_pe = pefile.PE(GOG_EXE, fast_load=True)

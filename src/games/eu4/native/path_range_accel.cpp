@@ -1172,8 +1172,7 @@ struct CoreRangeHash {
 };
 
 constexpr uint32_t kCoreRangeSlots = 8192u;
-using CoreRangeCache = eng::algo::SeqlockRing<CoreRangeKey, CoreRangeVal, kCoreRangeSlots, 64, CoreRangeHash>;
-static_assert(sizeof(CoreRangeCache::Slot) == 64, "CoreRangeCache::Slot must fit in one 64B cache line");
+using CoreRangeCache = eng::algo::SeqlockSet2Way<CoreRangeKey, CoreRangeVal, kCoreRangeSlots / 2u, CoreRangeHash>;
 CoreRangeCache* g_coring_range_cache = nullptr;
 
 thread_local int tl_in_coring_verify = 0;

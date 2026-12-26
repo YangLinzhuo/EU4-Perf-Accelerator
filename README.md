@@ -176,6 +176,7 @@ At startup (`< 2 ms`, before installing any hooks), `profile = auto` inspects th
        └── eu4_perf_accel.ini
    ```
 3. Launch EU4 normally. Startup diagnostics are written to `plugins\eu4_perf_accel.log`; set `log_bench = 1` in `eu4_perf_accel.ini` to record per-day timings.
+4. **If no `.log` appears in `plugins\` on Windows (plugin not loading)**: right-click `eu4.exe` → **Properties → Compatibility** and **untick "Disable fullscreen optimizations"** (as well as any compatibility mode). Windows AppCompat loads `System32\AcGenral.dll`, which imports `System32\version.dll` ahead of the game's directory and bypasses the local proxy `version.dll`.
 
 ### Linux / Steam Deck (via Steam Proton)
 1. In Steam, open EU4 **Properties → Compatibility**, force a **Proton** version so Steam runs the Windows x64 `eu4.exe`, and extract `version.dll` + `plugins/` into `<EU4_DIR>`.

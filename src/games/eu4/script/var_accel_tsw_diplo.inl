@@ -31,17 +31,19 @@ enum TswKind : uint8_t {
     TSW_HAS_REFORM  = 29,
     TSW_SUBJ_TYPE   = 30,
     TSW_GOVERNMENT  = 31,
+    TSW_CULTURE     = 32,
 };
 
 __forceinline bool IsWorkerSafeTswKind(TswKind k) noexcept {
-    return (k >= TSW_PROV_FLAG && k <= TSW_GOVERNMENT);
+    return (k >= TSW_PROV_FLAG && k <= TSW_CULTURE);
 }
 
 struct TrigSwitchCompiled {
-    TswKind kind    = TSW_NONE;
-    uint32_t n      = 0;
-    uint32_t aux    = 0;
-    bool use_map    = false;
+    TswKind kind          = TSW_NONE;
+    uint32_t n            = 0;
+    uint32_t aux          = 0;
+    uint32_t fallback_idx = UINT32_MAX;
+    bool use_map          = false;
     std::vector<uint64_t> keys;
     std::vector<void*>    effects;
     std::unordered_map<uint64_t, uint32_t> map_min_idx;
@@ -142,6 +144,7 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
     else if (tvt == g_vtbl_trig_gov_attr && g_fn_get_def_gov && g_fn_get_fb_gov) kind = TSW_HAS_REFORM;
     else if (tvt == vt_subj_t1 && g_fn_get_overlord)                kind = TSW_SUBJ_TYPE;
     else if (tvt == vt_gov && g_fn_get_country_gov && g_fn_get_gov_cat) kind = TSW_GOVERNMENT;
+    else if (g_vtbl_trig_culture_real != 0u && tvt == g_vtbl_trig_culture_real && g_fn_resolve_cult) kind = TSW_CULTURE;
     else return nullptr;
 
     auto* tv = *reinterpret_cast<void* const* const*>(trig);
@@ -165,13 +168,18 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
     const uint32_t saved_flags = has_flags60 ? *reinterpret_cast<const uint32_t*>(tb + 0x60) : 0u;
     const uint64_t saved_tag48 = has_tag48   ? *reinterpret_cast<const uint64_t*>(tb + 0x48) : 0ULL;
     const uintptr_t saved_ptr70 = (kind == TSW_GOVERNMENT) ? *reinterpret_cast<const uintptr_t*>(tb + 0x70) : 0u;
-    const uintptr_t saved_ptr88 = (kind == TSW_HAS_REFORM) ? *reinterpret_cast<const uintptr_t*>(tb + 0x88) : 0u;
+    const uintptr_t saved_ptr88 = (kind == TSW_HAS_REFORM || kind == TSW_CULTURE) ? *reinterpret_cast<const uintptr_t*>(tb + 0x88) : 0u;
+    const uintptr_t saved_ptr80 = (kind == TSW_CULT_GROUP || kind == TSW_RELIG_GROUP) ? *reinterpret_cast<const uintptr_t*>(tb + 0x80) : 0u;
 
     uint32_t aux_val = 0;
     if (kind == TSW_CTRY_1C7C) {
         const uint32_t idx70 = *reinterpret_cast<const uint32_t*>(tb + 0x70);
         if (idx70 > 0x16u) return nullptr;
         aux_val = idx70;
+    } else if (kind == TSW_CULTURE) {
+        const int32_t mode = *reinterpret_cast<const int32_t*>(tb + 0x68);
+        if (mode < 0 || mode > 2) return nullptr;
+        aux_val = static_cast<uint32_t>(mode);
     }
 
     auto* comp = new TrigSwitchCompiled();
@@ -184,7 +192,7 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
                                kind == TSW_TERRAIN || kind == TSW_PROV_ESTATE || kind == TSW_RELIGION ||
                                kind == TSW_SUPERREGION || kind == TSW_REGION || kind == TSW_CONTINENT ||
                                kind == TSW_CULT_GROUP || kind == TSW_RELIG_GROUP ||
-                               kind == TSW_SUBJ_TYPE || kind == TSW_GOVERNMENT);
+                               kind == TSW_SUBJ_TYPE || kind == TSW_GOVERNMENT || kind == TSW_CULTURE);
     const bool use_map = (kind == TSW_PROV_MOD || kind == TSW_CTRY_MOD || kind == TSW_CTRY_IDEA ||
                           kind == TSW_HAS_REFORM ||
                           (is_eq_single && n > 8u) ||
@@ -198,7 +206,8 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
         if (has_flags60) *reinterpret_cast<uint32_t*>(tb + 0x60) = saved_flags;
         if (has_tag48)   *reinterpret_cast<uint64_t*>(tb + 0x48) = saved_tag48;
         if (kind == TSW_GOVERNMENT) *reinterpret_cast<uintptr_t*>(tb + 0x70) = saved_ptr70;
-        if (kind == TSW_HAS_REFORM) *reinterpret_cast<uintptr_t*>(tb + 0x88) = saved_ptr88;
+        if (kind == TSW_HAS_REFORM || kind == TSW_CULTURE) *reinterpret_cast<uintptr_t*>(tb + 0x88) = saved_ptr88;
+        if (kind == TSW_CULT_GROUP || kind == TSW_RELIG_GROUP) *reinterpret_cast<uintptr_t*>(tb + 0x80) = saved_ptr80;
         fn_set(trig, cbeg + static_cast<size_t>(i) * 0x208u);
         fn_ini(trig);
         uint64_t kv = 0;
@@ -378,13 +387,30 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
                 }
                 break;
             }
+            case TSW_CULTURE: {
+                uint8_t* s = tb + 0x70u;
+                if (s[0x18] == 0u && s[0x1A] == 0u && s[0x1B] == 0u && s[0x1C] == 0u) {
+                    uintptr_t cp = reinterpret_cast<uintptr_t>(g_fn_resolve_cult(s, live_scope));
+                    if (cp != 0u) {
+                        kv = cp;
+                        ok = true;
+                    }
+                }
+                break;
+            }
             default: break;
         }
         if (!ok || !effs[i]) {
+            if (is_eq_single && i >= 2u && !effs[i] == false) {
+                comp->fallback_idx = i;
+                comp->n            = i;
+                break;
+            }
             if (has_flags60) *reinterpret_cast<uint32_t*>(tb + 0x60) = saved_flags;
             if (has_tag48)   *reinterpret_cast<uint64_t*>(tb + 0x48) = saved_tag48;
             if (kind == TSW_GOVERNMENT) *reinterpret_cast<uintptr_t*>(tb + 0x70) = saved_ptr70;
-            if (kind == TSW_HAS_REFORM) *reinterpret_cast<uintptr_t*>(tb + 0x88) = saved_ptr88;
+            if (kind == TSW_HAS_REFORM || kind == TSW_CULTURE) *reinterpret_cast<uintptr_t*>(tb + 0x88) = saved_ptr88;
+            if (kind == TSW_CULT_GROUP || kind == TSW_RELIG_GROUP) *reinterpret_cast<uintptr_t*>(tb + 0x80) = saved_ptr80;
             delete comp;
             return nullptr;
         }
@@ -397,7 +423,8 @@ TrigSwitchCompiled* CompileTriggerSwitchOnce(const uint8_t* ce, void* live_scope
     if (has_flags60) *reinterpret_cast<uint32_t*>(tb + 0x60) = saved_flags;
     if (has_tag48)   *reinterpret_cast<uint64_t*>(tb + 0x48) = saved_tag48;
     if (kind == TSW_GOVERNMENT) *reinterpret_cast<uintptr_t*>(tb + 0x70) = saved_ptr70;
-    if (kind == TSW_HAS_REFORM) *reinterpret_cast<uintptr_t*>(tb + 0x88) = saved_ptr88;
+    if (kind == TSW_HAS_REFORM || kind == TSW_CULTURE) *reinterpret_cast<uintptr_t*>(tb + 0x88) = saved_ptr88;
+    if (kind == TSW_CULT_GROUP || kind == TSW_RELIG_GROUP) *reinterpret_cast<uintptr_t*>(tb + 0x80) = saved_ptr80;
     return comp;
 }
 
@@ -925,10 +952,37 @@ void __fastcall DetourTriggerSwitchEffect(void* eff_void, void* scope, uint64_t 
             matched = TswFindEq(c, static_cast<uint64_t>(static_cast<uint32_t>(cat)));
             break;
         }
+        case TSW_CULTURE: {
+            const int32_t mode = static_cast<int32_t>(c->aux);
+            const int32_t pid  = *reinterpret_cast<const int32_t*>(sc + 0x28);
+            uintptr_t cp = 0u;
+            if (mode == 2 || (mode == 0 && pid != 0)) {
+                if (pid <= 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) {
+                    HOT_INC(g_tsw_fbk); g_orig_trig_switch(eff_void, scope, a3, a4); return;
+                }
+                uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+                uintptr_t prov_arr = gs ? *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces) : 0;
+                if (!prov_arr) { HOT_INC(g_tsw_fbk); g_orig_trig_switch(eff_void, scope, a3, a4); return; }
+                const auto* prov = reinterpret_cast<const uint8_t*>(prov_arr + static_cast<uintptr_t>(pid) * eu4::OFF_Province_Stride);
+                cp = *reinterpret_cast<const uintptr_t*>(prov + 0x448u);
+            } else {
+                const uint8_t* ctry = GetCountryFromScopeFast(scope);
+                if (!ctry) { HOT_INC(g_tsw_fbk); g_orig_trig_switch(eff_void, scope, a3, a4); return; }
+                cp = *reinterpret_cast<const uintptr_t*>(ctry + 0xF30u);
+            }
+            if (cp) matched = TswFindEq(c, cp);
+            break;
+        }
         default:
             HOT_INC(g_tsw_fbk);
             g_orig_trig_switch(eff_void, scope, a3, a4);
             return;
+    }
+
+    if (matched >= n && c->fallback_idx != UINT32_MAX) {
+        HOT_INC(g_tsw_fbk);
+        g_orig_trig_switch(eff_void, scope, a3, a4);
+        return;
     }
 
     if (g_cfg.verify_rk && !t_in_parallel_worker && t_in_trig_verify == 0) {

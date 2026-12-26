@@ -821,19 +821,25 @@ __forceinline bool EvalCtryModDirect(void* ch, void* scope) {
     return HasCountryModifierFast(country, mod_def);
 }
 
-__forceinline bool EvalCheckVarDirect(void* ch, void* scope, bool is_eq) {
+__forceinline bool EvalCheckVarDirectKnown(void* ch, void* scope, bool is_eq, bool& out_val) {
     auto* ct = reinterpret_cast<const uint8_t*>(ch);
     uint16_t lhs_id = InternAstString(reinterpret_cast<const eu4::MsvcString*>(ct + 0x68));
     bool has_rhs = (*reinterpret_cast<const uint64_t*>(ct + 0x98) != 0);
     uint16_t rhs_id = has_rhs ? InternAstString(reinterpret_cast<const eu4::MsvcString*>(ct + 0x88)) : 0;
-    if (lhs_id == 0 || (has_rhs && rhs_id == 0)) return true;
+    if (lhs_id == 0 || (has_rhs && rhs_id == 0)) return false;
     void* cv = nullptr;
     FlatTable* tbl = ResolveReadScope(scope, cv);
-    if (!tbl || !cv) return true;
+    if (!tbl || !cv) return false;
     EnsureImported(tbl, cv);
     int32_t lhs = FlatGetNoImport(tbl, lhs_id);
     int32_t rhs = has_rhs ? FlatGetNoImport(tbl, rhs_id) : *reinterpret_cast<const int32_t*>(ct + 0xA8);
-    return is_eq ? (lhs == rhs) : (lhs >= rhs);
+    out_val = is_eq ? (lhs == rhs) : (lhs >= rhs);
+    return true;
+}
+
+__forceinline bool EvalCheckVarDirect(void* ch, void* scope, bool is_eq) {
+    bool val = true;
+    return EvalCheckVarDirectKnown(ch, scope, is_eq, val) ? val : true;
 }
 
 __forceinline uint8_t ClassifyPureWitnessLeaf(void* ch) {
@@ -931,8 +937,9 @@ __forceinline bool EvalPureWitnessChild(void* ch, uint8_t kind, void* scope) {
         uint8_t ik = ClassifyPureWitnessLeaf(arr[0]);
         if (ik == WK_NONE) return true;
         if (ik == WK_CHECK_VAR || ik == WK_ISEQ_VAR) {
-            void* cv = nullptr;
-            if (!ResolveReadScope(scope, cv) || !cv) return true;
+            bool val = false;
+            if (!EvalCheckVarDirectKnown(arr[0], scope, ik == WK_ISEQ_VAR, val)) return true;
+            return !val;
         }
         return !EvalPureWitnessLeaf(arr[0], ik, scope);
     }

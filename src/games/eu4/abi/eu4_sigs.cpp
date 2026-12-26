@@ -3513,7 +3513,8 @@ bool RunResolveInternal(uintptr_t module_base,
                         size_t fail_sym_count,
                         uint8_t body_contract_mode,
                         const char* override_json_text = nullptr,
-                        size_t override_json_len = 0u) {
+                        size_t override_json_len = 0u,
+                        bool allow_parallel_live = false) {
     out = SigResolveReport{};
     out.total_symbols = kSymCount;
     out.total_offsets = kOffCount;
@@ -3527,6 +3528,9 @@ bool RunResolveInternal(uintptr_t module_base,
         _snprintf_s(out.summary, sizeof(out.summary), _TRUNCATE, "Invalid PE64 image at 0x%llX",
                     static_cast<unsigned long long>(module_base));
         return false;
+    }
+    if (is_live_relocated && allow_parallel_live) {
+        pe.allow_parallel = true;
     }
     out.valid_pe = true;
     out.pe_timestamp = pe.timestamp;
@@ -4066,8 +4070,10 @@ bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,
                           bool is_live_relocated,
-                          uint8_t body_contract_mode) {
-    return RunResolveInternal(module_base, cache_dir, out, is_live_relocated, nullptr, 0, body_contract_mode);
+                          uint8_t body_contract_mode,
+                          bool allow_parallel_live) {
+    return RunResolveInternal(module_base, cache_dir, out, is_live_relocated, nullptr, 0,
+                              body_contract_mode, nullptr, 0u, allow_parallel_live);
 }
 
 bool ResolveAllEu4SymbolsWithOverrides(uintptr_t module_base,

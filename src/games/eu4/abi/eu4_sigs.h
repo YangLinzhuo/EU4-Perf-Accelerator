@@ -67,7 +67,8 @@ bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,
                           bool is_live_relocated = true,
-                          uint8_t body_contract_mode = 1u);
+                          uint8_t body_contract_mode = 1u,
+                          bool allow_parallel_live = false);
 
 bool ResolveAllEu4SymbolsWithOverrides(uintptr_t module_base,
                                        const wchar_t* cache_dir,
